@@ -1,0 +1,16 @@
+[package]
+name = "purrminal-sftp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "SFTP file browser operations for Purrminal, over an existing purrminal-ssh connection"
+
+[dependencies]
+purrminal-ssh = { path = "../purrminal-ssh" }
+russh-sftp = "4"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt"] }
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
