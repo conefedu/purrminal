@@ -2,17 +2,22 @@
 
 mod actions;
 mod config_file;
+mod fuzzy;
 mod i18n;
 #[cfg(feature = "settings-ui")]
 mod import_preview;
 mod input;
 mod line_edit;
+mod links;
+mod motion;
 #[cfg(target_os = "linux")]
 mod linux_pty_driver;
 mod local_shell;
+mod palette;
 mod panes;
 mod profile_picker;
 mod profile_preview_model;
+mod recent;
 #[cfg(target_os = "linux")]
 mod pty_admission;
 mod session;

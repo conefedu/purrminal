@@ -5,13 +5,15 @@
 pub struct TabModel<T> {
     tabs: Vec<T>,
     active: usize,
+    /// Pinned tabs always occupy the first `pinned` slots.
+    pinned: usize,
     /// Tabby `appearance.cycleTabs`: wrap around at the ends.
     pub cycle: bool,
 }
 
 impl<T> Default for TabModel<T> {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, cycle: true }
+        Self { tabs: Vec::new(), active: 0, pinned: 0, cycle: true }
     }
 }
 
@@ -45,8 +47,9 @@ impl<T> TabModel<T> {
     }
 
     /// Insert after the active tab (Tabby's default `newTabPosition`) and activate it.
+    /// New tabs never land inside the pinned group.
     pub fn open(&mut self, tab: T) -> usize {
-        let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
+        let at = if self.tabs.is_empty() { 0 } else { (self.active + 1).max(self.pinned) };
         self.tabs.insert(at, tab);
         self.active = at;
         at
@@ -58,6 +61,9 @@ impl<T> TabModel<T> {
             return None;
         }
         let t = self.tabs.remove(i);
+        if i < self.pinned {
+            self.pinned -= 1;
+        }
         if self.tabs.is_empty() {
             self.active = 0;
         } else if i < self.active || (i == self.active && self.active > 0) {
@@ -105,15 +111,97 @@ impl<T> TabModel<T> {
 
     pub fn move_active_left(&mut self) {
         if self.active > 0 {
-            self.tabs.swap(self.active, self.active - 1);
-            self.active -= 1;
+            self.move_to(self.active, self.active - 1);
         }
     }
 
     pub fn move_active_right(&mut self) {
         if self.active + 1 < self.tabs.len() {
-            self.tabs.swap(self.active, self.active + 1);
-            self.active += 1;
+            self.move_to(self.active, self.active + 1);
+        }
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.pinned
+    }
+
+    pub fn is_pinned(&self, i: usize) -> bool {
+        i < self.pinned
+    }
+
+    /// The slot range a tab at `i` may be dragged within: pinned tabs reorder
+    /// among pinned tabs, the rest among the rest.
+    pub fn zone(&self, i: usize) -> std::ops::Range<usize> {
+        if i < self.pinned { 0..self.pinned } else { self.pinned..self.tabs.len() }
+    }
+
+    /// Move tab `from` so it ends up at index `to` (clamped to its zone), keeping
+    /// the same tab active. Returns the final index, or None if `from` is invalid.
+    pub fn move_to(&mut self, from: usize, to: usize) -> Option<usize> {
+        if from >= self.tabs.len() {
+            return None;
+        }
+        let zone = self.zone(from);
+        let to = to.clamp(zone.start, zone.end - 1);
+        if to == from {
+            return Some(from);
+        }
+        let active_was = self.active;
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        self.active = if active_was == from {
+            to
+        } else if from < active_was && to >= active_was {
+            active_was - 1
+        } else if from > active_was && to <= active_was {
+            active_was + 1
+        } else {
+            active_was
+        };
+        Some(to)
+    }
+
+    /// Insertion slot for a drop at `slot` (0..=len, "before tab `slot`") of tab `from`.
+    /// Converts a gap index into the final index `move_to` expects.
+    pub fn drop_target(&self, from: usize, slot: usize) -> usize {
+        if slot > from { slot.saturating_sub(1) } else { slot }
+    }
+
+    /// Pin or unpin tab `i`. Pinning moves it to the end of the pinned group,
+    /// unpinning to the start of the unpinned group. Returns its new index.
+    pub fn set_pinned(&mut self, i: usize, pinned: bool) -> Option<usize> {
+        if i >= self.tabs.len() || self.is_pinned(i) == pinned {
+            return (i < self.tabs.len()).then_some(i);
+        }
+        if pinned {
+            // Grow the zone first so move_to may cross into it.
+            let to = self.pinned;
+            let active_was = self.active;
+            let t = self.tabs.remove(i);
+            self.tabs.insert(to, t);
+            self.pinned += 1;
+            self.active = Self::shift_active(active_was, i, to);
+            Some(to)
+        } else {
+            let to = self.pinned - 1;
+            let active_was = self.active;
+            let t = self.tabs.remove(i);
+            self.tabs.insert(to, t);
+            self.pinned -= 1;
+            self.active = Self::shift_active(active_was, i, to);
+            Some(to)
+        }
+    }
+
+    fn shift_active(active: usize, from: usize, to: usize) -> usize {
+        if active == from {
+            to
+        } else if from < active && to >= active {
+            active - 1
+        } else if from > active && to <= active {
+            active + 1
+        } else {
+            active
         }
     }
 
@@ -207,5 +295,89 @@ mod tests {
         assert_eq!(m.iter().copied().collect::<Vec<_>>(), vec![2, 0, 1]);
         m.move_active_right();
         assert_eq!(m.iter().copied().collect::<Vec<_>>(), vec![0, 2, 1]);
+    }
+
+    fn order(m: &TabModel<usize>) -> Vec<usize> {
+        m.iter().copied().collect()
+    }
+
+    #[test]
+    fn move_to_keeps_active_tab_identity() {
+        let mut m = model(5); // [0,1,2,3,4], active 4
+        m.select(2);
+        assert_eq!(m.move_to(0, 3), Some(3));
+        assert_eq!(order(&m), vec![1, 2, 3, 0, 4]);
+        assert_eq!(m.active(), Some(&2));
+        assert_eq!(m.move_to(4, 0), Some(0));
+        assert_eq!(order(&m), vec![4, 1, 2, 3, 0]);
+        assert_eq!(m.active(), Some(&2));
+        assert_eq!(m.move_to(2, 2), Some(2));
+        assert_eq!(m.move_to(9, 0), None);
+        // Moving the active tab itself.
+        m.select(1);
+        m.move_to(1, 4);
+        assert_eq!(m.active(), Some(&1));
+        assert_eq!(m.active_index(), Some(4));
+    }
+
+    #[test]
+    fn drop_target_converts_gap_slots() {
+        let m = model(4);
+        // Dragging tab 0 into the gap before tab 3 lands it at index 2.
+        assert_eq!(m.drop_target(0, 3), 2);
+        assert_eq!(m.drop_target(3, 0), 0);
+        assert_eq!(m.drop_target(1, 1), 1);
+        assert_eq!(m.drop_target(1, 4), 3);
+    }
+
+    #[test]
+    fn pinning_groups_tabs_at_the_front() {
+        let mut m = model(5);
+        m.select(3);
+        assert_eq!(m.set_pinned(3, true), Some(0));
+        assert_eq!(order(&m), vec![3, 0, 1, 2, 4]);
+        assert_eq!(m.active(), Some(&3));
+        assert_eq!(m.set_pinned(4, true), Some(1));
+        assert_eq!(order(&m), vec![3, 4, 0, 1, 2]);
+        assert_eq!(m.pinned_count(), 2);
+        assert!(m.is_pinned(1) && !m.is_pinned(2));
+        // Re-pinning is a no-op.
+        assert_eq!(m.set_pinned(0, true), Some(0));
+        assert_eq!(m.pinned_count(), 2);
+        // Unpin the first: it becomes the first unpinned tab.
+        assert_eq!(m.set_pinned(0, false), Some(1));
+        assert_eq!(order(&m), vec![4, 3, 0, 1, 2]);
+        assert_eq!(m.pinned_count(), 1);
+        assert_eq!(m.active(), Some(&3));
+    }
+
+    #[test]
+    fn drags_stay_inside_their_zone() {
+        let mut m = model(5);
+        m.set_pinned(2, true);
+        m.set_pinned(3, true); // [2,3,0,1,4]
+        assert_eq!(m.move_to(4, 0), Some(2));
+        assert_eq!(order(&m), vec![2, 3, 4, 0, 1]);
+        assert_eq!(m.move_to(0, 4), Some(1));
+        assert_eq!(order(&m), vec![3, 2, 4, 0, 1]);
+        assert_eq!(m.zone(0), 0..2);
+        assert_eq!(m.zone(3), 2..5);
+        // Keyboard moves respect zones too.
+        m.select(2);
+        m.move_active_left();
+        assert_eq!(m.active_index(), Some(2));
+    }
+
+    #[test]
+    fn open_never_inserts_into_pinned_group_and_close_shrinks_it() {
+        let mut m = model(3);
+        m.set_pinned(2, true); // [2,0,1]
+        m.select(0);
+        m.open(7);
+        assert_eq!(order(&m), vec![2, 7, 0, 1]);
+        assert_eq!(m.pinned_count(), 1);
+        m.close(0);
+        assert_eq!(m.pinned_count(), 0);
+        assert_eq!(order(&m), vec![7, 0, 1]);
     }
 }
