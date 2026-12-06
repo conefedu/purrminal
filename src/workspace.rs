@@ -33,6 +33,8 @@ use crate::workbench_model::{Deck, Scope as WorkbenchScope};
 mod workspace_workbench;
 #[path = "workspace_profile_preview.rs"]
 mod workspace_profile_preview;
+#[path = "workspace_welcome.rs"]
+mod workspace_welcome;
 use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 #[path = "workspace_side_tabs.rs"]
 mod workspace_side_tabs;
@@ -86,6 +88,11 @@ struct PickerOpenIntent {
 }
 
 pub struct Workspace {
+    /// Home (welcome console) overlay is showing.
+    home: bool,
+    /// Component gallery replaces the body while open.
+    gallery: Option<Entity<crate::design::gallery::Gallery>>,
+    gallery_subscription: Option<Subscription>,
     config: Config,
     config_file: ConfigFile,
     vault: SharedVault,
@@ -191,6 +198,9 @@ impl Workspace {
         });
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
         let mut ws = Workspace {
+            home: false,
+            gallery: None,
+            gallery_subscription: None,
             matcher: Matcher::new(Self::keymap_for(&config)),
             font_size: config.appearance.effective_font_size(),
             config,
@@ -257,6 +267,12 @@ impl Workspace {
         };
         let profile = initial.unwrap_or_else(|| ws.config.default_profile());
         ws.new_tab(profile, window, cx);
+        if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
+            ws.home = true;
+        }
+        if std::env::var_os(crate::design::gallery::GALLERY_ENV).is_some_and(|v| v == "1") {
+            ws.open_gallery(window, cx);
+        }
         ws
     }
 
@@ -955,6 +971,10 @@ impl Workspace {
 
     pub fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.copy_drag.cancel();
+        self.home = false;
+        if self.gallery.is_some() {
+            self.close_gallery(window, cx);
+        }
         // The review is inspection only, including top-bar session actions.
         if self.picker_preview.is_some()
             && matches!(action, Action::NewTab | Action::SplitRight | Action::SplitBottom)
@@ -1069,6 +1089,14 @@ impl Workspace {
         self.copy_drag.cancel();
         let m = ev.keystroke.modifiers;
         let key = normalize_key(&ev.keystroke.key);
+        if self.on_design_key(&key, m, ev.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.gallery.is_some() {
+            // The gallery owns the keyboard while open.
+            return;
+        }
         // Suppress auto-repeat of the same explicit confirm chord after its
         // action moved focus, even if the backend emits artificial KeyUp.
         if self.deck_enter_guard {
@@ -1358,10 +1386,10 @@ impl Workspace {
         }
         let mut strip = if side {
             let rail = div().flex().flex_col().min_h_0().w(rail_width).flex_shrink_0()
-                .bg(rgb(vector::BAR))
+                .bg(rgb(vector::BAR()))
                 .when(location == TabsLocation::Left, |rail| rail.border_r_1())
                 .when(location == TabsLocation::Right, |rail| rail.border_l_1())
-                .border_color(rgb(vector::LINE));
+                .border_color(rgb(vector::LINE()));
             self.watch_side_tab_reveal(rail, location, cx)
                 .id(if location == TabsLocation::Left { "tab-strip-left" } else { "tab-strip-right" })
                 .overflow_y_scroll()
@@ -1389,13 +1417,11 @@ impl Workspace {
                 .px(px(if compact { 6. } else { 9. }))
                 .when(side, |row| row.min_w_0())
                 .child(
-                    div()
+                    crate::design::components::text_style(div(), crate::design::tokens::typ::MICRO)
                         .flex_shrink_0()
                         .px(px(4.))
-                        .rounded(px(2.))
-                        .bg(rgb(if is_active { vector::TAG_ACTIVE } else { vector::TAG_IDLE }))
-                        .text_color(rgb(if is_active { vector::ACCENT } else { vector::DIM }))
-                        .text_size(px(10.))
+                        .bg(rgb(if is_active { vector::TAG_ACTIVE() } else { vector::TAG_IDLE() }))
+                        .text_color(rgb(if is_active { vector::ACCENT() } else { vector::DIM() }))
                         .child(format!("{:02}", i + 1)),
                 )
                 .child(
@@ -1405,11 +1431,12 @@ impl Workspace {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(rgb(if is_active { vector::TEXT } else { vector::DIM }))
+                        .text_color(rgb(if is_active { vector::TEXT() } else { vector::DIM() }))
                         .child(title),
                 )
                 .when(panes > 1 && !compact, |d| {
-                    d.child(div().flex_shrink_0().text_color(rgb(vector::DIM)).text_size(px(10.)).child(format!("×{panes}")))
+                    d.child(crate::design::components::text_style(div(), crate::design::tokens::typ::MICRO)
+                        .flex_shrink_0().text_color(rgb(vector::DIM())).child(format!("×{panes}")))
                 })
                 .child(
                     div()
@@ -1417,8 +1444,8 @@ impl Workspace {
                         .when(side, |close| close.flex_shrink_0())
                         .px(px(4.))
                         .rounded(px(3.))
-                        .text_color(rgb(vector::DIM))
-                        .hover(|s| s.bg(rgb(vector::TAG_ACTIVE)).text_color(rgb(vector::TEXT)))
+                        .text_color(rgb(vector::DIM()))
+                        .hover(|s| s.bg(rgb(vector::TAG_ACTIVE())).text_color(rgb(vector::TEXT())))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if let Some(index) = this.tabs.position(|tab| tab.id == tab_id) {
@@ -1433,9 +1460,10 @@ impl Workspace {
                     .when(side, |tab| tab.flex_row().w_full().h(px(36.)).border_b_1())
                     .when(!side, |tab| tab.flex_col().h_full().w(px(if is_active { 184. } else { 152. })).border_r_1())
                     .flex_shrink_0()
-                    .border_color(rgb(vector::LINE))
-                    .when(is_active, |d| d.bg(rgb(vector::ACTIVE)))
-                    .when(!is_active, |d| d.hover(|s| s.bg(rgb(vector::HOVER))))
+                    .relative()
+                    .border_color(rgb(vector::LINE()))
+                    .when(is_active, |d| d.bg(rgb(vector::ACTIVE())))
+                    .when(!is_active, |d| d.hover(|s| s.bg(rgb(vector::HOVER()))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let Some(index) = this.tabs.position(|tab| tab.id == tab_id) else { return; };
                         #[cfg(feature = "settings-ui")]
@@ -1444,18 +1472,25 @@ impl Workspace {
                         }
                         this.dismiss_profile_picker();
                         this.finish_paste(false, window, cx);
+                        this.home = false;
+                        this.close_gallery(window, cx);
                         this.tabs.select(index);
                         this.focus_active(window, cx);
                     }));
             let accent = div().flex_shrink_0()
                 .when(side, |d| d.w(px(2.)).h_full())
-                .when(!side, |d| d.h(px(2.)).mx(px(7.)).mr(px(17.)))
-                .when(is_active, |d| d.bg(rgb(vector::ACCENT)));
+                .when(!side, |d| d.h(px(2.)))
+                .when(is_active, |d| d.bg(rgb(vector::ACCENT())));
+            // Active top/bottom tabs get the system's chamfered corner on the outer edge.
+            let cut = (is_active && !side).then(|| crate::design::components::chamfer(
+                crate::design::tokens::Cuts { top_left: 0., top_right: if location == TabsLocation::Bottom { 0. } else { 8. },
+                    bottom_right: if location == TabsLocation::Bottom { 8. } else { 0. }, bottom_left: 0. },
+                Some(vector::BAR()), None, None));
             strip = strip.child(if location == TabsLocation::Left {
                 tab.child(row).child(accent)
             } else {
                 tab.child(accent).child(row)
-            });
+            }.children(cut));
         }
         strip
     }
@@ -1472,49 +1507,51 @@ impl Workspace {
             .h(px(36.))
             .w_full()
             .flex_shrink_0()
-            .bg(rgb(vector::BAR))
+            .bg(rgb(vector::BAR()))
             .when(bottom, |bar| bar.border_t_1())
             .when(!bottom, |bar| bar.border_b_1())
-            .border_color(rgb(vector::LINE))
+            .border_color(rgb(vector::LINE()))
             .child(
-                div().w(px(27.)).h_full().flex_shrink_0().flex().items_center()
-                    .justify_center().border_r_1().border_color(rgb(vector::LINE))
-                    .child(
-                        div().w(px(13.)).h(px(13.)).relative()
-                            .border_1().border_color(rgb(vector::ACCENT))
-                            .child(div().absolute().top(px(2.)).left(px(2.))
-                                .w(px(5.)).h(px(2.)).bg(rgb(vector::ACCENT)))
-                            .child(div().absolute().bottom(px(2.)).right(px(2.))
-                                .w(px(4.)).h(px(2.)).bg(rgb(vector::ACCENT))),
-                    ),
+                // Home: the Purrminal mark doubles as the way back to the welcome console.
+                div().id("home-button").w(px(36.)).h_full().flex_shrink_0().flex().items_center()
+                    .justify_center().border_r_1().border_color(rgb(vector::LINE()))
+                    .cursor_pointer()
+                    .when(self.home, |d| d.bg(rgb(vector::TAG_ACTIVE())))
+                    .hover(|s| s.bg(rgb(vector::HOVER())))
+                    .tooltip(crate::design::components::tooltip(self.tr("Home"), Some(if cfg!(target_os = "macos") { "Cmd+Shift+H" } else { "Ctrl+Shift+H" })))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_gallery(window, cx);
+                        this.toggle_home(window, cx);
+                    }))
+                    .child(crate::design::mark::glyph(18.)),
             )
             .child(strip)
             .child(self.render_workbench_button(cx))
         .child(
             toolbar_slot("new-tab", 36.)
                 .text_size(px(16.))
-                .text_color(rgb(if self.picker_preview.is_some() { vector::LINE } else { vector::DIM }))
+                .text_color(rgb(if self.picker_preview.is_some() { vector::LINE() } else { vector::DIM() }))
                 .when(self.picker_preview.is_none(), |d| d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(vector::HOVER)).text_color(rgb(vector::TEXT))))
+                    .hover(|s| s.bg(rgb(vector::HOVER())).text_color(rgb(vector::TEXT()))))
                 .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::NewTab, window, cx)))
                 .child("+"),
         )
         .child(
             toolbar_slot("profiles-button", 112.)
                 .cursor_pointer()
-                .text_color(rgb(vector::TEXT))
-                .when(self.profile_picker.is_some(), |d| d.bg(rgb(vector::ACTIVE)))
-                .hover(|s| s.bg(rgb(vector::HOVER)))
+                .text_color(rgb(vector::TEXT()))
+                .when(self.profile_picker.is_some(), |d| d.bg(rgb(vector::ACTIVE())))
+                .hover(|s| s.bg(rgb(vector::HOVER())))
                 .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::ProfileSelector, window, cx)))
                 .child(if self.profile_picker.is_some() { self.tr("Close profiles") } else { self.tr("Open profile") }),
         )
         .child(
             toolbar_slot("settings-button", 36.)
-                .when(settings_open, |d| d.bg(rgb(vector::ACTIVE)))
+                .when(settings_open, |d| d.bg(rgb(vector::ACTIVE())))
                 .cursor_pointer()
                 .text_size(px(12.))
-                .text_color(rgb(vector::DIM))
-                .hover(|s| s.bg(rgb(vector::HOVER)).text_color(rgb(vector::TEXT)))
+                .text_color(rgb(vector::DIM()))
+                .hover(|s| s.bg(rgb(vector::HOVER())).text_color(rgb(vector::TEXT())))
                 .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::Settings, window, cx)))
                 .child("⚙"),
         )
@@ -1556,10 +1593,10 @@ impl Workspace {
             }
             // Match the full row's fixed widths: six gaps, two insets,
             // accent, divider, and both sides of the warning chip padding.
-            let fixed = gap * 6. + inset * 2. + px(8. + 1. + 8.);
+            let fixed = gap * 6. + inset * 2. + px(6. + 6. + 14. + 12.);
             let full = ["VECTOR", &location, label, &layout].into_iter().fold(fixed, |width, text| {
                 let run = TextRun {
-                    len: text.len(), font: font(UI_FONT), color: rgb(vector::DIM).into(),
+                    len: text.len(), font: font(UI_FONT), color: rgb(vector::DIM()).into(),
                     background_color: None, underline: None, strikethrough: None,
                 };
                 width + window.text_system().shape_line(text.to_owned().into(), text_size, &[run], None).width.ceil()
@@ -1567,27 +1604,48 @@ impl Workspace {
             width < full
         });
         let bell = bell.filter(|_| warning.is_none());
+        let c = crate::design::tk().c;
+        let ui_theme = crate::design::theme();
+        let micro = |d: Div| crate::design::components::text_style(d, crate::design::tokens::typ::MICRO);
+        let chip = |id: &'static str, label: String| {
+            let tone = crate::design::components::Tone::Warning;
+            div().id(id).flex_shrink_0().px(px(6.)).h(px(16.)).flex().items_center().gap(px(5.))
+                .bg(rgb(tone.wash(c.chrome))).text_color(rgb(c.warning))
+                .child(div().w(px(4.)).h(px(4.)).flex_shrink_0().bg(rgb(c.warning)))
+                .child(div().min_w_0().truncate().child(label))
+        };
         div()
             .id("vector-status-strip")
-            .h(px(23.)).w_full().flex_shrink_0().flex().items_center()
-            .px(inset).gap(gap).overflow_hidden().whitespace_nowrap()
-            .bg(rgb(vector::BAR)).border_t_1().border_color(rgb(vector::LINE))
-            .text_size(text_size).text_color(rgb(vector::DIM))
+            .h(px(24.)).w_full().flex_shrink_0().flex().items_center()
+            .pr(inset).gap(gap).overflow_hidden().whitespace_nowrap()
+            .bg(rgb(vector::BAR())).border_t_1().border_color(rgb(vector::LINE()))
+            .text_size(text_size).text_color(rgb(vector::DIM()))
+            .when(compact_chrome, |row| row.pl(inset))
             .when(!compact_chrome, |row| row
-                .child(div().w(px(8.)).h(px(2.)).flex_shrink_0().bg(rgb(vector::ACCENT)))
-                .child(div().flex_shrink_0().text_color(rgb(vector::TEXT)).child("VECTOR"))
-                .child(div().w(px(1.)).h(px(9.)).flex_shrink_0().bg(rgb(vector::LINE)))
-                .child(div().flex_shrink_0().child(location)))
-            .when_some(warning, |row, label| row.child(
-                div().id("vector-input-notice").min_w_0().truncate().px_1().rounded_sm()
-                    .bg(rgb(0x473622)).text_color(rgb(0xffda9a)).child(label)
-            ))
-            .when_some(bell, |row, label| row.child(
-                div().id("vector-bell-cue").flex_shrink_0().px_1().rounded_sm()
-                    .bg(rgb(0x473622)).text_color(rgb(0xffda9a)).child(label)
-            ))
+                // Mode plate: flush left, accent wash, chamfered trailing edge.
+                .child(micro(div()).relative().h_full().flex().items_center().gap(px(6.)).pl(inset).pr(px(14.))
+                    .flex_shrink_0().bg(rgb(vector::TAG_ACTIVE())).text_color(rgb(vector::ACCENT()))
+                    .child(div().w(px(6.)).h(px(6.)).bg(rgb(vector::ACCENT())))
+                    .child("VECTOR")
+                    .child(crate::design::components::chamfer(
+                        crate::design::tokens::Cuts { top_left: 0., top_right: 10., bottom_right: 0., bottom_left: 0. },
+                        Some(c.chrome), None, None)))
+                .child(micro(div()).flex_shrink_0().child(location)))
+            .when_some(warning, |row, label| row.child(chip("vector-input-notice", label).min_w_0()))
+            .when_some(bell, |row, label| row.child(chip("vector-bell-cue", label)))
             .child(div().flex_1().min_w_0())
-            .when(!compact_chrome, |row| row.child(div().flex_shrink_0().child(layout)))
+            .when(!compact_chrome, |row| row.child(micro(div()).flex_shrink_0().child(layout)))
+            .when(!compact_chrome && width >= px(720.), |row| row
+                .child(crate::design::components::slash(c.line_strong, 12.))
+                .child(micro(div()).id("ui-theme-chip").flex_shrink_0().flex().items_center().gap(px(5.))
+                    .cursor_pointer().px(px(4.)).hover(|s| s.bg(rgb(vector::HOVER())))
+                    .child(div().w(px(6.)).h(px(10.)).bg(rgb(c.accent)))
+                    .child(format!("{} {}", ui_theme.code(), ui_theme.name().to_uppercase()))
+                    .tooltip(crate::design::components::tooltip(self.tr("Next interface theme"), None))
+                    .on_click(|_, _, cx| {
+                        crate::design::set_theme(crate::design::theme().next());
+                        cx.refresh_windows();
+                    })))
     }
 
     fn render_find(&self, find: &FindBar, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1601,19 +1659,19 @@ impl Workspace {
             }
         }).absolute().top_0().left_0().size_full().into_any_element();
         let hint = if find.entry.text().is_empty() && !find.entry.composition.active() {
-            div().relative().text_color(rgb(ui::TEXT_DIM)).child(self.tr("Find in terminal")).child(anchor)
+            div().relative().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Find in terminal")).child(anchor)
         } else {
-            entry_run_at(&find.entry, ui::ACCENT, 0x324964, 15., Some(anchor))
+            entry_run_at(&find.entry, ui::ACCENT(), 0x324964, 15., Some(anchor))
         };
         let button = |id, title| div().id(id).px_2().py_1().rounded_sm()
-            .bg(rgb(ui::BODY_BG)).cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG))).child(title);
+            .bg(rgb(ui::BODY_BG())).cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG()))).child(title);
         let result = self.terminals.get(&find.pane).map(|term| term.read(cx).find_label()).unwrap_or("");
         div().id("terminal-find").track_focus(&focus).occlude().absolute().right_3().top_3()
             .w(relative(0.92)).max_w(px(565.)).flex().flex_col().gap_2().p_2()
-            .bg(rgb(ui::TAB_BAR_BG)).border_1().border_color(rgb(ui::DIVIDER)).rounded_md()
+            .bg(rgb(ui::TAB_BAR_BG())).border_1().border_color(rgb(ui::DIVIDER())).rounded_md()
             .child(div().flex().items_center().gap_1()
                 .child(div().relative().flex_1().min_w_0().py_1().px_2().rounded_sm()
-                    .border_1().border_color(rgb(ui::ACCENT)).bg(rgb(ui::BODY_BG))
+                    .border_1().border_color(rgb(ui::ACCENT())).bg(rgb(ui::BODY_BG()))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         window.focus(&this.find_focus);
                         cx.notify();
@@ -1622,22 +1680,22 @@ impl Workspace {
                 .child(button("find-prev", self.tr("Previous")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Left), cx))))
                 .child(button("find-next", self.tr("Next")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Right), cx))))
                 .child(button("find-close", self.tr("Close")).on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx)))))
-            .child(div().flex().justify_between().gap_2().text_xs().text_color(rgb(ui::TEXT_DIM))
+            .child(div().flex().justify_between().gap_2().text_xs().text_color(rgb(ui::TEXT_DIM()))
                 .child(self.tr(result)).child(self.tr("Enter next · Shift+Enter previous · Esc close")))
     }
 
     fn render_paste_confirmation(&self, cx: &mut Context<Self>) -> Div {
         let button = |id, label, confirm| {
             div().id(id).cursor_pointer().px_3().py_2().rounded_md()
-                .border_1().border_color(rgb(if confirm { ui::ACCENT } else { ui::DIVIDER }))
-                .bg(rgb(ui::BODY_BG)).hover(|style| style.bg(rgb(ui::TAB_ACTIVE_BG)))
+                .border_1().border_color(rgb(if confirm { ui::ACCENT() } else { ui::DIVIDER() }))
+                .bg(rgb(ui::BODY_BG())).hover(|style| style.bg(rgb(ui::TAB_ACTIVE_BG())))
                 .child(label)
         };
         div().track_focus(&self.paste_focus).size_full().flex().justify_center().items_start().p_4()
             .child(div().w_full().max_w(px(520.)).flex().flex_col().gap_3().p_4()
-                .rounded_lg().border_1().border_color(rgb(ui::DIVIDER)).bg(rgb(ui::TAB_BAR_BG))
+                .rounded_lg().border_1().border_color(rgb(ui::DIVIDER())).bg(rgb(ui::TAB_BAR_BG()))
                 .child(div().text_xl().child(self.tr("Paste multiple lines?")))
-                .child(div().text_sm().text_color(rgb(ui::TEXT_DIM))
+                .child(div().text_sm().text_color(rgb(ui::TEXT_DIM()))
                     .child(self.tr("The clipboard contains line breaks. Pasting may run commands in the active pane.")))
                 .child(div().flex().flex_wrap().gap_2()
                     .child(button("paste-cancel", self.tr("Cancel (Esc)"), false).on_click(cx.listener(
@@ -1673,14 +1731,14 @@ impl Workspace {
                 .py_1()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(if selected { ui::ACCENT } else { ui::DIVIDER }))
-                .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG }))
-                .text_color(rgb(if enabled { ui::TEXT } else { ui::TEXT_DIM }))
-                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG))))
+                .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
+                .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG() }))
+                .text_color(rgb(if enabled { ui::TEXT() } else { ui::TEXT_DIM() }))
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
                 .child(label)
         };
         let destinations = div().flex().flex_wrap().items_center().gap_2().text_sm()
-            .child(div().text_color(rgb(ui::TEXT_DIM)).child(self.tr("Open in")))
+            .child(div().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Open in")))
             .child(destination_button("picker-new-tab", self.tr("New tab"), !use_split, true).on_click(cx.listener(
                 |this, _, _, cx| this.set_picker_destination(PickerDestination::NewTab, cx)
             )))
@@ -1716,9 +1774,9 @@ impl Workspace {
                     .px_3()
                     .rounded_md()
                     .border_1()
-                    .when(can_select, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG))))
-                    .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG }))
-                    .border_color(rgb(if selected { ui::ACCENT } else { ui::DIVIDER }))
+                    .when(can_select, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
+                    .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG() }))
+                    .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_picker_row(row, generation, cx)))
                     .child(
                         div()
@@ -1726,15 +1784,15 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().text_color(rgb(ui::TEXT)).child(profile.name.clone()))
-                            .child(div().truncate().text_xs().text_color(rgb(vector::DIM)).child(detail)),
+                            .child(div().truncate().text_color(rgb(ui::TEXT())).child(profile.name.clone()))
+                            .child(div().truncate().text_xs().text_color(rgb(vector::DIM())).child(detail)),
                     )
-                    .child(div().text_xs().text_color(rgb(vector::DIM)).child(self.tr(kind)))
+                    .child(div().text_xs().text_color(rgb(vector::DIM())).child(self.tr(kind)))
                     .when(!available, |d| {
                         d.child(div().text_xs().text_color(rgb(0xe5b567)).child(self.tr("Duplicate ID")))
                     })
                     .when(available && profile.id == picker.default_id, |d| {
-                        d.child(div().text_xs().text_color(rgb(ui::ACCENT)).child(self.tr("Default")))
+                        d.child(div().text_xs().text_color(rgb(ui::ACCENT())).child(self.tr("Default")))
                     }),
             );
         }
@@ -1745,9 +1803,9 @@ impl Workspace {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(ui::BODY_BG))
-            .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG))))
-            .when(!enabled, |d| d.text_color(rgb(ui::TEXT_DIM)))
+            .bg(rgb(ui::BODY_BG()))
+            .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG()))))
+            .when(!enabled, |d| d.text_color(rgb(ui::TEXT_DIM())))
             .child(label);
         let filter_detail = if let Some(id) = picker.filter_id() {
             format!("{} · {id}", picker.filter_label())
@@ -1761,17 +1819,17 @@ impl Workspace {
         let marked = picker.composition.text();
         let search = div().flex().items_center().gap_2().px_3().py_2().rounded_md()
             .when(tight, |d| d.py_1())
-            .border_1().border_color(rgb(ui::ACCENT)).bg(rgb(ui::BODY_BG))
-            .child(div().flex_shrink_0().text_sm().text_color(rgb(ui::TEXT_DIM)).child(self.tr("Search")))
+            .border_1().border_color(rgb(ui::ACCENT())).bg(rgb(ui::BODY_BG()))
+            .child(div().flex_shrink_0().text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Search")))
             .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden()
                 .child(div().min_w_0().truncate().text_color(rgb(if query.is_empty() && marked.is_empty() {
-                    ui::TEXT_DIM
-                } else { ui::TEXT }))
+                    ui::TEXT_DIM()
+                } else { ui::TEXT() }))
                     .child(if query.is_empty() && marked.is_empty() {
                         self.tr("Name, group, or ID").to_owned()
                     } else { query.to_owned() }))
                 .when(!marked.is_empty(), |d| d.child(div().min_w_0().truncate()
-                    .text_color(rgb(ui::ACCENT)).child(marked.to_owned())))
+                    .text_color(rgb(ui::ACCENT())).child(marked.to_owned())))
                 .child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                     if search_focus.is_focused(window) && let Some(entity) = search_entity.upgrade() {
                         window.handle_input(&search_focus, ElementInputHandler::new(bounds, entity), cx);
@@ -1790,7 +1848,7 @@ impl Workspace {
             ));
         let groups = div()
             .flex().items_center().gap_2().text_sm()
-            .child(div().flex_shrink_0().text_color(rgb(ui::TEXT_DIM)).child(self.tr("Group")))
+            .child(div().flex_shrink_0().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Group")))
             .child(group_control("profile-group-prev", "‹", true).on_click(cx.listener(
                 |this, _, _, cx| this.change_picker_filter(Some(false), cx)
             )))
@@ -1798,7 +1856,7 @@ impl Workspace {
             .child(group_control("profile-group-next", "›", true).on_click(cx.listener(
                 |this, _, _, cx| this.change_picker_filter(Some(true), cx)
             )))
-            .child(div().flex_shrink_0().text_color(rgb(ui::TEXT_DIM)).child(
+            .child(div().flex_shrink_0().text_color(rgb(ui::TEXT_DIM())).child(
                 self.locale().profile_count(count)
             ))
             .when(picker.is_filtered(), |d| d.child(
@@ -1813,7 +1871,7 @@ impl Workspace {
             .when(picker.can_filter(), |d| d.child(groups))
             .child(search)
             .when(count == 0, |d| d.child(div().px_2().py_3()
-                .text_sm().text_color(rgb(ui::TEXT_DIM)).child(self.tr("No matching profiles"))))
+                .text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("No matching profiles"))))
             .child(rows.max_h(px(420.)));
         let body = if wide {
             div().flex().flex_row().gap_3().min_h_0().overflow_hidden()
@@ -1845,14 +1903,14 @@ impl Workspace {
                     .when(tight, |d| d.gap(px(2.)).py_1())
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(ui::DIVIDER))
-                    .bg(rgb(ui::TAB_BAR_BG))
+                    .border_color(rgb(ui::DIVIDER()))
+                    .bg(rgb(ui::TAB_BAR_BG()))
                     .child(div().flex().flex_wrap().items_center().gap_2()
                         .child(div().flex_1().min_w_0().text_xl().child(self.tr("Open a profile")))
                         .child(div().id("profile-preview-plan").px_3().py_1().rounded_md()
-                            .bg(rgb(vector::ACTIVE))
-                            .text_color(rgb(if can_preview { vector::ACCENT } else { vector::DIM }))
-                            .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE))))
+                            .bg(rgb(vector::ACTIVE()))
+                            .text_color(rgb(if can_preview { vector::ACCENT() } else { vector::DIM() }))
+                            .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE()))))
                             .child(self.tr("Preview plan"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -1863,10 +1921,10 @@ impl Workspace {
                         .child(self.tr("Profiles changed. Close and reopen the list."))))
                     .child(body)
                     .child(div().flex().items_center().justify_between().gap_2().flex_shrink_0()
-                        .border_t_1().border_color(rgb(ui::DIVIDER)).pt_2()
+                        .border_t_1().border_color(rgb(ui::DIVIDER())).pt_2()
                         .when(tight, |d| d.pt_1())
                         .child(div().min_w_0().flex_1().text_xs()
-                            .text_color(rgb(if caution { 0xe5b567 } else { ui::TEXT_DIM }))
+                            .text_color(rgb(if caution { 0xe5b567 } else { ui::TEXT_DIM() }))
                             // Keep space for the selected profile as the action changes.
                             .child(self.tr(caption)))
                         .child(destination_button("picker-explicit-open", self.tr("Open selected"), can_preview, can_preview)
@@ -1909,7 +1967,7 @@ impl Workspace {
                             fresh.then_some("Enter Open"),
                             Some(if self.picker_back_escape_guard { "Close profiles to exit" } else { "Esc Cancel" }),
                         ];
-                        div().flex().flex_wrap().gap_x_3().gap_y_1().text_xs().text_color(rgb(ui::TEXT_DIM))
+                        div().flex().flex_wrap().gap_x_3().gap_y_1().text_xs().text_color(rgb(ui::TEXT_DIM()))
                             .children(hints.into_iter().flatten().map(|hint| {
                                 div().flex_shrink_0().whitespace_nowrap().child(self.tr(hint))
                             }))
@@ -1927,7 +1985,7 @@ impl Workspace {
         let active = self.divider_drag.is_some_and(|drag| drag.id == id);
         let handle = div().id(("split-divider", id)).occlude().flex_shrink_0()
             .flex().items_center().justify_center()
-            .bg(rgb(if active { 0x24364d } else { ui::BODY_BG }))
+            .bg(rgb(if active { 0x24364d } else { ui::BODY_BG() }))
             .hover(|d| d.bg(rgb(0x24364d)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
@@ -1937,7 +1995,7 @@ impl Workspace {
                 if reset { this.set_divider_ratio(id, 0.5, cx); }
                 cx.notify();
             }));
-        let grip = div().rounded_sm().bg(rgb(if active { ui::ACCENT } else { ui::DIVIDER }));
+        let grip = div().rounded_sm().bg(rgb(if active { ui::ACCENT() } else { ui::DIVIDER() }));
         match axis {
             Axis::Horizontal => handle.w(px(DIVIDER_PX)).h_full().cursor_ew_resize()
                 .child(grip.w(px(2.)).h(px(26.))),
@@ -2007,7 +2065,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .when(multi, |d| {
-                        d.border_1().border_color(rgb(if *id == focused { vector::ACCENT } else { vector::LINE }))
+                        d.border_1().border_color(rgb(if *id == focused { vector::ACCENT() } else { vector::LINE() }))
                     })
                     .when(ended, |d| d.child(div().flex_shrink_0().px_2().py_1()
                         .text_xs().bg(rgb(0x473622)).text_color(rgb(0xffda9a))
@@ -2181,18 +2239,21 @@ fn toolbar_slot(id: &'static str, width: f32) -> Stateful<Div> {
         .w(px(width)).h_full()
 }
 
-// Workbench frame palette. Terminal output colors remain profile-controlled.
+// Workbench frame palette, resolved from the active design theme (`crate::design`).
+// Terminal output colors remain profile-controlled.
+#[allow(non_snake_case)]
 mod vector {
-    pub(super) const SHELL: u32 = 0x0e1319;
-    pub(super) const BAR: u32 = 0x121922;
-    pub(super) const ACTIVE: u32 = 0x1b2932;
-    pub(super) const HOVER: u32 = 0x1a2530;
-    pub(super) const TAG_ACTIVE: u32 = 0x213b3c;
-    pub(super) const TAG_IDLE: u32 = 0x1b2530;
-    pub(super) const LINE: u32 = 0x2a3845;
-    pub(super) const TEXT: u32 = 0xe8f1f6;
-    pub(super) const DIM: u32 = 0xa7bac8;
-    pub(super) const ACCENT: u32 = 0x62e2cf;
+    use crate::design::tk;
+    pub(super) fn SHELL() -> u32 { tk().c.canvas }
+    pub(super) fn BAR() -> u32 { tk().c.chrome }
+    pub(super) fn ACTIVE() -> u32 { tk().c.raised }
+    pub(super) fn HOVER() -> u32 { tk().c.hover }
+    pub(super) fn TAG_ACTIVE() -> u32 { tk().c.accent_wash }
+    pub(super) fn TAG_IDLE() -> u32 { tk().c.surface }
+    pub(super) fn LINE() -> u32 { tk().c.line }
+    pub(super) fn TEXT() -> u32 { tk().c.text }
+    pub(super) fn DIM() -> u32 { tk().c.text_muted }
+    pub(super) fn ACCENT() -> u32 { tk().c.accent }
 }
 
 fn is_side_location(location: TabsLocation) -> bool {
@@ -2220,8 +2281,8 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(vector::SHELL))
-            .text_color(rgb(ui::TEXT))
+            .bg(rgb(vector::SHELL()))
+            .text_color(rgb(ui::TEXT()))
             .font_family(UI_FONT)
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key_capture))
@@ -2240,6 +2301,11 @@ impl Render for Workspace {
                 .when_some(bottom_bar, |frame, bar| frame.child(bar));
         }
         let viewport = window.viewport_size();
+        if let Some(gallery) = &self.gallery {
+            return frame.child(div().flex_1().min_h_0().w_full().child(gallery.clone()))
+                .when_some(bottom_bar, |frame, bar| frame.child(bar))
+                .child(self.render_workbench_status(viewport.width, window, cx));
+        }
         let rail_width = if side { (viewport.width * 0.24).min(px(168.)) } else { px(0.) };
         // Invalidate any held release that crossed a rendered viewport change,
         // even if a later resize returns to the same dimensions.
@@ -2304,7 +2370,8 @@ impl Render for Workspace {
             .when_some(self.find.as_ref(), |body, find| body.child(self.render_find(find, cx)))
             .when_some(self.deck.as_ref(), |body, deck| {
                 body.child(self.render_deck(deck, deck_wide, reveal_deck, window, cx))
-            });
+            })
+            .when(self.home, |body| body.child(self.render_welcome(window, cx)));
         let body = if let Some(rail) = rail {
             let row = div().flex().flex_row().flex_1().min_h_0().w_full();
             if location == TabsLocation::Left {
@@ -2323,7 +2390,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0()
                         .child(self.tr("Could not start the profile. Use Open profile to choose another.")))
                     .child(div().id("dismiss-launch-failure").flex_shrink_0().cursor_pointer()
-                        .px_2().rounded_md().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG)))
+                        .px_2().rounded_md().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG())))
                         .child(self.tr("Dismiss"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workspace_launch_failed = false;

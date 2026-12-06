@@ -2,6 +2,7 @@
 
 mod actions;
 mod config_file;
+mod design;
 mod i18n;
 #[cfg(feature = "settings-ui")]
 mod import_preview;
@@ -65,6 +66,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    design::init_from_env();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
     let (w, h) = std::env::var("PURRMINAL_SIZE")
         .ok()
