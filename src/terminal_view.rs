@@ -19,7 +19,7 @@ use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
 use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target};
 use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text};
-use crate::terminal_find::{Hit, Query, ResultState as FindResult};
+use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult};
 use crate::terminal_ime::{Composition, defer_key_to_platform};
 use crate::theme::Palette;
 
@@ -30,6 +30,82 @@ pub enum TerminalEvent {
     VisualBell(Instant),
     Exited { keep: bool },
     Focused,
+    /// New output arrived (drives background-tab activity dots).
+    Output,
+    /// A bell rang, regardless of the visual-bell preference.
+    BellRang,
+    /// Text was copied to the clipboard (chars).
+    Copied(usize),
+    /// Right-click outside mouse-reporting apps.
+    ContextMenu { position: Point<Pixels>, link: Option<String>, has_selection: bool },
+    /// Typed bytes to mirror into the other panes of a broadcasting tab.
+    Broadcast(Vec<u8>),
+    /// A link was opened (or failed to open) from Ctrl-click.
+    LinkOpened { target: String, ok: bool },
+}
+
+/// One hovered link: viewport row and grid columns `[start, end)`.
+#[derive(Clone, Debug, PartialEq)]
+struct HoverLink {
+    row: usize,
+    start: usize,
+    end: usize,
+    target: String,
+}
+
+/// Map a viewport row to text plus, for each char, its grid column.
+fn viewport_row_text<T>(term: &alacritty_terminal::term::Term<T>, row: usize) -> (String, Vec<usize>) {
+    let grid = term.grid();
+    let offset = grid.display_offset() as i32;
+    let mut text = String::new();
+    let mut cols = Vec::new();
+    if row >= grid.screen_lines() {
+        return (text, cols);
+    }
+    let line = &grid[Line(row as i32 - offset)];
+    for col in 0..grid.columns() {
+        let cell = &line[Column(col)];
+        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            continue;
+        }
+        text.push(if cell.c == '\0' { ' ' } else { cell.c });
+        cols.push(col);
+    }
+    (text, cols)
+}
+
+fn link_at<T>(term: &alacritty_terminal::term::Term<T>, row: usize, col: usize) -> Option<HoverLink> {
+    let (text, cols) = viewport_row_text(term, row);
+    crate::links::detect(&text).into_iter().find_map(|l| {
+        let start = *cols.get(l.start)?;
+        let end = cols.get(l.end).copied().unwrap_or_else(|| cols.last().map_or(0, |c| c + 1));
+        (start..end).contains(&col).then(|| HoverLink { row, start, end, target: l.target })
+    })
+}
+
+/// Open a URL or path with the desktop handler; paths resolve against $HOME.
+pub(crate) fn open_link(target: &str) -> bool {
+    let resolved = if target.contains("://") || target.starts_with("mailto:") {
+        target.to_owned()
+    } else {
+        let (path, _) = crate::links::split_location(target);
+        crate::links::resolve_path(path, dirs::home_dir().as_deref(), None).to_string_lossy().into_owned()
+    };
+    std::process::Command::new(crate::links::opener_command())
+        .arg(resolved)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// How the cursor is drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CursorPaint {
+    alpha: f32,
+    /// Fractional (col, row) while gliding.
+    glide: Option<(f32, f32)>,
 }
 
 const INPUT_STOPPED: &str = "Terminal input stopped. Some queued input may not have arrived.";
@@ -174,12 +250,25 @@ pub struct TerminalView {
     ime: Composition,
     marked_layout: Option<MarkedLayout>,
     find_result: FindResult,
+    /// All matches for the open find query; only meaningful while `find_result` is a match.
+    find_census: Option<std::sync::Arc<Census>>,
     find_revision: u64,
     ime_blur: Option<Subscription>,
     locale: Locale,
     input_notice: Option<(InputKind, &'static str)>,
     input_failed: bool,
     visual_bell_since: Option<Instant>,
+    /// Mirror typed input to sibling panes (tab broadcast mode).
+    pub broadcast: bool,
+    hover_link: Option<HoverLink>,
+    link_modifier: bool,
+    blink_epoch: Instant,
+    blink_task: Option<Task<()>>,
+    cursor_glide: Option<((f32, f32), (f32, f32), Instant)>,
+    cursor_last: Option<(f32, f32)>,
+    cursor_blink: bool,
+    cursor_motion: purrminal_config::CursorMotion,
+    reduced_motion: bool,
     _events: Task<()>,
 }
 
@@ -230,12 +319,18 @@ impl TerminalView {
                 let ended = batch.iter().any(|ev| matches!(ev, SessionEvent::Exited));
                 let alive = this.update(cx, |view, cx| {
                     let mut last_bell: Option<Instant> = None;
+                    if batch.iter().any(|ev| matches!(ev, SessionEvent::Wakeup)) {
+                        cx.emit(TerminalEvent::Output);
+                    }
                     for ev in batch {
                         if let SessionEvent::Bell(at) = ev {
                             last_bell = Some(last_bell.map_or(at, |old| old.max(at)));
                         } else {
                             view.handle_session_event(ev, cx);
                         }
+                    }
+                    if last_bell.is_some() && !view.exited {
+                        cx.emit(TerminalEvent::BellRang);
                     }
                     if let Some(at) = last_bell && !view.exited
                         && view.visual_bell_since.is_some_and(|enabled| enabled <= at)
@@ -269,12 +364,23 @@ impl TerminalView {
             ime: Composition::default(),
             marked_layout: None,
             find_result: FindResult::default(),
+            find_census: None,
             find_revision: 0,
             ime_blur: None,
             locale: Locale::for_config(config),
             input_notice: None,
             input_failed: false,
             visual_bell_since: (config.terminal.bell == Bell::Visual).then(Instant::now),
+            broadcast: false,
+            hover_link: None,
+            link_modifier: false,
+            blink_epoch: Instant::now(),
+            blink_task: None,
+            cursor_glide: None,
+            cursor_last: None,
+            cursor_blink: config.appearance.cursor_blink,
+            cursor_motion: config.appearance.cursor_motion,
+            reduced_motion: config.appearance.reduced_motion,
             _events: task,
         }
     }
@@ -343,6 +449,10 @@ impl TerminalView {
         }
         self.palette = terminal_palette(config, profile_scheme);
         self.font_family = config.appearance.font.clone().into();
+        self.cursor_blink = config.appearance.cursor_blink;
+        self.cursor_motion = config.appearance.cursor_motion;
+        self.reduced_motion = config.appearance.reduced_motion;
+        self.blink_task = None;
         if !self.exited {
             self.session.term.lock().unwrap().set_default_cursor_shape(preferred_cursor_shape(config));
         }
@@ -367,11 +477,38 @@ impl TerminalView {
     }
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.session.term.lock().unwrap().selection_to_string() {
+        let text = self.session.term.lock().unwrap().selection_to_string();
+        if let Some(s) = text {
             if !s.is_empty() {
+                let n = s.chars().count();
                 cx.write_to_clipboard(ClipboardItem::new_string(s));
+                cx.emit(TerminalEvent::Copied(n));
             }
         }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.session.term.lock().unwrap().selection.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// Drop scrollback history (the visible screen stays).
+    pub fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        let mut term = self.session.term.lock().unwrap();
+        term.view_mut().scroll_display(Scroll::Bottom);
+        term.clear_history();
+        term.view_mut().selection = None;
+        drop(term);
+        if self.find_result.invalidate() {
+            cx.emit(TerminalEvent::FindChanged);
+        }
+        cx.notify();
+    }
+
+    /// Input mirrored from a broadcasting sibling; never re-broadcast.
+    pub fn write_broadcast(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.broadcast, false);
+        self.write_typed(bytes, cx);
+        self.broadcast = was;
     }
 
     pub fn is_alternate_screen(&self) -> bool {
@@ -468,16 +605,25 @@ impl TerminalView {
                 nav.unwrap_or(FindDirection::Right), revision,
             );
             self.find_revision = revision;
+            let current = self.find_result.hit().and_then(|hit| hit.validated_range(grid.view_mut())).cloned();
+            self.find_census = query.census(grid.view_mut(), current.as_ref()).map(std::sync::Arc::new);
         }
         cx.notify();
     }
 
     pub fn clear_find(&mut self, cx: &mut Context<Self>) {
         self.find_result = FindResult::Idle;
+        self.find_census = None;
         cx.notify();
     }
 
     pub fn find_label(&self) -> &'static str { self.find_result.label() }
+
+    /// "3 / 17" while a match is current; `None` otherwise.
+    pub fn find_count(&self) -> Option<String> {
+        self.find_result.hit()?;
+        self.find_census.as_ref().map(|c| c.label())
+    }
 
     pub fn screen_rows(&self) -> usize {
         self.session.size().rows
@@ -489,6 +635,7 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        self.blink_epoch = Instant::now();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         let chord = Chord {
@@ -528,6 +675,10 @@ impl TerminalView {
         }
         if !bounded {
             let _ = self.session.write(bytes);
+        }
+        self.blink_epoch = Instant::now();
+        if self.broadcast && accepted {
+            cx.emit(TerminalEvent::Broadcast(bytes.to_vec()));
         }
         // A native IME commit clears its mark even on a coalesced refusal.
         cx.notify();
@@ -586,6 +737,23 @@ impl TerminalView {
             // GPUI's tracked element may still take focus for a secondary
             // click. Verify the actual handle in the workspace effect.
             cx.emit(TerminalEvent::Focused);
+            if ev.button == MouseButton::Right {
+                let link = self.link_under(ev.position).map(|l| l.target);
+                let has_selection = self.has_selection();
+                cx.emit(TerminalEvent::ContextMenu { position: ev.position, link, has_selection });
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if ev.button == MouseButton::Left && report.is_none() && ev.click_count == 1
+            && (ev.modifiers.control || ev.modifiers.platform) && !ev.modifiers.shift && !ev.modifiers.alt
+            && let Some(link) = self.link_under(ev.position)
+        {
+            window.focus(&self.focus_handle);
+            cx.emit(TerminalEvent::Focused);
+            let ok = open_link(&link.target);
+            cx.emit(TerminalEvent::LinkOpened { target: link.target, ok });
+            cx.stop_propagation();
             return;
         }
         window.focus(&self.focus_handle);
@@ -632,9 +800,28 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn link_under(&self, pos: Point<Pixels>) -> Option<HoverLink> {
+        let cell = self.metrics.get().report_cell(pos, self.session.size())?;
+        let term = self.session.term.lock().unwrap();
+        link_at(&term, cell.1.checked_sub(1)?, cell.0.checked_sub(1)?)
+    }
+
+    fn update_hover_link(&mut self, pos: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let next = if self.mouse_report_enabled(true) && !modifiers.shift { None } else { self.link_under(pos) };
+        let modifier = modifiers.control || modifiers.platform;
+        if next != self.hover_link || modifier != self.link_modifier {
+            self.hover_link = next;
+            self.link_modifier = modifier;
+            cx.notify();
+        }
+    }
+
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
             self.copy_drag.cancel_owner(self.pane_id);
+            if ev.pressed_button.is_none() {
+                self.update_hover_link(ev.position, ev.modifiers, cx);
+            }
             return;
         }
         let (p, side) = self.grid_point(ev.position);
@@ -676,7 +863,9 @@ impl TerminalView {
         });
         drop(term);
         if let Some(text) = text {
+            let n = text.chars().count();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.emit(TerminalEvent::Copied(n));
         }
         cx.notify();
     }
@@ -990,10 +1179,81 @@ impl TerminalView {
     }
 }
 
+impl TerminalView {
+    /// Blink alpha and glide position for this frame; schedules the next wake.
+    fn cursor_paint(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> CursorPaint {
+        use crate::cursor_motion::{blink_alpha, glide, next_change_ms, should_glide};
+        use purrminal_config::CursorMotion;
+        let now = Instant::now();
+        // Track the live cursor cell for glide.
+        let (cur, visible) = {
+            let term = self.session.term.lock().unwrap();
+            let content = term.renderable_content();
+            let offset = content.display_offset as i32;
+            let p = content.cursor.point;
+            ((p.column.0 as f32, (p.line.0 + offset) as f32), content.display_offset == 0)
+        };
+        let gliding = self.cursor_motion == CursorMotion::Glide && !self.reduced_motion && focused && visible;
+        let mut glide_pos = None;
+        if gliding {
+            if self.cursor_last != Some(cur) {
+                if let Some(last) = self.cursor_last && should_glide(self.current_glide_pos(now).unwrap_or(last), cur) {
+                    let from = self.current_glide_pos(now).unwrap_or(last);
+                    self.cursor_glide = Some((from, cur, now));
+                } else {
+                    self.cursor_glide = None;
+                }
+                self.cursor_last = Some(cur);
+            }
+            if let Some((from, to, since)) = self.cursor_glide {
+                let ms = now.saturating_duration_since(since).as_millis() as u64;
+                let (pos, more) = glide(from, to, ms);
+                if more {
+                    glide_pos = Some(pos);
+                    window.request_animation_frame();
+                } else {
+                    self.cursor_glide = None;
+                }
+            }
+        } else {
+            self.cursor_last = Some(cur);
+            self.cursor_glide = None;
+        }
+        let blinking = self.cursor_blink && focused && window.is_window_active();
+        if !blinking {
+            self.blink_task = None;
+            return CursorPaint { alpha: 1.0, glide: glide_pos };
+        }
+        let smooth = self.cursor_motion != CursorMotion::Off && !self.reduced_motion;
+        let elapsed = now.saturating_duration_since(self.blink_epoch).as_millis() as u64;
+        let alpha = blink_alpha(elapsed, smooth);
+        let wait = next_change_ms(elapsed, smooth);
+        if wait == 0 {
+            window.request_animation_frame();
+        } else if self.blink_task.is_none() {
+            let timer = cx.background_executor().timer(std::time::Duration::from_millis(wait));
+            self.blink_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                timer.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.blink_task = None;
+                    cx.notify();
+                });
+            }));
+        }
+        CursorPaint { alpha, glide: glide_pos }
+    }
+
+    fn current_glide_pos(&self, now: Instant) -> Option<(f32, f32)> {
+        let (from, to, since) = self.cursor_glide?;
+        Some(crate::cursor_motion::glide(from, to, now.saturating_duration_since(since).as_millis() as u64).0)
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let term = self.session.term.clone();
         let find_hit = self.find_result.hit().cloned();
+        let find_census = find_hit.as_ref().and(self.find_census.clone());
         let palette = self.palette;
         let focused = !self.exited && self.focus_handle.is_focused(window);
         if self.ime_blur.is_none() {
@@ -1024,6 +1284,9 @@ impl Render for TerminalView {
         let notice = self.input_notice_text();
         let has_notice = notice.is_some();
         let notice = notice.filter(|_| !compact_notice_bounds(metrics.get().bounds));
+        let cursor_paint = self.cursor_paint(focused, window, cx);
+        let hover = self.hover_link.clone().map(|l| (l, self.link_modifier));
+        let link_color = palette.cursor;
 
         div()
             .id("terminal")
@@ -1037,6 +1300,18 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_modifiers_changed(cx.listener(|view, ev: &ModifiersChangedEvent, _, cx| {
+                let armed = ev.modifiers.control || ev.modifiers.platform;
+                if view.hover_link.is_some() && armed != view.link_modifier {
+                    view.link_modifier = armed;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered && view.hover_link.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -1079,8 +1354,19 @@ impl Render for TerminalView {
                         });
                         let cursor = paint_grid(
                             &term, &palette, &font, font_size, cell_w, line_h, focused, bounds,
-                            find_hit.as_ref(), window, cx,
+                            find_hit.as_ref(), find_census.as_deref(), cursor_paint, window, cx,
                         );
+                        if let Some((link, armed)) = &hover {
+                            let o = point(bounds.origin.x + px(link.start as f32 * cell_w),
+                                bounds.origin.y + px((link.row + 1) as f32 * line_h - 2.));
+                            let w = px((link.end - link.start) as f32 * cell_w);
+                            let mut c = hsla(link_color);
+                            c.a = if *armed { 0.95 } else { 0.45 };
+                            window.paint_quad(fill(Bounds::new(o, size(w, px(1.))), c));
+                            if *armed {
+                                window.set_window_cursor_style(CursorStyle::PointingHand);
+                            }
+                        }
                         if focused && let Some(entity) = ime_entity.upgrade() {
                             window.handle_input(&ime_focus, ElementInputHandler::new(cursor, entity), cx);
                             if let Some(line) = &marked {
@@ -1202,8 +1488,17 @@ struct PaintSnapshot {
 
 /// Capture only the viewport while holding the terminal lock. Everything
 /// needed by GPUI's shaper and renderer must be owned by the snapshot.
+#[cfg(test)]
 fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+) -> PaintSnapshot {
+    snapshot_grid_with(term, palette, focused, find_hit, None)
+}
+
+/// `invert_block`: draw a focused block cursor by inverting its cells.
+fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
+    term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+    census: Option<&Census>,
 ) -> PaintSnapshot {
     let content = term.renderable_content();
     let grid = term.grid();
@@ -1214,6 +1509,29 @@ fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
     let find_span = find_hit.and_then(|hit| hit.validated_paint_range(
         term, Line(-offset), Line(rows as i32 - 1 - offset),
     ));
+    // Other matches in view get a quiet wash so the eye can scan them all.
+    // A viewport mask keeps this O(cells) however many matches are on screen.
+    let mut others = Vec::new();
+    if let Some(c) = census {
+        others = vec![false; rows * cols];
+        for m in c.in_lines(Line(-offset), Line(rows as i32 - 1 - offset)) {
+            if find_span.is_some_and(|cur| cur == m) {
+                continue;
+            }
+            for line in m.start().line.0..=m.end().line.0 {
+                let row = line + offset;
+                if row < 0 || row >= rows as i32 {
+                    continue;
+                }
+                let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
+                let to = if line == m.end().line.0 { m.end().column.0 } else { cols - 1 };
+                for col in from..=to.min(cols - 1) {
+                    others[row as usize * cols + col] = true;
+                }
+            }
+        }
+    }
+    let other_bg = blend(0xf6bd65, palette.background, 0.30);
     let cursor_shape = content.cursor.shape;
     let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && cursor_shape != CursorShape::Hidden;
     let cursor_row = content.cursor.point.line.0 + offset;
@@ -1257,6 +1575,9 @@ fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
             }
             if selection.is_some_and(|s| s.contains(point)) {
                 bg = sel_bg;
+            }
+            if others.get(row * cols + col).copied().unwrap_or(false) {
+                bg = other_bg;
             }
             if find_span.is_some_and(|span| span.contains(&point)) {
                 bg = 0xf6bd65;
@@ -1345,11 +1666,15 @@ fn paint_grid(
     focused: bool,
     bounds: Bounds<Pixels>,
     find_hit: Option<&Hit>,
+    census: Option<&Census>,
+    cursor_paint: CursorPaint,
     window: &mut Window,
     cx: &mut App,
 ) -> Bounds<Pixels> {
+    // A fading or gliding block is drawn as a translucent quad instead of inverted cells.
+    let soft = focused && (cursor_paint.alpha < 1.0 || cursor_paint.glide.is_some());
     let PaintSnapshot { bgs, batches, rows, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
-        snapshot_grid(&term.lock().unwrap(), palette, focused, find_hit);
+        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit, census);
     let origin = bounds.origin;
     let cell_origin = |col: usize, row: usize| point(origin.x + px(col as f32 * cell_w), origin.y + px(row as f32 * line_h));
 
@@ -1362,10 +1687,18 @@ fn paint_grid(
 
     // Unfocused / non-block cursor.
     if show_cursor && cursor_row >= 0 && (cursor_row as usize) < rows {
-        let o = cell_origin(cursor_col, cursor_row as usize);
-        let c = hsla(palette.cursor);
+        let o = match cursor_paint.glide {
+            Some((gc, gr)) if focused => point(origin.x + px(gc * cell_w), origin.y + px(gr * line_h)),
+            _ => cell_origin(cursor_col, cursor_row as usize),
+        };
+        let mut c = hsla(palette.cursor);
+        if focused {
+            c.a *= cursor_paint.alpha;
+        }
         let width = px(cell_w * cursor_cols as f32);
-        if !focused {
+        if soft && matches!(cursor_shape, CursorShape::Block | CursorShape::HollowBlock) {
+            window.paint_quad(fill(Bounds::new(o, size(width, px(line_h))), c));
+        } else if !focused {
             window.paint_quad(outline(Bounds::new(o, size(width, px(line_h))), c, BorderStyle::Solid));
         } else if cursor_shape == CursorShape::Beam {
             window.paint_quad(fill(Bounds::new(o, size(px(2.), px(line_h))), c));

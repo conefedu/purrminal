@@ -215,6 +215,12 @@ impl VersionedTerm {
         self.content_revision = self.content_revision.wrapping_add(1);
     }
 
+    /// Drop scrollback; advances the stamp like any other content change.
+    pub(crate) fn clear_history(&mut self) {
+        self.term.grid_mut().clear_history();
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
     fn resize_grid(&mut self, size: GridSize) {
         self.term.resize(size);
         self.content_revision = self.content_revision.wrapping_add(1);
