@@ -2,13 +2,20 @@
 use super::*;
 use crate::workbench_model::{Choice, DeckAction, Destination, DestinationTitle, Scope, Target, tab_name};
 
-const INK: u32 = 0xe8f1f6;
-const SUBTLE: u32 = 0xa7bac8;
-const TEAL: u32 = 0x62e2cf;
-const LINE: u32 = 0x36495a;
-const SURFACE: u32 = 0x14212c;
-const WELL: u32 = 0x0e1821;
-const SELECTED: u32 = 0x203a44;
+#[allow(non_snake_case)]
+fn INK() -> u32 { crate::design::tk().c.text }
+#[allow(non_snake_case)]
+fn SUBTLE() -> u32 { crate::design::tk().c.text_muted }
+#[allow(non_snake_case)]
+fn TEAL() -> u32 { crate::design::tk().c.accent }
+#[allow(non_snake_case)]
+fn LINE() -> u32 { crate::design::tk().c.line_strong }
+#[allow(non_snake_case)]
+fn SURFACE() -> u32 { crate::design::tk().c.raised }
+#[allow(non_snake_case)]
+fn WELL() -> u32 { crate::design::tk().c.sunken }
+#[allow(non_snake_case)]
+fn SELECTED() -> u32 { crate::design::tk().c.accent_wash }
 
 // Identity follows the command or destination instead of its current list rank.
 fn deck_row_id(choice: Choice) -> ElementId {
@@ -23,10 +30,10 @@ fn deck_row_id(choice: Choice) -> ElementId {
 
 fn deck_confirm_button(id: &'static str, enabled: bool) -> Stateful<Div> {
     div().id(id).px_3().py_2().border_1()
-        .border_color(rgb(if enabled { TEAL } else { LINE }))
-        .bg(rgb(if enabled { SELECTED } else { WELL }))
-        .text_color(rgb(if enabled { INK } else { SUBTLE }))
-        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+        .border_color(rgb(if enabled { TEAL() } else { LINE() }))
+        .bg(rgb(if enabled { SELECTED() } else { WELL() }))
+        .text_color(rgb(if enabled { INK() } else { SUBTLE() }))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
 }
 
 // Written by the results list after prepaint has stored its clip and row bounds.
@@ -387,11 +394,11 @@ impl Workspace {
             { true }
         };
         toolbar_slot("workbench-button", 83.).gap_2()
-            .border_l_1().border_color(rgb(LINE))
-            .text_color(rgb(if enabled { TEAL } else { SUBTLE }))
-            .when(self.deck.is_some(), |b| b.bg(rgb(SELECTED)))
-            .when(enabled, |b| b.cursor_pointer().hover(|b| b.bg(rgb(SELECTED))))
-            .child(div().size(px(7.)).border_1().border_color(rgb(TEAL)))
+            .border_l_1().border_color(rgb(LINE()))
+            .text_color(rgb(if enabled { TEAL() } else { SUBTLE() }))
+            .when(self.deck.is_some(), |b| b.bg(rgb(SELECTED())))
+            .when(enabled, |b| b.cursor_pointer().hover(|b| b.bg(rgb(SELECTED()))))
+            .child(div().size(px(7.)).border_1().border_color(rgb(TEAL())))
             .child(self.tr("Deck"))
             .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::Workbench, window, cx)))
     }
@@ -435,8 +442,8 @@ impl Workspace {
     fn render_session_map(&self, deck: &Deck, target: Option<Target>, wide: bool, cx: &mut Context<Self>) -> Div {
         let preview = target.and_then(|target| self.resolve_deck_target(target));
         let Some((index, selected_pane)) = preview else {
-            return div().px_2().py_2().text_xs().text_color(rgb(SUBTLE))
-                .border_1().border_color(rgb(LINE)).bg(rgb(WELL)).child(self.tr(match target {
+            return div().px_2().py_2().text_xs().text_color(rgb(SUBTLE()))
+                .border_1().border_color(rgb(LINE())).bg(rgb(WELL())).child(self.tr(match target {
                     Some(target) if self.deck_unavailable_tab_survives(target) => "Landing pane closed · reopen Sessions",
                     Some(_) => "Layout unavailable · destination closed",
                     None => "No layout to preview",
@@ -444,7 +451,7 @@ impl Workspace {
         };
         let tab = self.tabs.get(index).expect("resolved tab");
         let tab_id = tab.id;
-        let mut diagram = div().relative().flex_shrink_0().overflow_hidden().bg(rgb(LINE))
+        let mut diagram = div().relative().flex_shrink_0().overflow_hidden().bg(rgb(LINE()))
             .when(wide, |map| map.w_full().h(px(104.)))
             .when(!wide, |map| map.w(px(204.)).max_w(relative(0.52)).h(px(60.)));
         let rects = tab.panes.layout(crate::panes::Rect { x: 0., y: 0., w: 1., h: 1. });
@@ -457,11 +464,11 @@ impl Workspace {
             let cell = div().id(("deck-map-pane", pane)).absolute()
                 .left(relative(rect.x)).top(relative(rect.y)).w(relative(rect.w)).h(relative(rect.h))
                 .flex().items_center().justify_center().overflow_hidden()
-                .border_1().border_color(rgb(if selected { TEAL } else { LINE }))
-                .bg(rgb(if selected { 0x225646 } else { 0x182d3b }))
-                .text_color(rgb(if selected { INK } else { SUBTLE }))
+                .border_1().border_color(rgb(if selected { TEAL() } else { LINE() }))
+                .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { crate::design::tk().c.sunken }))
+                .text_color(rgb(if selected { INK() } else { SUBTLE() }))
                 .when(rect.w >= 0.22 && rect.h >= 0.29, |d| d.child(format!("{:02}", i + 1)))
-                .when(!composing, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+                .when(!composing, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // A repaint can change the selected tab before a queued click arrives.
                     let same_tab = this.deck.as_ref()
@@ -473,28 +480,28 @@ impl Workspace {
                 }));
             diagram = diagram.child(cell);
         }
-        div().flex().gap_2().px_2().py_2().text_xs().bg(rgb(WELL)).border_1().border_color(rgb(LINE))
+        div().flex().gap_2().px_2().py_2().text_xs().bg(rgb(WELL())).border_1().border_color(rgb(LINE()))
             .when(wide, |card| card.flex_col().w(px(231.)).flex_shrink_0())
             .when(!wide, |card| card.items_center().justify_between().flex_shrink_0())
             .child(div().min_w_0().flex().flex_col().gap_1()
                 .when(wide, |labels| labels.w(px(204.)).flex_shrink_0())
                 .when(!wide, |labels| labels.flex_1())
-                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(TEAL)).child(format!("{}  ·  {} {:02}  /  {} {:02}", self.tr("PREVIEW"), self.tr("TAB"), index + 1, self.tr("PANE"), selected_number)))
-                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(INK)).child(if tab.maximized && count > 1 {
+                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(TEAL())).child(format!("{}  ·  {} {:02}  /  {} {:02}", self.tr("PREVIEW"), self.tr("TAB"), index + 1, self.tr("PANE"), selected_number)))
+                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(INK())).child(if tab.maximized && count > 1 {
                     format!("{} · {}", self.deck_pane_count(count), self.tr("Zoomed"))
                 } else { self.deck_pane_count(count) }))
-                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(SUBTLE)).child(self.tr("Click a pane to jump"))))
+                .child(div().when(!wide, |line| line.truncate()).text_color(rgb(SUBTLE())).child(self.tr("Click a pane to jump"))))
             .child(diagram)
     }
 
     fn render_swap_controls(&self, deck: &Deck, tab: u64, cx: &mut Context<Self>) -> Div {
         let Some(active) = self.swap_tab(tab, deck.pane, cx) else {
-            return div().p_3().text_sm().text_color(rgb(SUBTLE)).bg(rgb(WELL))
+            return div().p_3().text_sm().text_color(rgb(SUBTLE())).bg(rgb(WELL()))
                 .child(self.tr("The source pane is no longer available."));
         };
         let source = deck.pane;
         let selected = deck.swap_destination();
-        let mut diagram = div().relative().w_full().h(px(100.)).overflow_hidden().bg(rgb(LINE));
+        let mut diagram = div().relative().w_full().h(px(100.)).overflow_hidden().bg(rgb(LINE()));
         let rects = active.panes.layout(crate::panes::Rect { x: 0., y: 0., w: 1., h: 1. });
         let mut source_number = 0;
         let mut target_number = None;
@@ -504,15 +511,15 @@ impl Workspace {
             let is_target = selectable && selected == Some(pane);
             if is_source { source_number = i + 1; }
             if is_target { target_number = Some(i + 1); }
-            let tint = if is_source { 0xe3b46b } else if is_target { TEAL } else { LINE };
-            let fill = if is_source { 0x3d3021 } else if is_target { 0x225646 } else { 0x182d3b };
+            let tint = if is_source { crate::design::tk().c.signal } else if is_target { TEAL() } else { LINE() };
+            let fill = if is_source { crate::design::components::Tone::Signal.wash(crate::design::tk().c.raised) } else if is_target { crate::design::tk().c.accent_wash } else { crate::design::tk().c.sunken };
             let number = format!("{:02}", i + 1);
             diagram = diagram.child(div().id(("swap-map-pane", pane)).absolute()
                 .left(relative(rect.x)).top(relative(rect.y)).w(relative(rect.w)).h(relative(rect.h))
                 .flex().items_center().justify_center().overflow_hidden().border_1()
-                .border_color(rgb(tint)).bg(rgb(fill)).text_color(rgb(if selectable || is_source { INK } else { SUBTLE }))
+                .border_color(rgb(tint)).bg(rgb(fill)).text_color(rgb(if selectable || is_source { INK() } else { SUBTLE() }))
                 .when(rect.w >= 0.12 && rect.h >= 0.18, |d| d.child(number))
-                .when(selectable, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+                .when(selectable, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.swap_target_is_valid(tab, source, pane, cx)
                         && let Some(d) = &mut this.deck
@@ -530,10 +537,10 @@ impl Workspace {
         let valid_choice = selected.filter(|_| target_number.is_some());
         div().flex().flex_col().gap_2().text_xs()
             .child(div().flex().gap_3()
-                .child(div().text_color(rgb(0xe3b46b)).child(format!("{} {source_number:02}", self.tr("SOURCE"))))
-                .child(div().text_color(rgb(TEAL)).child(target_number.map_or_else(|| format!("{} —", self.tr("TARGET")), |n| format!("{} {n:02}", self.tr("TARGET"))))))
+                .child(div().text_color(rgb(crate::design::tk().c.signal)).child(format!("{} {source_number:02}", self.tr("SOURCE"))))
+                .child(div().text_color(rgb(TEAL())).child(target_number.map_or_else(|| format!("{} —", self.tr("TARGET")), |n| format!("{} {n:02}", self.tr("TARGET"))))))
             .child(diagram)
-            .child(div().text_color(rgb(SUBTLE)).child(self.tr(help)))
+            .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
             .child(div().flex().justify_end()
                 .child(deck_confirm_button("apply-pane-swap", valid_choice.is_some())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -549,7 +556,7 @@ impl Workspace {
         let enabled = validation.is_ok() && !deck.search.composition.active();
         let help = validation.err().unwrap_or(self.tr("Blank uses the terminal title. The name lasts until this tab closes."));
         div().flex().flex_col().gap_2().text_xs()
-            .child(div().text_color(rgb(SUBTLE)).child(self.tr(help)))
+            .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
             .child(div().flex().justify_end()
                 .child(deck_confirm_button("save-tab-name", enabled)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -577,14 +584,14 @@ impl Workspace {
             }
         }).absolute().top_0().left_0().size_full().into_any_element();
         let input = if deck.search.text().is_empty() && !deck.search.composition.active() {
-            div().relative().min_w_0().truncate().text_color(rgb(SUBTLE)).child(self.tr(match deck.scope {
+            div().relative().min_w_0().truncate().text_color(rgb(SUBTLE())).child(self.tr(match deck.scope {
                 Scope::Actions => "Find an action",
                 Scope::Sessions => "Find open tabs or panes",
                 Scope::RenameTab(_) => "Type a tab name",
                 Scope::SwapPanes(_) => "",
             })).child(anchor)
         } else {
-            entry_run_at(&deck.search, TEAL, SELECTED, 16., Some(anchor)).flex_1()
+            entry_run_at(&deck.search, TEAL(), SELECTED(), 16., Some(anchor)).flex_1()
         };
         let keymap = self.config.keymap(Platform::current());
         let actions = if deck.scope == Scope::Actions { deck.rows() } else { Vec::new() };
@@ -708,20 +715,20 @@ impl Workspace {
             let i = start + i;
             list = list.child(div().id(deck_row_id(choice)).flex().items_center().gap_3()
                 .h(px(if sessions { 38. } else { 43. })).flex_shrink_0().px_2()
-                .border_l_2().border_color(rgb(if selected { TEAL } else { LINE }))
-                .bg(rgb(if selected { SELECTED } else { WELL }))
-                .when(available, |r| r.cursor_pointer().hover(|r| r.bg(rgb(0x25404d))))
-                .child(div().w(px(29.)).text_xs().text_color(rgb(if selected { TEAL } else { SUBTLE }))
+                .border_l_2().border_color(rgb(if selected { TEAL() } else { LINE() }))
+                .bg(rgb(if selected { SELECTED() } else { WELL() }))
+                .when(available, |r| r.cursor_pointer().hover(|r| r.bg(rgb(crate::design::tk().c.pressed))))
+                .child(div().w(px(29.)).text_xs().text_color(rgb(if selected { TEAL() } else { SUBTLE() }))
                     .child(format!("{:02}", i+1)))
                 .child(div().min_w_0().flex_1().flex().flex_col()
-                    .child(div().truncate().text_color(rgb(if available { INK } else { SUBTLE })).child(title))
-                    .child(div().truncate().text_xs().text_color(rgb(SUBTLE)).child(detail)))
+                    .child(div().truncate().text_color(rgb(if available { INK() } else { SUBTLE() })).child(title))
+                    .child(div().truncate().text_xs().text_color(rgb(SUBTLE())).child(detail)))
                 .when(!tag.is_empty(), |r| r.child(div().max_w(px(138.)).truncate().text_xs()
-                    .px_2().py(px(2.)).border_1().border_color(rgb(LINE)).text_color(rgb(SUBTLE)).child(tag)))
+                    .px_2().py(px(2.)).border_1().border_color(rgb(LINE())).text_color(rgb(SUBTLE())).child(tag)))
                 .on_click(cx.listener(move |this, _, window, cx| { this.use_deck(choice, window, cx); })));
         }
         if total == 0 {
-            list = list.child(div().p_4().bg(rgb(WELL)).text_color(rgb(SUBTLE)).child(self.tr("No results")));
+            list = list.child(div().p_4().bg(rgb(WELL())).text_color(rgb(SUBTLE())).child(self.tr("No results")));
         }
         let content = div().min_h_0().flex().gap_2()
             .when(wide_sessions, |body| body.flex_row().items_start())
@@ -736,7 +743,7 @@ impl Workspace {
         let execute_hint = format!("{} {}", if cfg!(target_os = "macos") { "⌘+Enter" } else { "Ctrl+Enter" },
             match deck.scope { Scope::Sessions => self.tr("jump"), Scope::Actions => self.tr("run"), Scope::RenameTab(_) => self.tr("save"), Scope::SwapPanes(_) => self.tr("apply") });
         div().absolute().inset_0().id("deck-backdrop").occlude().flex().justify_center()
-            .items_start().pt_3().px_3().bg(rgba(0x080e146e))
+            .items_start().pt_3().px_3().bg(rgba(crate::design::tokens::alpha(crate::design::tk().c.scrim, 0.43)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.toggle_deck(window, cx);
@@ -745,36 +752,36 @@ impl Workspace {
                 .w_full().max_w(px(if wide_sessions { 756. } else { 596. })).max_h(relative(0.96))
                 .when(!search_modes, |panel| panel.overflow_y_scroll())
                 .flex().flex_col().gap_3().p_3()
-                .bg(rgb(SURFACE)).border_1().border_color(rgb(LINE))
+                .bg(rgb(SURFACE())).border_1().border_color(rgb(LINE()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().flex().flex_shrink_0().items_center().justify_between().gap_3()
                     .child(div().flex().items_center().gap_2()
-                        .child(div().w(px(3.)).h(px(19.)).bg(rgb(TEAL)))
-                        .child(div().text_size(px(15.)).text_color(rgb(INK)).child(
+                        .child(div().w(px(3.)).h(px(19.)).bg(rgb(TEAL())))
+                        .child(div().text_size(px(15.)).text_color(rgb(INK())).child(
                             if swap.is_some() { self.tr("SWAP PANE POSITIONS") } else if rename.is_some() { self.tr("RENAME TAB") } else { self.tr("WORKBENCH") })))
                     .child(div().flex().items_center().gap_3()
-                        .child(div().text_xs().text_color(rgb(TEAL)).child(pane_label))
+                        .child(div().text_xs().text_color(rgb(TEAL())).child(pane_label))
                         .child(div().id("deck-close").px_2().h(px(26.)).flex().items_center()
-                            .border_1().border_color(rgb(LINE)).cursor_pointer()
-                            .text_color(rgb(SUBTLE)).hover(|d| d.bg(rgb(SELECTED))).child("×")
+                            .border_1().border_color(rgb(LINE())).cursor_pointer()
+                            .text_color(rgb(SUBTLE())).hover(|d| d.bg(rgb(SELECTED()))).child("×")
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_deck(window, cx))))))
                 .when(swap.is_none(), |panel| panel.child(div().relative().flex().items_center().gap_2().h(px(38.)).px_2().flex_shrink_0()
-                    .bg(rgb(WELL)).border_1().border_color(rgb(TEAL))
-                    .child(div().text_color(rgb(TEAL)).child(">"))
+                    .bg(rgb(WELL())).border_1().border_color(rgb(TEAL()))
+                    .child(div().text_color(rgb(TEAL())).child(">"))
                     .child(input)))
-                .when(search_modes, |panel| panel.child(div().flex().flex_shrink_0().items_center().justify_between().text_xs().text_color(rgb(SUBTLE))
+                .when(search_modes, |panel| panel.child(div().flex().flex_shrink_0().items_center().justify_between().text_xs().text_color(rgb(SUBTLE()))
                     .child(div().flex().items_center().gap_3()
                         .children([
                             (Scope::Actions, "ACTIONS", "scope-actions"),
                             (Scope::Sessions, "OPEN SESSIONS", "scope-sessions"),
                         ].into_iter().map(|(scope, title, id)| {
                             div().id(id).flex().items_center().px_1().h(px(18.))
-                                .text_color(rgb(if scope == deck.scope { TEAL } else { SUBTLE }))
-                                .when(scope == deck.scope, |d| d.bg(rgb(SELECTED)))
-                                .cursor_pointer().hover(|d| d.bg(rgb(SELECTED))).child(self.tr(title))
+                                .text_color(rgb(if scope == deck.scope { TEAL() } else { SUBTLE() }))
+                                .when(scope == deck.scope, |d| d.bg(rgb(SELECTED())))
+                                .cursor_pointer().hover(|d| d.bg(rgb(SELECTED()))).child(self.tr(title))
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_deck_scope(scope, cx)))
                         }))
-                        .child(div().text_color(rgb(SUBTLE))
+                        .child(div().text_color(rgb(SUBTLE()))
                             .child(match (deck.scope, cfg!(target_os = "macos")) {
                                 (Scope::Actions, true) => self.tr("⌘J Sessions"),
                                 (Scope::Actions, false) => self.tr("Ctrl+J Sessions"),
@@ -784,12 +791,12 @@ impl Workspace {
                             })))
                     .child(if total == 0 { self.tr("0 matches").into() }
                     else { format!("{}–{}  /  {}", start+1, (start+page).min(total), total) })))
-                .when(numbering_changed, |d| d.child(div().flex_shrink_0().text_xs().text_color(rgb(0xe3b46b))
+                .when(numbering_changed, |d| d.child(div().flex_shrink_0().text_xs().text_color(rgb(crate::design::tk().c.signal))
                     .child(self.tr("Positions changed · reopen Sessions to refresh number search"))))
                 .when(search_modes, |d| d.child(content))
                 .when_some(swap, |d, id| d.child(self.render_swap_controls(deck, id, cx)))
                 .when_some(rename, |d, id| d.child(self.render_tab_name_controls(deck, id, cx)))
-                .child(div().flex().flex_shrink_0().justify_between().gap_2().text_xs().text_color(rgb(SUBTLE))
+                .child(div().flex().flex_shrink_0().justify_between().gap_2().text_xs().text_color(rgb(SUBTLE()))
                     .child(if rename.is_some() { self.tr("Esc cancel") }
                         else if swap.is_some() { self.tr("↑↓ Select  ·  Esc cancel") }
                         else if total > page { self.tr("↑↓ Select  ·  PgUp/PgDn Page  ·  Esc back") }

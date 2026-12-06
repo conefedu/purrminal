@@ -121,7 +121,7 @@ impl Workspace {
             match placement {
                 Err(error) => warning(self.tr(error.message())),
                 Ok(_) if !self.passive_picker_has_budget() => div()
-                    .text_color(rgb(vector::DIM))
+                    .text_color(rgb(vector::DIM()))
                     .child(self.tr("Large configuration. Use F2 to review this profile.")),
                 Ok(placement) => match self.picker_inline_plan.as_ref()
                     .filter(|entry| entry.row == row && entry.config_generation == self.config_generation)
@@ -133,12 +133,12 @@ impl Workspace {
                 },
             }
         } else {
-            div().text_color(rgb(vector::DIM)).child(self.tr("No matching profiles"))
+            div().text_color(rgb(vector::DIM())).child(self.tr("No matching profiles"))
         };
         div().flex_1().min_w_0().min_h_0().max_h(px(420.)).flex().flex_col()
-            .gap_2().rounded_md().border_1().border_color(rgb(vector::LINE)).p_3()
+            .gap_2().rounded_md().border_1().border_color(rgb(vector::LINE())).p_3()
             .child(div().flex_shrink_0().text_lg().child(self.tr("Connection plan")))
-            .child(div().flex_shrink_0().text_xs().text_color(rgb(vector::ACCENT))
+            .child(div().flex_shrink_0().text_xs().text_color(rgb(vector::ACCENT()))
                 .child(self.tr("Offline preview · Viewing does not connect")))
             .child(div().id(("picker-inline-plan", picker.selected_row().unwrap_or(usize::MAX)))
                 .w_full().flex_1().min_h_0().overflow_y_scroll().child(content))
@@ -260,12 +260,12 @@ impl Workspace {
         };
         div().track_focus(&self.preview_focus).size_full().p_4().flex().justify_center().items_start()
             .child(div().w_full().max_w(px(620.)).max_h_full().overflow_hidden().flex().flex_col()
-                .rounded_lg().border_1().border_color(rgb(vector::LINE)).bg(rgb(vector::BAR))
+                .rounded_lg().border_1().border_color(rgb(vector::LINE())).bg(rgb(vector::BAR()))
                 .child(div().flex().flex_wrap().items_center().gap_2().px_4().py_3().flex_shrink_0()
-                    .border_b_1().border_color(rgb(vector::LINE))
+                    .border_b_1().border_color(rgb(vector::LINE()))
                     .child(div().flex_1().min_w_0().text_xl().child(self.tr("Connection plan")))
                     .child(div().id("profile-preview-back").px_3().py_1().rounded_md().cursor_pointer()
-                        .bg(rgb(vector::ACTIVE)).hover(|d| d.bg(rgb(vector::TAG_ACTIVE)))
+                        .bg(rgb(vector::ACTIVE())).hover(|d| d.bg(rgb(vector::TAG_ACTIVE())))
                         .child(self.tr("Back to profiles"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -273,25 +273,25 @@ impl Workspace {
                                 this.back_to_profiles(false, window, cx);
                             }
                         }))))
-                .child(div().flex_shrink_0().px_4().py_2().text_sm().text_color(rgb(vector::ACCENT))
+                .child(div().flex_shrink_0().px_4().py_2().text_sm().text_color(rgb(vector::ACCENT()))
                     .child(self.tr("Offline preview · Viewing does not connect")))
                 .child(div().id("profile-preview-details").w_full().flex_1().min_h_0().overflow_y_scroll()
                     .track_scroll(&self.preview_scroll).px_4().pb_3().child(content))
-                .child(div().flex_shrink_0().px_4().py_2().border_t_1().border_color(rgb(vector::LINE))
-                    .text_xs().text_color(rgb(vector::DIM)).child(self.tr("Esc Back     PgUp / PgDn Scroll"))))
+                .child(div().flex_shrink_0().px_4().py_2().border_t_1().border_color(rgb(vector::LINE()))
+                    .text_xs().text_color(rgb(vector::DIM())).child(self.tr("Esc Back     PgUp / PgDn Scroll"))))
     }
 }
 
 fn warning(message: impl Into<SharedString>) -> Div {
-    div().px_3().py_2().rounded_md().bg(rgb(0x473622)).text_color(rgb(0xffda9a))
+    div().px_3().py_2().rounded_md().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
         .child(message.into())
 }
 
 fn section(title: &'static str, rows: impl IntoIterator<Item = String>) -> Div {
-    div().w_full().flex().flex_col().gap_1().px_3().py_2().rounded_md().bg(rgb(vector::SHELL))
-        .child(div().text_xs().text_color(rgb(vector::DIM)).child(title))
+    div().w_full().flex().flex_col().gap_1().px_3().py_2().rounded_md().bg(rgb(vector::SHELL()))
+        .child(div().text_xs().text_color(rgb(vector::DIM())).child(title))
         .children(rows.into_iter().map(|row| div().w_full().min_w_0().whitespace_normal()
-            .text_color(rgb(vector::TEXT)).child(row)))
+            .text_color(rgb(vector::TEXT())).child(row)))
 }
 
 fn render_inline_summary(summary: &InlineSummary, placement: PlacementView, locale: Locale) -> Div {
@@ -427,8 +427,8 @@ fn render_plan(plan: &ConnectionPlan, placement: PlacementView, locale: crate::i
         .child(div().flex().items_center().gap_2()
             .child(div().text_lg().truncate().min_w_0().flex_1().child(plan.name.clone()))
             .child(div().flex_shrink_0().px_2().py_1().rounded_md().text_xs()
-                .bg(rgb(vector::TAG_ACTIVE)).text_color(rgb(vector::ACCENT)).child(locale.text(plan.details.type_label()))))
-        .child(div().text_xs().truncate().text_color(rgb(vector::DIM)).child(identity))
+                .bg(rgb(vector::TAG_ACTIVE())).text_color(rgb(vector::ACCENT())).child(locale.text(plan.details.type_label()))))
+        .child(div().text_xs().truncate().text_color(rgb(vector::DIM())).child(identity))
         .child(section(locale.text("Target"), target))
         .child(section(locale.text("Route"), route))
         .child(section(locale.text("Opens in"), opens_in))

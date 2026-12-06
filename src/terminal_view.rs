@@ -1096,7 +1096,7 @@ impl Render for TerminalView {
                 // must not insert terminal rows or take keyboard focus.
                 pane.child(div().absolute().right_2().top_2().max_w(relative(0.9))
                     .rounded_sm().px_2().py_1().text_xs()
-                    .bg(rgb(0x473622)).text_color(rgb(0xffda9a)).child(message))
+                    .bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning)).child(message))
             })
     }
 }

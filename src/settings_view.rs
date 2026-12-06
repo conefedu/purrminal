@@ -112,11 +112,16 @@ pub struct SettingsView {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 // Tabby-like dark chrome.
-const BG: u32 = 0x1b1b1f;
-const PANEL: u32 = 0x232329;
-const ROW: u32 = 0x2b2b33;
-const ACCENT: u32 = 0x4fa3ff;
-const TEXT: u32 = 0xdadade;
+#[allow(non_snake_case)]
+fn BG() -> u32 { crate::design::tk().c.surface }
+#[allow(non_snake_case)]
+fn PANEL() -> u32 { crate::design::tk().c.raised }
+#[allow(non_snake_case)]
+fn ROW() -> u32 { crate::design::tk().c.hover }
+#[allow(non_snake_case)]
+fn ACCENT() -> u32 { crate::design::tk().c.accent }
+#[allow(non_snake_case)]
+fn TEXT() -> u32 { crate::design::tk().c.text }
 // One frame-local index; never retained across config changes.
 struct ProfileRows<'a> {
     by_group: std::collections::HashMap<Option<&'a str>, Vec<&'a Profile>>,
@@ -148,9 +153,12 @@ impl<'a> ProfileRows<'a> {
     }
 }
 
-const DIM: u32 = 0x8a8a96;
-const WARN: u32 = 0xe5b567;
-const ERR: u32 = 0xff6b6b;
+#[allow(non_snake_case)]
+fn DIM() -> u32 { crate::design::tk().c.text_muted }
+#[allow(non_snake_case)]
+fn WARN() -> u32 { crate::design::tk().c.warning }
+#[allow(non_snake_case)]
+fn ERR() -> u32 { crate::design::tk().c.danger }
 
 impl SettingsView {
     pub(crate) fn new(
@@ -440,11 +448,11 @@ impl SettingsView {
             .py_1()
             .rounded_sm()
             .border_1()
-            .border_color(rgb(if active { ACCENT } else { 0x3a3a44 }))
-            .bg(rgb(if active { 0x24364d } else { ROW }))
-            .text_color(rgb(TEXT))
+            .border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
+            .bg(rgb(if active { crate::design::tk().c.accent_wash } else { ROW() }))
+            .text_color(rgb(TEXT()))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x34343e)))
+            .hover(|s| s.bg(rgb(crate::design::tk().c.pressed)))
             .child(self.tr(label))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
     }
@@ -457,14 +465,14 @@ impl SettingsView {
             .gap_4()
             .px_4()
             .py_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(PANEL()))
             .rounded_md()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_color(rgb(TEXT)).child(self.tr(label)))
-                    .child(div().text_xs().text_color(rgb(DIM)).child(self.tr(hint))),
+                    .child(div().text_color(rgb(TEXT())).child(self.tr(label)))
+                    .child(div().text_xs().text_color(rgb(DIM())).child(self.tr(hint))),
             )
             .child(control)
     }
@@ -483,7 +491,7 @@ impl SettingsView {
             .items_center()
             .gap_2()
             .child(self.button(SharedString::from(format!("{id}-dec")), "−", false, cx, move |t, cx| t.edit(cx, &dec)))
-            .child(div().min_w(px(64.)).text_color(rgb(TEXT)).flex().justify_center().child(value))
+            .child(div().min_w(px(64.)).text_color(rgb(TEXT())).flex().justify_center().child(value))
             .child(self.button(SharedString::from(format!("{id}-inc")), "+", false, cx, move |t, cx| t.edit(cx, &inc)));
         self.row(label, hint, buttons)
     }
@@ -536,7 +544,7 @@ impl SettingsView {
                 |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
                 |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
             ))
-            .child(self.row("Font", "Set in config.toml (free text)", div().text_color(rgb(TEXT)).child(a.font.clone())))
+            .child(self.row("Font", "Set in config.toml (free text)", div().text_color(rgb(TEXT())).child(a.font.clone())))
             .child(self.stepper_row(
                 ("Window opacity", "Background opacity, 0.3 – 1.0"),
                 "opacity",
@@ -607,7 +615,7 @@ impl SettingsView {
                 |c, v| c.terminal.warn_on_multiline_paste = v,
             ))
             .child(
-                div().px_4().pb_2().text_xs().text_color(rgb(DIM))
+                div().px_4().pb_2().text_xs().text_color(rgb(DIM()))
                     .child(self.tr("Takes effect now. Choose Save changes to keep it after restart.")),
             )
             .child(self.choice_row(
@@ -674,7 +682,7 @@ impl SettingsView {
                     .rounded_sm()
                     .bg(rgb(s.background.to_u32()))
                     .border_1()
-                    .border_color(rgb(if selected { ACCENT } else { s.background.to_u32() }))
+                    .border_color(rgb(if selected { ACCENT() } else { s.background.to_u32() }))
                     .cursor_pointer()
                     .when(narrow, |row| row.flex_wrap().gap_1())
                     .child(div().text_color(rgb(s.foreground.to_u32())).child(s.name.clone()))
@@ -768,12 +776,12 @@ impl SettingsView {
             });
         let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
             .flex().flex_col().gap_3().p_4().rounded_md()
-            .border_1().border_color(rgb(0x3a4c65)).bg(rgb(PANEL))
+            .border_1().border_color(rgb(crate::design::tk().c.line_strong)).bg(rgb(PANEL()))
             .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.set_preview_paths(paths.paths(), cx)))
             .child(div().flex().justify_between().items_center().gap_3()
                 .child(div().flex().flex_1().min_w_0().flex_col().gap_1()
-                    .child(div().text_color(rgb(TEXT)).child(self.tr("Preview Tabby YAML")))
-                    .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM))
+                    .child(div().text_color(rgb(TEXT())).child(self.tr("Preview Tabby YAML")))
+                    .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
                         .child(self.tr("Choose or drop a YAML file. Preview only: no settings change and no connection opens."))))
                 .child(controls));
         if let Some(activity) = self.preview_activity {
@@ -782,7 +790,7 @@ impl SettingsView {
                 PreviewActivity::Reading => "Reading YAML…",
             };
             panel = panel.child(div().w_full().whitespace_normal().text_xs()
-                .text_color(rgb(DIM)).child(self.tr(status)));
+                .text_color(rgb(DIM())).child(self.tr(status)));
         }
         if let Some(error) = &self.preview_error {
             let message = match error {
@@ -790,26 +798,26 @@ impl SettingsView {
                 PreviewError::MultipleFiles => self.tr("Select one YAML file at a time.").to_owned(),
                 PreviewError::Read(error) => Locale::for_config(&self.config).yaml_preview_error(*error),
             };
-            panel = panel.child(div().w_full().whitespace_normal().text_color(rgb(ERR)).child(message));
+            panel = panel.child(div().w_full().whitespace_normal().text_color(rgb(ERR())).child(message));
         }
         let Some(preview) = &self.preview else { return panel; };
         let locale = Locale::for_config(&self.config);
-        panel = panel.child(div().flex().flex_wrap().gap_2().text_color(rgb(ACCENT))
+        panel = panel.child(div().flex().flex_wrap().gap_2().text_color(rgb(ACCENT()))
             .children(locale.yaml_preview_counts(preview.total, preview.skipped, preview.warnings, preview.errors)
                 .map(|count| div().flex_shrink_0().px_1().child(count))));
         if let Some(cap) = locale.yaml_preview_cap(preview.rows.len(), preview.total) {
-            panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM)).child(cap));
+            panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(cap));
         }
         if preview.total == 0 {
-            panel = panel.child(div().text_color(rgb(DIM)).child(self.tr("No supported profiles found in this file.")));
+            panel = panel.child(div().text_color(rgb(DIM())).child(self.tr("No supported profiles found in this file.")));
         }
         for row in &preview.rows {
-            panel = panel.child(div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW))
-                .child(div().w(px(64.)).text_xs().text_color(rgb(ACCENT)).child(row.kind.to_uppercase()))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(TEXT)).child(row.name.clone()))
-                .child(div().text_xs().text_color(rgb(DIM)).child(row.group_label(self.tr("Ungrouped"))))
+            panel = panel.child(div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW()))
+                .child(div().w(px(64.)).text_xs().text_color(rgb(ACCENT())).child(row.kind.to_uppercase()))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(TEXT())).child(row.name.clone()))
+                .child(div().text_xs().text_color(rgb(DIM())).child(row.group_label(self.tr("Ungrouped"))))
                 .when(row.needs_review, |d| {
-                    d.child(div().text_xs().text_color(rgb(ERR)).child(self.tr("Needs review")))
+                    d.child(div().text_xs().text_color(rgb(ERR())).child(self.tr("Needs review")))
                 }));
         }
         panel
@@ -827,18 +835,18 @@ impl SettingsView {
         let ime_entity = cx.entity().downgrade();
         let text = entry.text();
         let field_text = if text.is_empty() && !entry.composition.active() {
-            div().text_color(rgb(DIM)).child(self.tr(placeholder))
+            div().text_color(rgb(DIM())).child(self.tr(placeholder))
         } else if !active {
             div().truncate().child(text.to_owned())
         } else {
-            entry_run(entry, ACCENT, 0x324964, 15.)
+            entry_run(entry, ACCENT(), crate::design::tk().c.accent_wash, 15.)
         };
         div().flex().flex_col().gap_1()
-            .child(div().text_color(rgb(DIM)).child(self.tr(label)))
+            .child(div().text_color(rgb(DIM())).child(self.tr(label)))
             .child(div().id(match field { Field::Name => "local-name-field", Field::Program => "local-program-field" })
                 .relative().track_focus(&focus).overflow_hidden().min_h(px(38.)).px_3().py_2()
-                .rounded_md().border_1().border_color(rgb(if active { ACCENT } else { 0x3a3a44 }))
-                .bg(rgb(ROW)).text_color(rgb(TEXT)).cursor_text()
+                .rounded_md().border_1().border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
+                .bg(rgb(ROW())).text_color(rgb(TEXT())).cursor_text()
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.focus_local_field(field, window, cx);
                 }))
@@ -853,22 +861,22 @@ impl SettingsView {
     }
 
     fn local_editor(&self, draft: &Draft, cx: &mut Context<Self>) -> Div {
-        div().max_w(px(620.)).flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL))
-            .child(div().text_lg().text_color(rgb(TEXT)).child(
+        div().max_w(px(620.)).flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL()))
+            .child(div().text_lg().text_color(rgb(TEXT())).child(
                 self.tr(if draft.adding() { "New local profile" } else { "Rename local profile" })
             ))
-            .child(div().text_color(rgb(DIM)).child(self.tr(if draft.adding() {
+            .child(div().text_color(rgb(DIM())).child(self.tr(if draft.adding() {
                 "A local terminal only. Nothing runs until you open the profile."
             } else {
                 "Only its name changes. The profile ID and launch options stay the same."
             })))
             .child(self.local_field(Field::Name, cx))
             .when(draft.adding(), |p| p.child(self.local_field(Field::Program, cx)))
-            .when(draft.adding(), |p| p.child(div().text_xs().text_color(rgb(DIM))
+            .when(draft.adding(), |p| p.child(div().text_xs().text_color(rgb(DIM()))
                 .child(self.tr("Enter an executable name or path, without arguments."))))
-            .child(div().text_xs().text_color(rgb(DIM)).child(self.tr("Ctrl+Enter applies the draft. Escape cancels.")))
+            .child(div().text_xs().text_color(rgb(DIM())).child(self.tr("Ctrl+Enter applies the draft. Escape cancels.")))
             .when_some(draft.problem, |p, problem| p.child(div().w_full().whitespace_normal()
-                .text_color(rgb(ERR)).child(self.tr(problem.label()))))
+                .text_color(rgb(ERR())).child(self.tr(problem.label()))))
             .child(div().flex().gap_2()
                 .child(self.action_button("local-apply", "Apply profile", true, cx, Self::apply_local_draft))
                 .child(self.action_button("local-cancel", "Cancel", false, cx, Self::cancel_local_draft)))
@@ -915,7 +923,7 @@ impl SettingsView {
                 heading
             };
             out = out.child(div().mt_2().text_xs()
-                .text_color(rgb(if missing { WARN } else { DIM })).child(heading));
+                .text_color(rgb(if missing { WARN() } else { DIM() })).child(heading));
             for p in ps {
                 idx += 1;
                 let conflicting_id = rows.conflicting(&p.id);
@@ -932,7 +940,7 @@ impl SettingsView {
                         .justify_between()
                         .px_4()
                         .py_2()
-                        .bg(rgb(PANEL))
+                        .bg(rgb(PANEL()))
                         .rounded_md()
                         .child(
                             div()
@@ -950,17 +958,17 @@ impl SettingsView {
                                             ProfileKind::Telnet(_) => 0x4a2d5d,
                                             ProfileKind::Local(_) => 0x2d3f5d,
                                         }))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(TEXT()))
                                         .child(badge),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .child(div().text_color(rgb(TEXT)).child(p.name.clone()))
-                                        .child(div().text_xs().text_color(rgb(DIM)).child(Self::describe(p, locale)))
+                                        .child(div().text_color(rgb(TEXT())).child(p.name.clone()))
+                                        .child(div().text_xs().text_color(rgb(DIM())).child(Self::describe(p, locale)))
                                         .when(is_fallback, |detail| detail.child(div().text_xs()
-                                            .text_color(rgb(WARN)).child(self.tr("Current fallback")))),
+                                            .text_color(rgb(WARN())).child(self.tr("Current fallback")))),
                                 ),
                         )
                         .child(div().flex().gap_2().flex_shrink_0()
@@ -969,10 +977,10 @@ impl SettingsView {
                                 move |view, window, cx| view.open_local_draft(Some(&rename_id), window, cx),
                             )))
                             .child(if conflicting_id {
-                            div().id(("duplicate", idx)).px_2().py_1().text_color(rgb(WARN))
+                            div().id(("duplicate", idx)).px_2().py_1().text_color(rgb(WARN()))
                                 .child(self.tr("Duplicate ID"))
                         } else if is_default {
-                            div().id(("default-status", idx)).px_2().py_1().text_color(rgb(DIM))
+                            div().id(("default-status", idx)).px_2().py_1().text_color(rgb(DIM()))
                                 .child(self.tr("Default profile"))
                         } else {
                             self.button(
@@ -1006,7 +1014,7 @@ impl SettingsView {
             });
             let mut keys = div().flex().gap_1();
             if seqs.is_empty() {
-                keys = keys.child(div().text_xs().text_color(rgb(DIM)).child("—"));
+                keys = keys.child(div().text_xs().text_color(rgb(DIM())).child("—"));
             }
             for s in seqs {
                 keys = keys.child(
@@ -1014,10 +1022,10 @@ impl SettingsView {
                         .px_1()
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(if conflicted { ERR } else { 0x44444f }))
-                        .bg(rgb(ROW))
+                        .border_color(rgb(if conflicted { ERR() } else { crate::design::tk().c.line_strong }))
+                        .bg(rgb(ROW()))
                         .text_xs()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(TEXT()))
                         .child(s.to_string()),
                 );
             }
@@ -1028,14 +1036,14 @@ impl SettingsView {
                     .justify_between()
                     .px_3()
                     .py_1()
-                    .bg(rgb(PANEL))
+                    .bg(rgb(PANEL()))
                     .rounded_sm()
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().text_color(rgb(TEXT)).child(self.tr(desc)))
-                            .when(overridden, |d| d.child(div().text_xs().text_color(rgb(ACCENT)).child(self.tr("custom")))),
+                            .child(div().text_color(rgb(TEXT())).child(self.tr(desc)))
+                            .when(overridden, |d| d.child(div().text_xs().text_color(rgb(ACCENT())).child(self.tr("custom")))),
                     )
                     .child(keys),
             );
@@ -1048,23 +1056,23 @@ impl SettingsView {
             .min_w_0().overflow_y_scroll().gap_1();
         let issues = self.issues();
         if issues.is_empty() {
-            return list.child(div().text_color(rgb(DIM))
+            return list.child(div().text_color(rgb(DIM()))
                 .child(self.tr("No problems found in the configuration.")));
         }
         for issue in issues {
             let (label, color) = match issue.severity {
-                Severity::Error => ("Error", ERR),
-                Severity::Warning => ("Warning", WARN),
+                Severity::Error => ("Error", ERR()),
+                Severity::Warning => ("Warning", WARN()),
             };
             list = list.child(
                 div().w_full().min_w_0().flex().flex_col().flex_shrink_0()
-                    .gap_1().px_3().py_2().bg(rgb(PANEL)).rounded_sm()
+                    .gap_1().px_3().py_2().bg(rgb(PANEL())).rounded_sm()
                     .child(div().flex().items_start().gap_2()
                         .child(div().flex_shrink_0().text_color(rgb(color)).child(self.tr(label)))
                         .child(div().flex_1().min_w_0().whitespace_normal()
-                            .text_color(rgb(DIM)).child(issue.path.clone())))
+                            .text_color(rgb(DIM())).child(issue.path.clone())))
                     .child(div().w_full().min_w_0().whitespace_normal()
-                        .text_color(rgb(TEXT)).child(issue.message.clone())),
+                        .text_color(rgb(TEXT())).child(issue.message.clone())),
             );
         }
         list
@@ -1137,8 +1145,8 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem_count = self.issues().len();
-        let mut nav = div().flex().flex_col().gap_1().w(px(210.)).p_3().bg(rgb(PANEL));
-        nav = nav.child(div().text_lg().text_color(rgb(TEXT)).mb_3().child(self.tr("Settings")));
+        let mut nav = div().flex().flex_col().gap_1().w(px(210.)).p_3().bg(rgb(PANEL()));
+        nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
         for s in Section::ALL {
             let active = s == self.section;
             let label = if s == Section::Problems && problem_count > 0 {
@@ -1153,9 +1161,9 @@ impl Render for SettingsView {
                     .py_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_color(rgb(if active { 0xffffff } else { DIM }))
-                    .when(active, |d| d.bg(rgb(0x24364d)))
-                    .hover(|d| d.bg(rgb(ROW)))
+                    .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
+                    .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
+                    .hover(|d| d.bg(rgb(ROW())))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(s, cx))),
             );
@@ -1164,18 +1172,18 @@ impl Render for SettingsView {
         if let Some(reason) = self.file.save_blocker() {
             let (reason, recovery) = Locale::for_config(&self.config).settings_load_blocker(reason);
             nav = nav
-                .child(div().text_color(rgb(WARN)).child(self.tr("Save unavailable")))
-                .child(div().mt_2().text_xs().text_color(rgb(DIM)).whitespace_normal()
+                .child(div().text_color(rgb(WARN())).child(self.tr("Save unavailable")))
+                .child(div().mt_2().text_xs().text_color(rgb(DIM())).whitespace_normal()
                     .child(format!("{reason} {recovery}")));
         } else if self.local_draft.is_some() {
-            nav = nav.child(div().text_xs().text_color(rgb(DIM)).child(self.tr("Apply or cancel the draft first.")));
+            nav = nav.child(div().text_xs().text_color(rgb(DIM())).child(self.tr("Apply or cancel the draft first.")));
         } else {
             let phase = self.save_state.get();
             let (hint, color) = match phase {
-                SaveIndicator::Neutral => (None, DIM),
-                SaveIndicator::Edited => (Some("Applied for this session. Save changes to keep them."), WARN),
-                SaveIndicator::Succeeded => (Some("Last save succeeded."), DIM),
-                SaveIndicator::Failed(_) => (Some("Last save failed."), ERR),
+                SaveIndicator::Neutral => (None, DIM()),
+                SaveIndicator::Edited => (Some("Applied for this session. Save changes to keep them."), WARN()),
+                SaveIndicator::Succeeded => (Some("Last save succeeded."), DIM()),
+                SaveIndicator::Failed(_) => (Some("Last save failed."), ERR()),
             };
             if let Some(message) = self.status.as_deref().or(hint.map(|message| self.tr(message))) {
                 nav = nav.child(div().mb_2().text_xs().text_color(rgb(color)).child(message.to_owned())
@@ -1205,7 +1213,7 @@ impl Render for SettingsView {
         div()
             .flex()
             .size_full()
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .text_sm()
             .font_family("Noto Sans CJK SC")
             .child(nav)
@@ -1217,7 +1225,7 @@ impl Render for SettingsView {
                     .when(matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
                     .p_4()
                     .gap_3()
-                    .child(div().text_xl().text_color(rgb(TEXT)).child(self.tr(self.section.label())))
+                    .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
             )
     }

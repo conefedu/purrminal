@@ -79,6 +79,29 @@ impl Locale {
         }
         match english {
             "Language" => "语言",
+            "Home" => "主页",
+            "New terminal" => "新终端",
+            "Default profile in a new tab" => "在新标签页打开默认配置",
+            "SSH, serial, telnet and local" => "SSH、串口、Telnet 与本地",
+            "Command deck" => "命令面板",
+            "Jump, rename, swap and split" => "跳转、重命名、交换与分屏",
+            "Same profile beside this pane" => "在当前分屏旁打开同一配置",
+            "Appearance, profiles, hotkeys" => "外观、配置与快捷键",
+            "Component gallery" => "组件画廊",
+            "Tokens, components, motion" => "设计令牌、组件与动效",
+            "Session console" => "会话控制台",
+            "A precise terminal for long sessions." => "为长时间会话打造的精密终端。",
+            "Return to the session" => "返回会话",
+            "Open Home from anywhere" => "随时打开主页",
+            "Profiles" => "配置",
+            "System" => "系统",
+            "Interface" => "界面",
+            "Terminal scheme" => "终端配色",
+            "Open tabs" => "已开标签页",
+            "Platform" => "平台",
+            "Interface theme" => "界面主题",
+            "Terminal colors stay per profile" => "终端配色仍按配置独立设置",
+            "Next interface theme" => "切换界面主题",
             "Interface language" => "界面语言",
             "Applies immediately. Save changes to keep this language after restart." => "立即生效。保存更改后，下次启动仍使用此语言。",
             "Settings" => "设置",
@@ -543,5 +566,19 @@ mod picker_format_tests {
         assert_eq!(zh.picker_ignored_proxy_count(2), "后续 SSH 跳板通过上一段会话连接 · 已忽略 2 项代理设置");
         assert_eq!(zh.text("Offline preview · Viewing does not connect"), "离线预览 · 查看不会发起连接");
         assert_eq!(zh.text("Target pane closed"), "目标分屏已关闭");
+    }
+}
+
+#[cfg(test)]
+mod design_text_tests {
+    use super::Locale;
+
+    #[test]
+    fn home_and_gallery_text_is_translated() {
+        let zh = Locale::SimplifiedChinese;
+        for english in ["Home", "New terminal", "Component gallery", "Session console", "Interface theme", "Next interface theme"] {
+            assert_ne!(zh.text(english), english, "{english}");
+        }
+        assert_eq!(Locale::English.text("Home"), "Home");
     }
 }
