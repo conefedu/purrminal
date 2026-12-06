@@ -55,6 +55,8 @@ pub struct Entry {
     /// SSH jump host profile name, if any.
     pub via: Option<String>,
     pub forwards: usize,
+    /// Read from `~/.ssh/config`, not saved in Purrminal's config yet.
+    pub imported: bool,
 }
 
 impl Entry {
@@ -82,6 +84,7 @@ impl Entry {
             color: p.color.clone(),
             via,
             forwards,
+            imported: false,
         })
     }
 
@@ -272,6 +275,7 @@ pub const FAVORITES_KEY: &str = "§favorites";
 pub const RECENT_KEY: &str = "§recent";
 pub const UNGROUPED_KEY: &str = "§ungrouped";
 pub const RESULTS_KEY: &str = "§results";
+pub const IMPORT_KEY: &str = "§ssh-config";
 const RECENT_LIMIT: usize = 5;
 
 #[derive(Clone, Debug, Default)]
@@ -287,6 +291,26 @@ impl Catalog {
             entries: config.profiles.iter().filter_map(|p| Entry::from_profile(p, config)).collect(),
             groups: config.groups.iter().map(|g| (g.id.clone(), g.name.clone(), g.parent_group_id.clone())).collect(),
         }
+    }
+
+    /// The catalog plus not-yet-saved hosts from `~/.ssh/config`.
+    pub fn with_imports(config: &Config, imports: &[Profile]) -> Catalog {
+        let mut c = Catalog::new(config);
+        c.entries.extend(imports.iter().filter(|p| config.profile(&p.id).is_none()).filter_map(|p| {
+            let mut e = Entry::from_profile(p, config)?;
+            e.imported = true;
+            e.group = None;
+            e.group_path = None;
+            if let Some(j) = imports.iter().find(|x| Some(&x.id) == match &p.kind { ProfileKind::Ssh(o) => o.jump_host.as_ref(), _ => None }) {
+                e.via = Some(j.name.clone());
+            }
+            Some(e)
+        }));
+        c
+    }
+
+    pub fn imported(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.imported)
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -332,13 +356,14 @@ impl Catalog {
                 rows.extend(ids.into_iter().map(|id| CatalogRow::Profile { id: id.into(), depth, highlight: vec![] }));
             }
         };
-        let mut favs: Vec<&Entry> = self.entries.iter().filter(|e| e.favorite).collect();
+        let mut favs: Vec<&Entry> = self.entries.iter().filter(|e| e.favorite && !e.imported).collect();
         favs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         section(FAVORITES_KEY, "Favorites", favs.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
         let recent: Vec<&str> = recents
             .most_recent(usize::MAX)
             .into_iter()
-            .filter(|id| self.entry(id).is_some())
+            // Favorites already sit one section up; Recent lists the rest.
+            .filter(|id| self.entry(id).is_some_and(|e| !e.favorite))
             .filter(|id| recents.get(id).is_some_and(|r| r.outcome == Outcome::Connected || r.count > 0))
             .take(RECENT_LIMIT)
             .collect();
@@ -358,10 +383,12 @@ impl Catalog {
         let mut loose: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|e| e.group.as_ref().is_none_or(|g| !self.groups.iter().any(|x| &x.0 == g)))
+            .filter(|e| !e.imported && e.group.as_ref().is_none_or(|g| !self.groups.iter().any(|x| &x.0 == g)))
             .collect();
         loose.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         section(UNGROUPED_KEY, "Ungrouped", loose.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
+        let imported: Vec<&str> = self.imported().map(|e| e.id.as_str()).collect();
+        section(IMPORT_KEY, "From ~/.ssh/config", imported, 0, &mut rows);
         rows
     }
 
@@ -476,7 +503,9 @@ mod tests {
         let mut r = Recents::default();
         r.record("ssh:bastion", 50, Outcome::Connected, None);
         r.record("ssh:pg", 10, Outcome::Failed("x".into()), None);
+        r.record("ssh:web1", 60, Outcome::Connected, None);
         let rows = cat.rows("", &r, &HashSet::new());
+        // web1 is a favorite: it is not repeated under Recent.
         assert_eq!(
             ids(&rows),
             vec![
@@ -491,6 +520,21 @@ mod tests {
         let rows = cat.rows("", &r, &collapsed);
         assert_eq!(ids(&rows)[..4], ["#Favorites(1)", "#Recent(1)", "ssh:bastion", "#Production(2)"]);
         assert_eq!(ids(&rows)[4], "#Lab(2)");
+    }
+
+    #[test]
+    fn ssh_config_imports_get_their_own_section() {
+        let c = config();
+        let imports = crate::sshconfig::to_profiles(&crate::sshconfig::parse("Host jump\n HostName j.example\nHost app\n HostName 10.9.9.9\n ProxyJump jump\n"), &c, None);
+        let cat = Catalog::with_imports(&c, &imports);
+        let rows = cat.rows("", &Recents::default(), &HashSet::new());
+        let ids = ids(&rows);
+        let at = ids.iter().position(|r| r.starts_with("#From ~/.ssh/config")).unwrap();
+        assert_eq!(ids[at..], ["#From ~/.ssh/config(2)", "ssh:cfg-jump", "ssh:cfg-app"]);
+        assert!(!ids[..at].iter().any(|r| r.contains("cfg-")), "not listed as ungrouped");
+        assert_eq!(cat.entry("ssh:cfg-app").unwrap().via.as_deref(), Some("jump"));
+        let hits = cat.rows("10.9", &Recents::default(), &HashSet::new());
+        assert_eq!(hits.len(), 2, "imports are searchable");
     }
 
     #[test]

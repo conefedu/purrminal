@@ -160,6 +160,23 @@ impl Sftp {
         Ok(run(async move { s.try_exists(p).await }).await?)
     }
 
+    /// Reads up to `max` bytes from the start of a file (for previews).
+    pub async fn read_head(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let (s, r) = (self.s.clone(), path.to_string());
+        let mut inp = run(async move { s.open(r).await }).await?;
+        let mut out = Vec::with_capacity(max.min(CHUNK));
+        let mut buf = vec![0u8; CHUNK.min(max.max(1))];
+        while out.len() < max {
+            let want = (max - out.len()).min(buf.len());
+            let n = inp.read(&mut buf[..want]).await.map_err(|e| SftpError::Other(format!("{path}: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    }
+
     pub async fn mkdir(&self, path: &str) -> Result<()> {
         let (s, p) = (self.s.clone(), path.to_string());
         Ok(run(async move { s.create_dir(p).await }).await?)

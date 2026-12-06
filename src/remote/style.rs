@@ -26,8 +26,9 @@ pub fn hxa(c: u32, a: f32) -> Hsla {
 }
 
 /// Upper-cased data label (design-system caps).
+/// Translated through the remote catalog first (`super::i18n::t`).
 pub fn caps(s: &str) -> SharedString {
-    dc::caps(s)
+    dc::caps(super::i18n::t(s))
 }
 
 /// Color behind the hub's modal plates: the scrim laid over the canvas.
@@ -96,7 +97,7 @@ pub fn kbd(key: &str) -> Div {
 
 /// A row of keyboard hints for the footer.
 pub fn hint(key: &str, what: &str) -> Div {
-    div().flex().items_center().gap(px(5.)).child(kbd(key)).child(div().text_size(px(11.)).text_color(hx(tk().text_faint)).child(what.to_string()))
+    div().flex().items_center().gap(px(5.)).child(kbd(key)).child(div().text_size(px(11.)).text_color(hx(tk().text_faint)).child(super::i18n::t(what).to_string()))
 }
 
 /// Kind glyph shown in profile rows.
@@ -132,6 +133,6 @@ mod tests {
         assert_eq!(parse_color("#ff8800"), Some(0xff8800));
         assert_eq!(parse_color("#f80"), Some(0xff8800));
         assert_eq!(parse_color("red"), None);
-        assert_eq!(caps("ab").to_string(), "AB");
+        assert_eq!(caps(&"ab".to_string()).to_string(), "AB");
     }
 }

@@ -77,9 +77,11 @@ fn host_port(s: &str, default: u16) -> Result<(String, u16), QuickError> {
     Ok((h.into(), p))
 }
 
+/// `/dev/ttyUSB0`, `COM3`, or any absolute path (pty links such as
+/// `/tmp/vport0` from socat): an SSH destination never starts with `/`.
 fn looks_serial(s: &str) -> bool {
     let upper = s.to_ascii_uppercase();
-    s.starts_with("/dev/")
+    s.starts_with('/')
         || (upper.starts_with("COM") && upper[3..].split('@').next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
 }
 
@@ -198,6 +200,12 @@ mod tests {
 
     fn ssh(user: Option<&str>, host: &str, port: u16) -> QuickTarget {
         QuickTarget::Ssh { user: user.map(Into::into), host: host.into(), port }
+    }
+
+    #[test]
+    fn absolute_paths_are_serial_ports() {
+        assert_eq!(parse_quick("/tmp/vport0@9600"), Ok(QuickTarget::Serial { port: "/tmp/vport0".into(), baud: Some(9600) }));
+        assert_eq!(parse_quick("/run/pty/a"), Ok(QuickTarget::Serial { port: "/run/pty/a".into(), baud: None }));
     }
 
     #[test]

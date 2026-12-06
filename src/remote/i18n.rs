@@ -1,0 +1,195 @@
+//! Chinese strings for the remote workflow views (manager, connect card,
+//! editor, SFTP panel, alerts, status segments).
+//!
+//! English literals are the keys. `t("…")` returns the translation for the
+//! active UI language; `tf("… {} …", &[&x])` translates a template then
+//! fills `{}` in order. A test scans the remote sources and fails if any
+//! `t("…")`/`tf("…")` literal lacks a translation.
+
+use std::fmt::Display;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use purrminal_config::Config;
+
+static ZH: AtomicBool = AtomicBool::new(false);
+
+/// Follows `appearance.language` (same rule as the app catalog).
+pub fn set_locale(config: &Config) {
+    ZH.store(crate::i18n::Locale::for_config(config) == crate::i18n::Locale::SimplifiedChinese, Ordering::Relaxed);
+}
+
+pub fn set_chinese(on: bool) {
+    ZH.store(on, Ordering::Relaxed);
+}
+
+pub fn is_chinese() -> bool {
+    ZH.load(Ordering::Relaxed)
+}
+
+pub fn t(en: &str) -> &str {
+    if !is_chinese() {
+        return en;
+    }
+    zh(en).unwrap_or(en)
+}
+
+/// For runtime strings from the model crates (error titles, field and stage
+/// labels): exact match, else `"<title> (via host)"` translated piecewise.
+pub fn td(s: &str) -> String {
+    if !is_chinese() {
+        return s.to_string();
+    }
+    if let Some(z) = zh(s) {
+        return z.to_string();
+    }
+    if let Some((head, via)) = s.split_once(" (via ") {
+        if let Some(z) = zh(head) {
+            return format!("{z}（经由 {}", via.replace(')', "）"));
+        }
+    }
+    s.to_string()
+}
+
+pub fn tf(template: &str, args: &[&dyn Display]) -> String {
+    let mut out = String::new();
+    let mut parts = t(template).split("{}");
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for (i, part) in parts.enumerate() {
+        if let Some(a) = args.get(i) {
+            out.push_str(&a.to_string());
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Quick-connect parse errors.
+pub fn quick_error(e: &purrminal_remote::quick::QuickError) -> String {
+    use purrminal_remote::quick::QuickError as Q;
+    match e {
+        Q::Empty => t("type user@host:port").to_string(),
+        Q::BadPort(p) => tf("port \"{}\" must be 1-65535", &[p]),
+        Q::BadHost(h) => tf("\"{}\" is not a valid host", &[h]),
+        Q::BadBaud(b) => tf("baud rate \"{}\" is not a number", &[b]),
+    }
+}
+
+/// "3m ago" / "3 分钟前".
+pub fn ago(secs: u64) -> String {
+    if !is_chinese() {
+        return purrminal_remote::humanize::ago(secs);
+    }
+    match secs {
+        0..=4 => "刚刚".into(),
+        5..=59 => format!("{secs} 秒前"),
+        60..=3599 => format!("{} 分钟前", secs / 60),
+        3600..=86_399 => format!("{} 小时前", secs / 3600),
+        _ => format!("{} 天前", secs / 86_400),
+    }
+}
+
+include!("i18n_zh.rs");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn literals(src: &str) -> Vec<String> {
+        let mut out = vec![];
+        for pat in ["t(\"", "tf(\"", "caps(\"", "label(\"", "badge(\"", "readout(\"", "counter(\""] {
+            let mut rest = src;
+            while let Some(i) = rest.find(pat) {
+                let ok_prefix = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric() && rest.as_bytes()[i - 1] != b'_';
+                let body = &rest[i + pat.len()..];
+                let mut end = 0;
+                let b = body.as_bytes();
+                while end < b.len() && !(b[end] == b'"' && (end == 0 || b[end - 1] != b'\\')) {
+                    end += 1;
+                }
+                if ok_prefix {
+                    out.push(body[..end].replace("\\\"", "\""));
+                }
+                rest = &body[end..];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_marked_string_has_a_translation() {
+        let sources = [
+            include_str!("view.rs"),
+            include_str!("sftp_panel.rs"),
+            include_str!("mod.rs"),
+            include_str!("status.rs"),
+            include_str!("style.rs"),
+        ];
+        let mut missing = vec![];
+        for src in sources {
+            for lit in literals(src) {
+                if lit.is_empty() || lit.chars().all(|c| !c.is_alphabetic()) {
+                    continue;
+                }
+                if zh(&lit).is_none() && !missing.contains(&lit) {
+                    missing.push(lit);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "untranslated: {missing:#?}");
+    }
+
+    /// Strings produced at runtime by `purrminal-remote` (catalog sections,
+    /// editor fields, flow stages, error titles and hints).
+    const RUNTIME: &[&str] = &[
+        "Results", "Favorites", "Recent", "Ungrouped", "From ~/.ssh/config",
+        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Parity",
+        "LINK", "KEX", "TRUST", "AUTH", "SHELL", "SERIAL", "TELNET",
+        "Session ended", "Connection refused", "Host did not answer", "Host not found", "Network unreachable", "Timed out", "No known_hosts file",
+        "Unverified host", "Host key changed", "Host key rejected", "Authentication failed", "Key is locked", "Cannot load key", "ssh-agent unavailable",
+        "Server refused request", "Connection dropped", "known_hosts unreadable", "Forward failed", "Profile problem",
+        "Nothing is listening on that port. Check the port and that sshd is running.",
+        "A firewall may be dropping packets. Check the address or try a jump host.",
+        "The name did not resolve. Check spelling or DNS.",
+        "Check the address, VPN and proxy settings.",
+        "Raise the ready timeout in the profile, or check the network path.",
+        "Verify the fingerprint with the server owner, then trust it.",
+        "This can mean someone is intercepting the connection. If the server was reinstalled, remove the old line from known_hosts.",
+        "Check the user name, or add a key / password to the profile.",
+        "Check the key path in the profile.",
+        "Start ssh-agent or pick another auth method.",
+        "Owner", "Other", "Read", "Write", "Execute",
+        "Name can't be empty", "Name can't contain /", "Name can't be . or ..", "Something with that name already exists here", "Same name as before",
+        "give the connection a name", "group no longer exists", "required", "host only — put the user in the User field", "1-65535",
+        "required, e.g. /dev/ttyUSB0 or COM3", "a positive number", "5, 6, 7 or 8", "a profile cannot jump through itself",
+        "would create a jump loop or is not an SSH profile",
+        "no agent (SSH_AUTH_SOCK unset)",
+    ];
+
+    /// The locale is process-global; tests that flip it take this lock.
+    static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn runtime_strings_have_translations() {
+        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
+        let missing: Vec<_> = RUNTIME.iter().filter(|s| zh(s).is_none()).collect();
+        assert!(missing.is_empty(), "untranslated: {missing:#?}");
+        set_chinese(true);
+        assert_eq!(td("Connection refused (via j@b:22)"), "连接被拒绝（经由 j@b:22）");
+        set_chinese(false);
+    }
+
+    #[test]
+    fn templates_keep_placeholders() {
+        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
+        for (en, zh) in ZH_TABLE {
+            assert_eq!(en.matches("{}").count(), zh.matches("{}").count(), "{en}");
+        }
+        set_chinese(true);
+        assert_eq!(tf("Imported {} host(s) from ~/.ssh/config", &[&2]), "已从 ~/.ssh/config 导入 2 台主机");
+        assert_eq!(ago(120), "2 分钟前");
+        set_chinese(false);
+        assert_eq!(t("Connect"), "Connect");
+    }
+}

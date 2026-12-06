@@ -187,3 +187,37 @@ async fn agent<H: russh::client::Handler>(
     }
     Ok(false)
 }
+
+/// One key held by ssh-agent, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentKey {
+    pub algorithm: String,
+    pub comment: String,
+    /// `SHA256:…`
+    pub fingerprint: String,
+    pub certificate: bool,
+}
+
+/// Lists the identities in ssh-agent (`socket`, else `$SSH_AUTH_SOCK`).
+pub async fn agent_keys(socket: Option<&std::path::Path>) -> Result<Vec<AgentKey>, SshError> {
+    let mut client = match socket {
+        Some(p) => AgentClient::connect_uds(p).await.map_err(|e| SshError::Agent(e.to_string()))?.dynamic(),
+        None => AgentClient::connect_env().await.map_err(|e| SshError::Agent(e.to_string()))?.dynamic(),
+    };
+    let ids = client.request_identities().await.map_err(|e| SshError::Agent(e.to_string()))?;
+    Ok(ids
+        .into_iter()
+        .map(|id| match id {
+            AgentIdentity::PublicKey { key, comment } => AgentKey {
+                algorithm: key.algorithm().to_string(),
+                comment,
+                fingerprint: crate::hostkeys::fingerprint(&key),
+                certificate: false,
+            },
+            AgentIdentity::Certificate { certificate, comment } => {
+                let key = russh::keys::PublicKey::from(certificate.public_key().clone());
+                AgentKey { algorithm: key.algorithm().to_string(), comment, fingerprint: crate::hostkeys::fingerprint(&key), certificate: true }
+            }
+        })
+        .collect())
+}
