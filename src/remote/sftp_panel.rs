@@ -55,6 +55,8 @@ pub struct SftpPanel {
     pub cwd: String,
     pub entries: Vec<Entry>,
     pub selected: Option<usize>,
+    /// Name to select when the next listing of this directory arrives.
+    reselect: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
     pub queue: TransferQueue,
@@ -103,6 +105,7 @@ impl SftpPanel {
             cwd: String::new(),
             entries: vec![],
             selected: None,
+            reselect: None,
             loading: true,
             error: None,
             queue: TransferQueue::default(),
@@ -146,9 +149,15 @@ impl SftpPanel {
                     self.loading = false;
                     match r {
                         Ok(v) => {
+                            let prev = self.selected;
                             self.entries = v;
                             self.error = None;
-                            self.selected = if self.entries.is_empty() { None } else { Some(0) };
+                            let want = self.reselect.take();
+                            let vis: Vec<usize> = self.visible().into_iter().map(|(i, _)| i).collect();
+                            self.selected = want
+                                .and_then(|n| self.entries.iter().position(|e| e.name == n))
+                                .or_else(|| prev.and_then(|p| vis.iter().copied().filter(|&i| i <= p).last()).filter(|_| prev.is_some()))
+                                .or_else(|| vis.first().copied());
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -187,6 +196,10 @@ impl SftpPanel {
 
     pub fn navigate(&mut self, dir: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sftp.clone() else { return };
+        if self.cwd != dir {
+            self.selected = None;
+            self.reselect = None;
+        }
         self.cwd = dir.to_string();
         self.loading = true;
         let tx = self.tx.clone();
@@ -290,6 +303,10 @@ impl SftpPanel {
         cx.notify();
     }
 
+    pub fn has_sheet(&self) -> bool {
+        self.sheet.is_some()
+    }
+
     fn selected_entry(&self) -> Option<Entry> {
         self.selected.and_then(|i| self.entries.get(i)).cloned()
     }
@@ -391,6 +408,7 @@ impl SftpPanel {
                 Ok(new) => {
                     let to = purrminal_sftp::join(&purrminal_sftp::parent(&path), &new);
                     let msg = tf("Renamed to {}", &[&new]);
+                    self.reselect = Some(new.clone());
                     self.run_op(move |s| async move { s.rename(&path, &to).await.map(|_| msg).map_err(|e| e.to_string()) });
                 }
                 Err(e) => {
@@ -403,6 +421,7 @@ impl SftpPanel {
                 Ok(new) => {
                     let path = purrminal_sftp::join(&cwd, &new);
                     let msg = tf("Created folder {}", &[&new]);
+                    self.reselect = Some(new.clone());
                     self.run_op(move |s| async move { s.mkdir(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
                 }
                 Err(e) => self.sheet = Some(Sheet::Mkdir { field, error: Some(e.message()) }),
@@ -416,6 +435,7 @@ impl SftpPanel {
                     return;
                 }
                 let msg = tf("{} is now {}", &[&name, &bits.octal()]);
+                self.reselect = Some(name.clone());
                 self.run_op(move |s| async move { s.chmod(&path, bits.0).await.map(|_| msg).map_err(|e| e.to_string()) });
             }
             Sheet::Preview { .. } => {}
@@ -646,6 +666,7 @@ impl Render for SftpPanel {
         div()
             .id("sftp-panel")
             .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| window.focus(&this.focus)))
             .on_key_down(cx.listener(Self::on_key))
             .relative()
             .flex()

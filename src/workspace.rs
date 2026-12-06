@@ -1386,9 +1386,13 @@ impl Workspace {
         if self.remote.read(cx).open {
             return;
         }
-        if self.sftp.as_ref().is_some_and(|p| p.read(cx).focus.contains_focused(window, cx)) {
+        if let Some(p) = self.sftp.as_ref().filter(|p| p.read(cx).focus.contains_focused(window, cx)) {
+            // An open sheet (rename, mkdir, chmod, preview…) takes every key.
+            if p.read(cx).has_sheet() {
+                return;
+            }
             let k = ev.keystroke.key.as_str();
-            if matches!(k, "up" | "down" | "enter" | "backspace" | "escape") || ev.keystroke.modifiers.control {
+            if matches!(k, "up" | "down" | "pageup" | "pagedown" | "enter" | "backspace" | "escape" | "space" | "delete" | "f2" | "f7") || ev.keystroke.modifiers.control {
                 return;
             }
         }

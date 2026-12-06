@@ -160,6 +160,7 @@ const TICK: Duration = Duration::from_millis(120);
 
 impl RemoteHub {
     pub fn new(config: Config, file: ConfigFile, vault: SharedVault, cx: &mut Context<Self>) -> Self {
+        i18n::set_locale(&config);
         let recents_path = match &file {
             ConfigFile::Writable { path, .. } => Some(path.with_file_name("recents.toml")),
             _ => None,

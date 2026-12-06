@@ -379,9 +379,9 @@ impl RemoteHub {
                     .font_family(MONO)
                     .text_size(px(11.))
                     .child(div().w(px(4.)).h(px(4.)).bg(hx(tc.success)))
-                    .child(div().w(px(84.)).flex_shrink_0().text_color(hx(tc.text)).child(k.algorithm.clone()))
+                    .child(div().w(px(136.)).flex_shrink_0().whitespace_nowrap().overflow_hidden().text_color(hx(tc.text)).child(k.algorithm.clone()))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(hx(tc.text_faint)).child(k.fingerprint.clone()))
-                    .child(div().text_color(hx(tc.text_muted)).child(k.comment.clone()))
+                    .child(div().max_w(px(150.)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_color(hx(tc.text_muted)).child(k.comment.clone()))
                     .when(k.certificate, |d| d.child(badge("cert", tc.info)))
             }))
     }
@@ -393,28 +393,27 @@ impl RemoteHub {
         div()
             .relative()
             .flex()
-            .items_center()
-            .gap(px(10.))
+            .flex_col()
+            .gap(px(8.))
             .p(px(10.))
             .bg(hxa(tc.info, 0.07))
             .border_l_2()
             .border_color(hx(tc.info))
+            .child(div().text_size(px(12.5)).text_color(hx(tc.text)).child(t("Read from ~/.ssh/config")))
+            .child(div().text_size(px(11.)).text_color(hx(tc.text_muted)).child(t("Connect works as-is. Import to pin, tag, group and edit it here.")))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap(px(2.))
-                    .child(div().text_size(px(12.5)).text_color(hx(tc.text)).child(t("Read from ~/.ssh/config")))
-                    .child(div().text_size(px(11.)).text_color(hx(tc.text_muted)).child(t("Connect works as-is. Import to pin, tag, group and edit it here."))),
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(self.action_button_on("imp-one", t("Import"), "Ctrl+I", ButtonKind::Primary, tc.surface, cx.listener(move |this, _, _, cx| this.import_hosts(vec![id.clone()], cx))))
+                    .when(n > 1, |d| {
+                        d.child(self.action_button_on("imp-all", &tf("Import all {}", &[&n]), "Ctrl+Shift+I", ButtonKind::Ghost, tc.surface, cx.listener(|this, _, _, cx| {
+                            let ids = this.imports.iter().map(|p| p.id.clone()).collect();
+                            this.import_hosts(ids, cx)
+                        })))
+                    }),
             )
-            .child(self.action_button_on("imp-one", t("Import"), "Ctrl+I", ButtonKind::Primary, tc.surface, cx.listener(move |this, _, _, cx| this.import_hosts(vec![id.clone()], cx))))
-            .when(n > 1, |d| {
-                d.child(self.action_button_on("imp-all", &tf("Import all {}", &[&n]), "Ctrl+Shift+I", ButtonKind::Ghost, tc.surface, cx.listener(|this, _, _, cx| {
-                    let ids = this.imports.iter().map(|p| p.id.clone()).collect();
-                    this.import_hosts(ids, cx)
-                })))
-            })
     }
 
     fn counter(&self, name: &str, n: usize, color: u32) -> Div {
@@ -574,7 +573,6 @@ impl RemoteHub {
                             ),
                     )
                     .children(e.tags.iter().take(2).map(|tag| badge(&format!("#{tag}"), tc.text_muted)))
-                    .when(e.imported, |d| d.child(badge("ssh_config", tc.info)))
                     .child(badge(e.kind.label(), kind_color(e.kind)))
                     .child(div().w(px(56.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(if failed { tc.danger } else { tc.text_faint })).child(meta))
                     .when(armed, |d| d.child(div().absolute().inset_0().bg(hxa(tc.danger, 0.18)).flex().items_center().justify_end().pr(px(12.)).child(badge("Del again to delete", tc.danger))))
