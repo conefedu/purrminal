@@ -2,6 +2,8 @@
 # Verify actual Settings keyboard focus with disposable config and a raw PTY.
 # Usage: BIN=/path/to/purrminal tools/check-settings-focus.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"
 if (( $# > 1 )); then echo "usage: $0 [OUT_DIR]" >&2; exit 2; fi

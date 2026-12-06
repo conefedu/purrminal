@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Native X11: read-only saved connection previews with no destination launches.
 # BIN=/path/to/purrminal tools/check-profile-preview.sh [output-directory]
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 set -Eeuo pipefail
 script="$(realpath "$0")"; repo="$(dirname "$(dirname "$script")")"
 (( $# <= 1 )) || { echo "usage: $0 [output-directory]" >&2; exit 2; }

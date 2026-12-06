@@ -5,6 +5,8 @@
 # Override: AUDIT_EXPECT=red, PURRMINAL_PTY_SCENARIO=normal|kill-only|close-full|all.
 # Use the warm run-vector.sh wrapper in loopback-only environments without Unix X sockets.
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 umask 077
 script="$(realpath "$0")"
 case "$#" in 0|1) ;; *) printf 'Usage: %s [output-dir]\n' "$script" >&2; exit 2 ;; esac

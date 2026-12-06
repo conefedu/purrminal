@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Capture Tabby's actual Linux window on a dedicated X11 test display.
 # Usage: BIN=/path/to/purrminal tools/screenshot.sh [OUT_DIR]
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 set -euo pipefail
 
 script="$(realpath "$0")"

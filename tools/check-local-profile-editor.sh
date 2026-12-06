@@ -2,6 +2,8 @@
 # Native X11 acceptance with disposable settings and local probe programs only.
 # Usage: BIN=/path/to/purrminal tools/check-local-profile-editor.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"; repo="$(dirname "$(dirname "$script")")"
 (( $# <= 1 )) || { echo "usage: $0 [OUT_DIR]" >&2; exit 2; }
 out="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tabby-local-editor-check.XXXXXX")}"; mkdir -p "$out"

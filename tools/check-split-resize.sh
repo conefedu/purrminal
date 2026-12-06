@@ -2,6 +2,8 @@
 # Real X11 pointer drags and actual PTY dimensions, with disposable local shells.
 # Usage: BIN=/path/to/purrminal tools/check-split-resize.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"; repo="$(dirname "$(dirname "$script")")"
 (( $# <= 1 )) || { echo "usage: $0 [OUT_DIR]" >&2; exit 2; }
 out="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tabby-resize-check.XXXXXX")}"

@@ -2,6 +2,8 @@
 # Native X11 Workbench acceptance with synthetic local raw PTYs.
 # Usage: BIN=/path/to/purrminal tools/check-workbench.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"
 (( $# <= 1 )) || { echo "usage: $0 [OUT_DIR]" >&2; exit 2; }

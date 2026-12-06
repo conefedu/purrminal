@@ -40,23 +40,23 @@ mkdir -p "$tmp"/{home,config,cache,data,runtime}
 chmod 700 "$tmp/runtime"
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache"
 export XDG_DATA_HOME="$tmp/data" XDG_RUNTIME_DIR="$tmp/runtime"
-export SHELL=/bin/bash PURRMINAL_SIZE=1280x740 PS1='$ '
+export SHELL=/bin/bash PURRMINAL_SIZE=1280x740 PS1='$ ' PURRMINAL_ONBOARDING=0
 unset WAYLAND_DISPLAY PURRMINAL_VAULT PURRMINAL_VAULT_PASSPHRASE
 find_window() { xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null || true; }
 capture() { import -window "$window" -strip "$1"; }
 chrome_header() {
-    convert "$1" -crop 115x30+6+48 +repage rgb:- | sha256sum | cut -d' ' -f1
+    convert "$1" -crop 115x30+44+48 +repage rgb:- | sha256sum | cut -d' ' -f1
 }
 capture_text() { tesseract "$1" stdout --psm 11 2>/dev/null; }
 has_text() {
     local text="$(capture_text "$1" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
     if grep -Fqi -- "$2" <<<"$text"; then return 0; fi
     # Sparse OCR sometimes ignores the bottom sidebar's active-button label.
-    local roi='200x155+4+580' psm=6
-    if [[ "$2" == 'Save changes' ]]; then roi='160x24+19+699'; psm=7; fi
+    local roi='200x160+10+530' psm=6
+    if [[ "$2" == 'Save changes' ]]; then roi='180x28+26+688'; psm=7; fi
     if [[ "$2" == 'Last save failed' || "$2" == 'changed on' ||
-          "$2" == 'Restart Tabby' || "$2" == 'Another Tabby process' || "$2" == 'Try again' ]]; then
-        text="$(convert "$1" -crop 190x155+4+541 +repage -colorspace Gray -resize 350% -negate -level 0%,85% -bordercolor white -border 8 png:- |
+          "$2" == 'Restart Purrminal' || "$2" == 'Another Purrminal process' || "$2" == 'Try again' ]]; then
+        text="$(convert "$1" -crop 200x160+10+530 +repage -colorspace Gray -resize 350% -negate -level 0%,85% -bordercolor white -border 8 png:- |
             tesseract stdin stdout --psm 6 2>/dev/null)"
         grep -Fqi -- "$2" <<<"$text" || { echo "Could not read '$2' in $1." >&2; return 1; }
         return 0
@@ -73,7 +73,7 @@ reopen_settings() {
     capture "$1"
 }
 failure_mask() {
-    convert "$1" -crop 190x155+10+540 +repage -depth 8 rgb:- |
+    convert "$1" -crop 200x160+10+530 +repage -depth 8 rgb:- |
         python3 -c 'import hashlib,sys
 p=sys.stdin.buffer.read()
 mask=bytes(int(r>=142 and r-g>=34 and r-b>=34 and abs(g-b)<=28)
@@ -89,13 +89,14 @@ same_failure_after_reopen() {
 }
 check_save_button() {
     local text
-    text="$(convert "$1" -crop 150x24+16+699 +repage -resize 300% -colorspace Gray -negate png:- |
+    text="$(convert "$1" -crop 180x28+26+688 +repage -resize 300% -colorspace Gray -negate png:- |
         tesseract stdin stdout --psm 7 2>/dev/null)"
     [[ "$text" == "Save changes" ]] || { echo "Expected Save changes button, saw '$text' in $1." >&2; return 1; }
 }
 check_font() {
-    # Geometry follows the fixed 1280x740 test window and current Appearance row.
-    local font="$(convert "$1" -crop 53x38+1154+106 +repage -resize 400% -colorspace Gray -negate png:- |
+    # Geometry follows the fixed 1280x740 test window: Appearance → Typography → Font size
+    # (the stepper value box; the live preview column is visible at this width).
+    local font="$(convert "$1" -crop 53x30+803+482 +repage -resize 400% -colorspace Gray -negate -bordercolor white -border 10 png:- |
         tesseract stdin stdout --psm 7 -c tessedit_char_whitelist=0123456789 2>/dev/null | tr -cd '0-9')"
     [[ "$font" == "$2" ]] || { echo "Expected font size $2, saw '$font' in $1." >&2; return 1; }
 }
@@ -156,7 +157,7 @@ TOML
 cp "$valid" "$tmp/valid-before.toml"
 launch_settings valid "$valid"
 check_font "$out/valid.before.png" 17
-click 1235 125
+click 875 497
 sleep .4
 capture "$out/valid.edited.png"
 check_font "$out/valid.edited.png" 18
@@ -167,7 +168,7 @@ check_font "$out/valid.reopened-unsaved.png" 18
 check_save_button "$out/valid.reopened-unsaved.png"
 has_text "$out/valid.reopened-unsaved.png" "Applied for this session"
 cmp "$valid" "$tmp/valid-before.toml"
-click 90 712
+click 116 701
 sleep .5
 capture "$out/valid.saved.png"
 has_text "$out/valid.saved.png" "Saved to"
@@ -198,12 +199,12 @@ echo 'PASS valid Save round trip, preserved profile/hotkeys, and restart'
 missing="$tmp/first-run/config.toml"
 launch_settings first-run "$missing"
 [[ ! -e "$missing" ]]
-click 1235 125
+click 875 497
 sleep .4
 capture "$out/first-run.edited.png"
 check_font "$out/first-run.edited.png" 15
 has_text "$out/first-run.edited.png" "Save changes"
-click 90 712
+click 116 701
 sleep .5
 python3 - "$missing" <<'PY'
 import sys, tomllib
@@ -217,7 +218,7 @@ missing_clean="$tmp/first-clean-run/config.toml"
 launch_settings first-clean-run "$missing_clean"
 [[ ! -e "$missing_clean" ]]
 check_save_button "$out/first-clean-run.before.png"
-click 90 712
+click 116 701
 sleep .5
 capture "$out/first-clean-run.saved.png"
 has_text "$out/first-clean-run.saved.png" "Saved to"
@@ -235,12 +236,12 @@ for kind in malformed newer; do
     else sed 's/^version = 1$/version = 2/' "$tmp/valid-before.toml" > "$path"; fi
     cp "$path" "$tmp/$kind.original"
     launch_settings "$kind" "$path"
-    click 1235 125
+    click 875 497
     sleep .4
     capture "$out/$kind.edited.png"
     has_text "$out/$kind.edited.png" "Save unavailable"
     has_text "$out/$kind.edited.png" "are temporary"
-    click 90 712
+    click 116 701
     sleep .3
     cmp "$path" "$tmp/$kind.original"
     [[ ! -e "$tmp/$kind.toml.tmp" ]]
@@ -252,13 +253,13 @@ done
 stale="$tmp/stale.toml"
 cp "$tmp/valid-before.toml" "$stale"
 launch_settings stale "$stale"
-click 1235 125
+click 875 497
 sleep .4
 # Simulate an editor or another instance completing a valid save first.
 sed 's/font_size = 17.0/font_size = 21.0/; s/Saved fixture/Newer fixture/' "$tmp/valid-before.toml" > "$tmp/stale-new.toml"
 cp "$tmp/stale-new.toml" "$tmp/external-expected.toml"
 mv "$tmp/stale-new.toml" "$stale"
-click 90 712
+click 116 701
 sleep .5
 capture "$out/stale.conflict.png"
 if ! cmp -s "$stale" "$tmp/external-expected.toml"; then
@@ -266,12 +267,12 @@ if ! cmp -s "$stale" "$tmp/external-expected.toml"; then
     exit 1
 fi
 has_text "$out/stale.conflict.png" "changed on"
-has_text "$out/stale.conflict.png" "Restart Tabby"
+has_text "$out/stale.conflict.png" "Restart Purrminal"
 reopen_settings "$out/stale.reopened.png"
 check_font "$out/stale.reopened.png" 18
 check_save_button "$out/stale.reopened.png"
 has_text "$out/stale.reopened.png" "Last save failed"
-has_text "$out/stale.reopened.png" "Restart Tabby"
+has_text "$out/stale.reopened.png" "Restart Purrminal"
 same_failure_after_reopen "$out/stale.conflict.png" "$out/stale.reopened.png"
 cmp "$stale" "$tmp/external-expected.toml"
 [[ ! -e "$tmp/stale.toml.tmp" ]]
@@ -285,11 +286,11 @@ language="$tmp/language.toml"
 cp "$tmp/valid-before.toml" "$language"
 launch_settings language "$language"
 english_header="$(chrome_header "$out/language.before.png")"
-click 89 370
+click 75 346
 sleep .4
 capture "$out/language-selection-english.png"
 has_text "$out/language-selection-english.png" "Interface language"
-click 1215 125
+click 854 216
 sleep .4
 capture "$out/language-selection-chinese.png"
 chinese_header="$(chrome_header "$out/language-selection-chinese.png")"
@@ -297,7 +298,7 @@ chinese_header="$(chrome_header "$out/language-selection-chinese.png")"
 cmp "$language" "$tmp/valid-before.toml"
 reopen_settings "$out/language-reopened-chinese.png"
 [[ "$(chrome_header "$out/language-reopened-chinese.png")" == "$chinese_header" ]]
-click 90 712
+click 116 701
 sleep .4
 python3 - "$language" 'zh-CN' <<'PY'
 import sys, tomllib
@@ -323,14 +324,14 @@ xdotool key --clearmodifiers Escape
 sleep .3
 xdotool key --clearmodifiers ctrl+comma
 sleep .4
-click 89 370
+click 75 346
 sleep .3
-click 1137 125
+click 785 216
 sleep .4
 capture "$out/language-selection-english-again.png"
 has_text "$out/language-selection-english-again.png" "Interface language"
 [[ "$(chrome_header "$out/language-selection-english-again.png")" == "$english_header" ]]
-click 90 712
+click 116 701
 sleep .4
 python3 - "$language" <<'PY'
 import sys, tomllib
@@ -351,13 +352,13 @@ for lang in en zh-CN; do
     header="$english_header"
     [[ "$lang" != zh-CN ]] || header="$chinese_header"
     launch_settings "busy-$lang" "$busy" "$header"
-    click 1235 125
+    click 875 497
     exec 93>>"$busy.lock"
     flock -n -x 93
     if flock -n -x "$busy.lock" true; then
         echo 'The independent lock fixture did not hold the file' >&2; exit 1
     fi
-    click 90 712
+    click 116 701
     xdotool mousemove --window "$window" 335 50
     sleep .45
     capture "$out/busy-$lang.refused.png"
@@ -366,14 +367,14 @@ for lang in en zh-CN; do
     reopen_settings "$out/busy-$lang.reopened.png"
     same_failure_after_reopen "$out/busy-$lang.refused.png" "$out/busy-$lang.reopened.png"
     if [[ "$lang" == en ]]; then
-        has_text "$out/busy-en.reopened.png" "Another Tabby process"
+        has_text "$out/busy-en.reopened.png" "Another Purrminal process"
         has_text "$out/busy-en.reopened.png" "Try again"
     fi
     flock -u 93
     exec 93>&-
     sleep .45
     cmp "$busy" "$tmp/busy-$lang.original"
-    click 90 712
+    click 116 701
     sleep .5
     python3 - "$busy" "$lang" <<'PY'
 import sys, tomllib
@@ -393,12 +394,12 @@ done
 stale_zh="$tmp/stale-zh.toml"
 sed '/^\[appearance\]/a language = "zh-CN"' "$tmp/valid-before.toml" > "$stale_zh"
 launch_settings stale-zh "$stale_zh" "$chinese_header"
-click 1235 125
+click 875 497
 sleep .35
 sed 's/font_size = 17.0/font_size = 21.0/' "$stale_zh" > "$tmp/stale-zh.replaced"
 cp "$tmp/stale-zh.replaced" "$tmp/stale-zh.expected"
 mv "$tmp/stale-zh.replaced" "$stale_zh"
-click 90 712
+click 116 701
 sleep .5
 capture "$out/stale-zh.refused.png"
 reopen_settings "$out/stale-zh.reopened.png"

@@ -4,6 +4,8 @@
 # Set PURRMINAL_NUMERIC_HISTORY=1 for the optional green history-cap and transient zoom checks.
 # Defaults to an authenticated fresh Xvfb display; never run in an ordinary desktop session.
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 umask 077
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"

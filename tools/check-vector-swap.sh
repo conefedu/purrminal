@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Native X11 verification of VECTOR same-tab live pane swap; no external sessions.
 # BIN=/path/to/purrminal tools/check-vector-swap.sh [output-directory]
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 set -Eeuo pipefail
 script="$(realpath "$0")"
 base="$(dirname "$(dirname "$script")")"

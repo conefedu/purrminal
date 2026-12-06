@@ -2,6 +2,8 @@
 # Native X11 find acceptance with synthetic output and raw local PTYs only.
 # Usage: BIN=/path/to/purrminal tools/check-terminal-find.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"; repo="$(dirname "$(dirname "$script")")"
 (( $# <= 1 )) || { echo "usage: $0 [OUT_DIR]" >&2; exit 2; }
 out="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tabby-find-check.XXXXXX")}"; mkdir -p "$out"

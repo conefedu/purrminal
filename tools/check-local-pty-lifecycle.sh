@@ -4,6 +4,8 @@
 # Defaults to green last-close. AUDIT_EXPECT=red is supported for last-close only.
 # Run with a strictly isolated X11 display; never target a desktop X session.
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 umask 077
 script="$(realpath "$0")"
 if [[ "$#" -gt 1 ]]; then printf 'Usage: %s [output-dir]\n' "$script" >&2; exit 2; fi

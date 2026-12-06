@@ -2,6 +2,8 @@
 # Capture the interaction layer (palette, context menu, tabs, broadcast, toasts, links)
 # on a private Xvfb display. Usage: BIN=/path/to/purrminal tools/shots-interaction.sh OUT_DIR
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"
 out="${1:?usage: $0 OUT_DIR}"

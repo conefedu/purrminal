@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Native X11 acceptance of parent tab names in exact pane lookup.
 # Usage: BIN=/path/to/purrminal tools/check-vector-named-scope.sh [OUT_DIR]
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 set -Eeuo pipefail
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"

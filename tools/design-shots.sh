@@ -2,6 +2,8 @@
 # Capture the design-system surfaces (Home, gallery, chrome in every theme) on a
 # dedicated Xvfb display. Usage: BIN=... tools/design-shots.sh OUT_DIR [THEMES...]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"
 out="${1:?usage: $0 OUT_DIR [THEMES...]}"; shift || true

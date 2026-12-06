@@ -92,6 +92,9 @@ pub struct SettingsView {
     highlight: Option<(String, u64)>,
     highlight_gen: u64,
     fonts: Option<Vec<String>>,
+    body_scroll: ScrollHandle,
+    /// Set by a search jump; the highlighted row scrolls itself into view once.
+    scroll_pending: Rc<Cell<bool>>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -168,6 +171,8 @@ impl SettingsView {
             highlight: None,
             highlight_gen: 0,
             fonts: None,
+            body_scroll: ScrollHandle::new(),
+            scroll_pending: Rc::new(Cell::new(false)),
         }
     }
 
@@ -185,6 +190,9 @@ impl SettingsView {
         if self.local_draft.is_some() { return; }
         if self.section == Section::Profiles && s != Section::Profiles {
             self.clear_preview(cx);
+        }
+        if self.section != s {
+            self.body_scroll.set_offset(point(px(0.), px(0.)));
         }
         self.section = s;
         cx.notify();
@@ -446,6 +454,7 @@ impl SettingsView {
         self.set_section(section, cx);
         self.highlight_gen = self.highlight_gen.wrapping_add(1);
         self.highlight = Some((key, self.highlight_gen));
+        self.scroll_pending.set(true);
         self.search = Entry::default();
         self.search_selected = 0;
         window.focus(&self.settings_focus);
@@ -501,6 +510,7 @@ impl SettingsView {
         }
         if self.search.text() != before {
             self.search_selected = 0;
+            self.body_scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -570,7 +580,7 @@ impl SettingsView {
             .px(px(16.))
             .py(px(10.))
             .min_h(px(54.))
-            .when(highlight.is_some(), |d| d.bg(rgb(c.accent_wash)))
+            .when(highlight.is_some(), |d| d.bg(rgb(c.accent_wash)).child(self.scroll_anchor()))
             .child(
                 div()
                     .flex()
@@ -590,6 +600,21 @@ impl SettingsView {
                 1.,
                 |el, t| el.opacity(0.25 + 0.75 * design::tokens::easing::enter(t)),
             )))
+    }
+
+    /// Invisible layer in a highlighted row that scrolls the body to it once.
+    fn scroll_anchor(&self) -> impl IntoElement + use<> {
+        let handle = self.body_scroll.clone();
+        let pending = self.scroll_pending.clone();
+        canvas(move |bounds, window, _| {
+            if pending.replace(false) {
+                let view = handle.bounds();
+                let offset = handle.offset();
+                let delta = bounds.origin.y - (view.origin.y + px(56.));
+                handle.set_offset(point(offset.x, (offset.y - delta).min(px(0.))));
+                window.refresh();
+            }
+        }, |_, _, _, _| {}).absolute().top_0().left_0().size_full()
     }
 
     /// A row whose control sits below the label (pickers, previews).
@@ -845,7 +870,6 @@ impl SettingsView {
                 ).into_any_element(),
             ]))
             .child(self.group("B", "Typography", format!("{} · {}PT", a.font.to_uppercase(), a.effective_font_size()), vec![
-                self.row_block("font", "Font", "Monospace family used by terminals", self.font_picker(&fonts, cx)).into_any_element(),
                 self.stepper_row(
                     ("Font size", "Terminal font size in points"),
                     "font-size",
@@ -854,6 +878,7 @@ impl SettingsView {
                     |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
                     |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
                 ).into_any_element(),
+                self.row_block("font", "Font", "Monospace family used by terminals", self.font_picker(&fonts, cx)).into_any_element(),
             ]))
             .child(self.group("C", "Window & cursor", format!("{:.0}% · {:?}", a.opacity * 100.0, a.cursor).to_uppercase(), vec![
                 self.stepper_row(
@@ -1235,7 +1260,7 @@ impl SettingsView {
             } else {
                 heading
             };
-            let meta = if missing { "MISSING".to_owned() } else { format!("{} ×", ps.len()) };
+            let meta = if missing { "MISSING".to_owned() } else { format!("{} PROFILES", ps.len()) };
             let mut items: Vec<AnyElement> = Vec::new();
             for p in ps {
                 idx += 1;
@@ -1335,7 +1360,8 @@ impl SettingsView {
             let row = div()
                 .id(SharedString::from(format!("row-{id}")))
                 .flex().items_center().justify_between().gap_4().px(px(16.)).py(px(8.))
-                .when(self.is_highlighted(id), |d| d.bg(rgb(c.accent_wash)))
+                .relative()
+                .when(self.is_highlighted(id), |d| d.bg(rgb(c.accent_wash)).child(self.scroll_anchor()))
                 .child(div().flex().flex_col().gap(px(2.)).min_w_0()
                     .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(self.tr(desc).to_owned()))
                     .child(label))
@@ -1822,6 +1848,7 @@ impl Render for SettingsView {
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.body_scroll)
                             .px(px(28.))
                             .pt(px(20.))
                             .pb(px(28.))

@@ -2,6 +2,8 @@
 # Exercise real Fcitx5/XIM conversion (not paste or synthetic IME callbacks).
 # Requires Fcitx5 with Pinyin and a UTF-8 locale, Xvfb, xdotool, ImageMagick, Python 3.
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"

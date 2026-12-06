@@ -2,6 +2,8 @@
 # Physical X11 shortcut checks on a fresh display with a synthetic clipboard.
 # Usage: BIN=/path/to/purrminal tools/check-paste-confirmation.sh [OUT_DIR]
 set -euo pipefail
+# Scripted checks never want the first-run setup overlay.
+export PURRMINAL_ONBOARDING=0
 script="$(realpath "$0")"; repo="$(dirname "$(dirname "$script")")"
 if (( $# > 1 )); then echo "usage: $0 [OUT_DIR]" >&2; exit 2; fi
 out="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tabby-paste-check.XXXXXX")}"

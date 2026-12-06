@@ -98,6 +98,10 @@ pub struct Workspace {
     /// Component gallery replaces the body while open.
     gallery: Option<Entity<crate::design::gallery::Gallery>>,
     gallery_subscription: Option<Subscription>,
+    /// Home hover parallax: pointer position and card bounds from the last frame.
+    home_pointer: Option<Point<Pixels>>,
+    home_card_bounds: Rc<std::cell::RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    home_generation: u64,
     /// First-run setup overlay.
     onboarding: Option<workspace_onboarding::Onboarding>,
     onboarding_generation: u64,
@@ -214,6 +218,9 @@ impl Workspace {
             gallery_subscription: None,
             onboarding: None,
             onboarding_generation: 0,
+            home_pointer: None,
+            home_card_bounds: Default::default(),
+            home_generation: 0,
             matcher: Matcher::new(Self::keymap_for(&config)),
             font_size: config.appearance.effective_font_size(),
             config,
@@ -2539,15 +2546,16 @@ impl Render for Workspace {
             .when_some(top_bar, |frame, bar| frame.child(bar));
         #[cfg(feature = "settings-ui")]
         if let Some(settings) = &self.settings {
-            return frame.track_focus(&self.settings_focus)
+            return self.open_transition(frame.track_focus(&self.settings_focus)
                 .child(div().flex_1().min_h_0().w_full().child(settings.clone()))
-                .when_some(bottom_bar, |frame, bar| frame.child(bar));
+                .when_some(bottom_bar, |frame, bar| frame.child(bar)));
         }
         let viewport = window.viewport_size();
         if let Some(gallery) = &self.gallery {
-            return frame.child(div().flex_1().min_h_0().w_full().child(gallery.clone()))
+            let status = self.render_workbench_status(viewport.width, window, cx);
+            return self.open_transition(frame.child(div().flex_1().min_h_0().w_full().child(gallery.clone()))
                 .when_some(bottom_bar, |frame, bar| frame.child(bar))
-                .child(self.render_workbench_status(viewport.width, window, cx));
+                .child(status));
         }
         let rail_width = if side { (viewport.width * 0.24).min(px(168.)) } else { px(0.) };
         // Invalidate any held release that crossed a rendered viewport change,
@@ -2636,7 +2644,8 @@ impl Render for Workspace {
         } else {
             body.into_any_element()
         };
-        frame.track_focus(&self.workspace_focus)
+        let status = self.render_workbench_status(viewport.width, window, cx);
+        let frame = frame.track_focus(&self.workspace_focus)
             .when(self.workspace_launch_failed && self.profile_picker.is_none(), |view| {
                 view.child(div()
                     .px_3().py_2().flex().items_center().gap_2()
@@ -2657,7 +2666,8 @@ impl Render for Workspace {
             })
             .child(body)
             .when_some(bottom_bar, |frame, bar| frame.child(bar))
-            .child(self.render_workbench_status(viewport.width, window, cx))
+            .child(status);
+        self.open_transition(frame)
     }
 }
 
