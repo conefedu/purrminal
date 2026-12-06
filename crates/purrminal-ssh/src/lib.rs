@@ -23,9 +23,10 @@ mod session;
 
 pub use auth::AuthMethod;
 pub use forward::{ActiveForward, ForwardKind, PortForward};
-pub use hostkeys::{HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyStatus, UnknownHostAction};
+pub use hostkeys::{HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyPrompt, HostKeyStatus, UnknownHostAction};
 pub use proxy::Transport;
 pub use session::{SshControl, SshReader, SshSession, SshWriter};
+// ConnectStep and ProgressHook are defined below.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -107,7 +108,25 @@ pub struct SshConfig {
     pub jump: Option<Box<SshConfig>>,
     /// Port forwards to set up once connected.
     pub forwards: Vec<PortForward>,
+    /// Observer for connection milestones (UI progress). Applied to every
+    /// hop of a jump chain when set with [`SshConfig::set_progress`].
+    pub progress: Option<ProgressHook>,
 }
+
+/// A connection milestone, reported in order for each hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectStep {
+    /// Opening TCP / proxy / jump channel to `host:port`.
+    Transport { host: String, port: u16 },
+    /// Transport is up; key exchange and host key check.
+    Handshake { host: String },
+    /// Host key accepted; trying auth methods.
+    Authenticating { host: String, methods: Vec<String> },
+    /// Authenticated; requesting PTY and shell on the final host.
+    OpeningShell,
+}
+
+pub type ProgressHook = std::sync::Arc<dyn Fn(ConnectStep) + Send + Sync>;
 
 impl SshConfig {
     pub fn new(host: impl Into<String>, port: u16, user: impl Into<String>) -> Self {
@@ -132,6 +151,22 @@ impl SshConfig {
             proxy_env_remove: vec![],
             jump: None,
             forwards: vec![],
+            progress: None,
+        }
+    }
+
+    /// Sets the progress observer on this config and every jump hop.
+    pub fn set_progress(&mut self, hook: ProgressHook) {
+        let mut cur = Some(self);
+        while let Some(c) = cur {
+            c.progress = Some(hook.clone());
+            cur = c.jump.as_deref_mut();
+        }
+    }
+
+    pub(crate) fn report(&self, step: ConnectStep) {
+        if let Some(p) = &self.progress {
+            p(step);
         }
     }
 

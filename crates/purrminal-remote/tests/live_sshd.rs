@@ -1,0 +1,176 @@
+//! End-to-end checks of the remote workflow models against a throwaway
+//! OpenSSH server (keys generated at runtime, deleted afterwards).
+#[path = "../../purrminal-ssh/tests/common/mod.rs"]
+mod common;
+
+use common::*;
+use purrminal_remote::flow::{classify, ConnectFlow, ErrorClass, FlowEvent, FlowState, HostKeyView, ReconnectPolicy, Secret};
+use purrminal_remote::transfers::{Direction, TransferQueue, TransferState};
+use purrminal_ssh::*;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+macro_rules! require_sshd {
+    () => {
+        if !available() {
+            eprintln!("skipping: {SSHD} or ssh-keygen not installed");
+            return;
+        }
+    };
+}
+
+fn base(s: &TestSshd, unknown: UnknownHostAction) -> SshConfig {
+    let mut c = SshConfig::new("127.0.0.1", s.port, s.user.clone());
+    c.host_key_policy = HostKeyPolicy::KnownHosts { path: s.path("known_hosts"), unknown };
+    c.auth = vec![AuthMethod::key_file(&s.user_key, None)];
+    c.agent_socket = Some(s.path("no-agent.sock"));
+    c.connect_timeout = Duration::from_secs(20);
+    c
+}
+
+/// Drives the flow the way the UI does: progress steps and the host key
+/// prompt come from the connection thread, the decision from "the user".
+#[test]
+fn flow_tracks_a_real_connection_with_host_key_prompt() {
+    require_sshd!();
+    let s = TestSshd::start();
+    let flow = Arc::new(Mutex::new(ConnectFlow::new(&s.user, "127.0.0.1", false, ReconnectPolicy::default())));
+    flow.lock().unwrap().handle(FlowEvent::Start { now: 0 });
+    let f2 = flow.clone();
+    let prompt: HostKeyPrompt = Arc::new(move |info: &HostKeyInfo| {
+        let view = HostKeyView {
+            host: info.host.clone(),
+            port: info.port,
+            algorithm: info.algorithm.clone(),
+            fingerprint: info.fingerprint.clone(),
+            changed_line: match info.status {
+                HostKeyStatus::Changed { line } => Some(line),
+                HostKeyStatus::Unknown => None,
+            },
+        };
+        let mut f = f2.lock().unwrap();
+        f.handle(FlowEvent::HostKeyPrompt(view));
+        assert!(matches!(f.state, FlowState::VerifyHostKey { .. }));
+        f.handle(FlowEvent::HostKeyDecision { accept: true, save: true });
+        HostKeyDecision::AcceptAndSave
+    });
+    let mut cfg = base(&s, UnknownHostAction::Prompt(prompt));
+    let f3 = flow.clone();
+    let steps = Arc::new(Mutex::new(vec![]));
+    let s2 = steps.clone();
+    cfg.set_progress(Arc::new(move |step: ConnectStep| {
+        s2.lock().unwrap().push(step.clone());
+        f3.lock().unwrap().handle(FlowEvent::Step(step));
+    }));
+    let sess = connect_blocking(cfg).expect("connect");
+    flow.lock().unwrap().handle(FlowEvent::Connected { now: 50 });
+    let steps = steps.lock().unwrap().clone();
+    assert!(matches!(steps.first(), Some(ConnectStep::Transport { .. })), "{steps:?}");
+    assert!(steps.iter().any(|s| matches!(s, ConnectStep::Handshake { .. })));
+    assert!(steps.iter().any(|s| matches!(s, ConnectStep::Authenticating { .. })));
+    assert_eq!(steps.last(), Some(&ConnectStep::OpeningShell));
+    assert!(matches!(flow.lock().unwrap().state, FlowState::Connected { .. }));
+    // The key was saved: a second connection needs no prompt.
+    let strict = base(&s, UnknownHostAction::Reject);
+    connect_blocking(strict).expect("known host now");
+    drop(sess);
+}
+
+#[test]
+fn locked_key_routes_to_passphrase_prompt_then_connects() {
+    require_sshd!();
+    let s = TestSshd::start();
+    let mut flow = ConnectFlow::new(&s.user, "127.0.0.1", false, ReconnectPolicy::default());
+    flow.handle(FlowEvent::Start { now: 0 });
+    let mut cfg = base(&s, UnknownHostAction::AcceptNew);
+    cfg.auth = vec![AuthMethod::key_file(&s.enc_key, None)];
+    let err = connect_blocking(cfg.clone()).err().expect("locked key must fail");
+    let fe = classify(&err);
+    assert_eq!(fe.class, ErrorClass::KeyLocked, "{err}");
+    flow.handle(FlowEvent::Failed(fe));
+    let FlowState::NeedSecret { secret: Secret::Passphrase { key_path }, .. } = flow.state.clone() else { panic!("{:?}", flow.state) };
+    assert_eq!(key_path, s.enc_key.display().to_string());
+    // Wrong passphrase stays in the prompt with an error.
+    flow.handle(FlowEvent::SecretSubmitted { now: 1 });
+    cfg.auth = vec![AuthMethod::key_file(&s.enc_key, Some("nope".into()))];
+    let err = connect_blocking(cfg.clone()).err().expect("wrong passphrase");
+    flow.handle(FlowEvent::Failed(classify(&err)));
+    let FlowState::NeedSecret { error, .. } = &flow.state else { panic!("{:?} after {err}", flow.state) };
+    assert_eq!(error.as_deref(), Some("Wrong passphrase. Try again."));
+    flow.handle(FlowEvent::SecretSubmitted { now: 2 });
+    cfg.auth = vec![AuthMethod::key_file(&s.enc_key, Some(s.enc_pass.clone()))];
+    connect_blocking(cfg).expect("right passphrase");
+    flow.handle(FlowEvent::Connected { now: 3 });
+    assert!(matches!(flow.state, FlowState::Connected { .. }));
+}
+
+#[test]
+fn refused_port_is_a_network_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut c = SshConfig::new("127.0.0.1", port, "nobody");
+    c.host_key_policy = HostKeyPolicy::AcceptAny;
+    let fe = classify(&connect_blocking(c).err().unwrap());
+    assert_eq!((fe.class, fe.title.as_str()), (ErrorClass::Network, "Connection refused"));
+    assert!(fe.transient());
+}
+
+#[test]
+fn sftp_browse_upload_download_with_progress_rows() {
+    require_sshd!();
+    let s = TestSshd::start();
+    let sess = connect_blocking(base(&s, UnknownHostAction::AcceptNew)).expect("connect");
+    let ctl = sess.control();
+    let sftp = block_on(async move { purrminal_sftp::Sftp::open(&ctl).await }).expect("sftp subsystem");
+    let local_dir = tempfile::tempdir().unwrap();
+    let src = local_dir.path().join("payload.bin");
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let remote_dir = s.path("remote");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote = format!("{}/payload.bin", remote_dir.display());
+
+    let queue = Arc::new(Mutex::new(TransferQueue::default()));
+    let id = queue.lock().unwrap().push(Direction::Upload, src.clone(), remote.clone());
+    let t0 = std::time::Instant::now();
+    let (q, sf, r, l) = (queue.clone(), sftp.clone(), remote.clone(), src.clone());
+    let res = block_on(async move {
+        sf.upload(&l, &r, move |p| {
+            q.lock().unwrap().progress(id, t0.elapsed().as_millis() as u64, &p.path, p.transferred, p.total, p.files_done);
+            true
+        })
+        .await
+    });
+    queue.lock().unwrap().finish(id, t0.elapsed().as_millis() as u64, res.map_err(|e| e.to_string()));
+    let t = queue.lock().unwrap().get(id).unwrap().clone();
+    assert!(matches!(t.state, TransferState::Done { .. }), "{:?}", t.state);
+    assert_eq!((t.transferred, t.total), (300_000, 300_000));
+    assert_eq!(std::fs::read(&remote).unwrap(), data);
+
+    let (sf, d) = (sftp.clone(), remote_dir.display().to_string());
+    let list = block_on(async move { sf.list(&d).await }).unwrap();
+    assert_eq!(list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["payload.bin"]);
+    assert_eq!(list[0].size, 300_000);
+
+    let back = local_dir.path().join("back.bin");
+    let did = queue.lock().unwrap().push(Direction::Download, back.clone(), remote.clone());
+    let (q, sf, r, l) = (queue.clone(), sftp.clone(), remote.clone(), back.clone());
+    let res = block_on(async move {
+        sf.download(&r, &l, move |p| {
+            q.lock().unwrap().progress(did, 1, &p.path, p.transferred, p.total, p.files_done);
+            true
+        })
+        .await
+    });
+    queue.lock().unwrap().finish(did, 2, res.map_err(|e| e.to_string()));
+    assert_eq!(std::fs::read(&back).unwrap(), data);
+
+    // Cancelling mid-transfer leaves a Cancelled row and no partial file.
+    let cid = queue.lock().unwrap().push(Direction::Download, local_dir.path().join("c.bin"), remote.clone());
+    let (sf, r, l) = (sftp.clone(), remote.clone(), local_dir.path().join("c.bin"));
+    let res = block_on(async move { sf.download(&r, &l, |p| p.transferred == 0).await });
+    queue.lock().unwrap().finish(cid, 3, res.map_err(|e| e.to_string()));
+    assert_eq!(queue.lock().unwrap().get(cid).unwrap().state, TransferState::Cancelled);
+    assert!(!local_dir.path().join("c.bin").exists());
+}

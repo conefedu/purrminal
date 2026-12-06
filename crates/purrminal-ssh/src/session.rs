@@ -341,10 +341,12 @@ pub(crate) fn connect_authenticated(
                         "cannot reach {addr} from the jump host: {e}"
                     ))),
                 })?;
+            cfg.report(crate::ConnectStep::Transport { host: cfg.host.clone(), port: cfg.port });
             jumps = jc.jumps;
             jumps.push(jc.handle);
             Box::new(ch.into_stream())
         } else {
+            cfg.report(crate::ConnectStep::Transport { host: cfg.host.clone(), port: cfg.port });
             tokio::time::timeout(
                 cfg.connect_timeout,
                 proxy::open(&cfg.transport, &cfg.host, cfg.port, &cfg.proxy_env_remove),
@@ -385,6 +387,7 @@ pub(crate) fn connect_authenticated(
             rc.keepalive_max = cfg.keepalive_max;
         }
         rc.nodelay = true;
+        cfg.report(crate::ConnectStep::Handshake { host: cfg.host.clone() });
         let handshake = tokio::time::timeout(
             cfg.connect_timeout,
             client::connect_stream(Arc::new(rc), io, handler),
@@ -400,6 +403,10 @@ pub(crate) fn connect_authenticated(
         if let Some(e) = verdict_error(&cfg, verdict.lock().unwrap().take()) {
             return Err(e);
         }
+        cfg.report(crate::ConnectStep::Authenticating {
+            host: cfg.host.clone(),
+            methods: cfg.auth.iter().map(|m| m.label()).collect(),
+        });
         auth::authenticate(&mut handle, &cfg.user, &cfg.auth, agent_sock.as_deref()).await?;
         let server_key = server_key.lock().unwrap().clone();
         let banner = banner.lock().unwrap().clone();
@@ -450,6 +457,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
                 forward_errors.push(e.to_string());
             }
         }
+        cfg.report(crate::ConnectStep::OpeningShell);
         let channel = handle.channel_open_session().await?;
         let (mut read, write) = channel.split();
         async fn expect_reply(

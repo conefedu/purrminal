@@ -1,0 +1,16 @@
+[package]
+name = "purrminal-remote"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Headless models for Purrminal's remote workflows: quick connect parsing, connection catalog, connect flow state machine, SFTP transfers, port forward specs"
+
+[dependencies]
+purrminal-config = { path = "../purrminal-config" }
+purrminal-ssh = { path = "../purrminal-ssh" }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3"
+purrminal-sftp = { path = "../purrminal-sftp" }
