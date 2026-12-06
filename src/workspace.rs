@@ -42,7 +42,12 @@ use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
+#[path = "workspace_probe.rs"]
+mod workspace_probe;
 use workspace_interaction::{Interaction, ToastTone};
+#[path = "workspace_windows.rs"]
+pub(crate) mod workspace_windows;
+use workspace_windows::{Flavor, Seed};
 use workspace_side_tabs::SideTabReveal;
 
 pub struct Tab {
@@ -151,7 +156,6 @@ pub struct Workspace {
     side_tab_reveal: SideTabReveal,
     tab_strip_layout: Option<(Option<usize>, usize, Pixels)>,
     terminals: HashMap<u64, Entity<TerminalView>>,
-    next_id: u64,
     font_size: f32,
     last_window_title: Option<String>,
     protocol_focus: Option<u64>,
@@ -163,6 +167,8 @@ pub struct Workspace {
     focus_sync_pending: bool,
     /// Palette, toasts, context menu, tab gestures, broadcast (see workspace_interaction.rs).
     ix: Interaction,
+    /// Normal window or the dropdown (Quake) window.
+    flavor: Flavor,
     _window_activation: Subscription,
     /// Connection manager / connect flow / reconnect watch (lane/ssh-ux).
     remote: Entity<RemoteHub>,
@@ -188,7 +194,8 @@ impl Workspace {
         config: Config,
         config_file: ConfigFile,
         vault: SharedVault,
-        initial: Option<Profile>,
+        seed: Seed,
+        flavor: Flavor,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -272,7 +279,6 @@ impl Workspace {
             side_tab_reveal: SideTabReveal::default(),
             tab_strip_layout: None,
             terminals: HashMap::new(),
-            next_id: 1,
             last_window_title: None,
             protocol_focus: None,
             bell_context_since: Instant::now(),
@@ -282,6 +288,7 @@ impl Workspace {
             copy_drag,
             focus_sync_pending: false,
             ix,
+            flavor,
             _window_activation: window_activation,
             remote,
             sftp: None,
@@ -289,8 +296,7 @@ impl Workspace {
             _remote_observe: remote_observe,
             _sftp_events: None,
         };
-        let profile = initial.unwrap_or_else(|| ws.config.default_profile());
-        ws.new_tab(profile, window, cx);
+        ws.apply_seed(seed, window, cx);
         if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
             ws.home = true;
         }
@@ -407,21 +413,28 @@ impl Workspace {
                 return None;
             }
         };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.attach_terminal(id, session, profile, window, cx);
+        // Pane ids are process-wide so tabs can move between windows.
+        let id = workspace_windows::alloc_id();
+        self.install_session(id, session, profile, window, cx);
         Some(id)
     }
 
     /// Creates the view for `session` under pane `id` (new or replaced).
-    fn attach_terminal(&mut self, id: u64, session: crate::session::Session, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+    fn install_session(&mut self, id: u64, session: crate::session::Session, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.schemes.insert(id, profile.color_scheme.clone());
         self.remember_profile(id, profile);
         let view = cx.new(|cx| TerminalView::new(
             session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), cx,
         ));
-        // GPUI removes the listener when its TerminalView emitter is released.
-        cx.subscribe_in(&view, window, move |this, view, ev: &TerminalEvent, window, cx| match ev {
+        self.attach_terminal(id, &view, window, cx);
+        self.terminals.insert(id, view);
+        self.schedule_session_save(cx);
+    }
+
+    /// Subscribe this workspace to a pane's events. The subscription is kept
+    /// per pane, so a tab moved to another window stops reporting here.
+    fn attach_terminal(&mut self, id: u64, view: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(view, window, move |this, view, ev: &TerminalEvent, window, cx| match ev {
             TerminalEvent::TitleChanged => {
                 if let Some(panel) = this.sftp.clone().filter(|p| p.read(cx).pane == id) {
                     let title = view.read(cx).title.clone();
@@ -502,8 +515,8 @@ impl Workspace {
                 this.queue_protocol_focus_sync(window, cx);
                 cx.notify();
             }
-        }).detach();
-        self.terminals.insert(id, view);
+        });
+        self.ix.subs.insert(id, sub);
     }
 
     fn prepared_session(&self, link: &LinkSlot) -> Option<crate::session::Session> {
@@ -527,9 +540,8 @@ impl Workspace {
             RemoteEvent::Open { profile, link, split } => {
                 match self.prepared_session(link) {
                     Some(session) => {
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        self.attach_terminal(id, session, profile, window, cx);
+                        let id = workspace_windows::alloc_id();
+                        self.install_session(id, session, profile, window, cx);
                         let placed = split.filter(|t| self.has_active_pane(*t)).is_some_and(|target| {
                             let tab = self.tabs.active_mut().expect("active tab checked");
                             let ok = tab.panes.split(target, Axis::Horizontal, id);
@@ -560,7 +572,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(session) = self.prepared_session(link) {
-                    self.attach_terminal(*pane, session, profile, window, cx);
+                    self.install_session(*pane, session, profile, window, cx);
                     if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == *pane) {
                         self.sftp = None;
                         self._sftp_events = None;
@@ -681,6 +693,7 @@ impl Workspace {
         self.copy_drag.cancel_owner(id);
         self.terminals.remove(&id);
         self.schemes.remove(&id);
+        self.ix.subs.remove(&id);
         if self.ix.menu.as_ref().is_some_and(|m| m.pane == id) { self.ix.menu = None; }
         let Some(i) = self.tabs.position(|t| t.panes.contains(id)) else { return };
         if self.tabs.get(i).is_some_and(|t| t.panes.leaves().len() == 1) {
@@ -703,10 +716,11 @@ impl Workspace {
         } else {
             self.tabs.close(i);
             if self.tabs.is_empty() {
-                cx.quit();
+                self.close_empty_window(window, cx);
                 return;
             }
         }
+        self.schedule_session_save(cx);
         self.focus_active(window, cx);
     }
 
@@ -720,12 +734,14 @@ impl Workspace {
                 self.copy_drag.cancel_owner(id);
                 self.terminals.remove(&id);
                 self.schemes.remove(&id);
+                self.ix.subs.remove(&id);
             }
         }
         if self.tabs.is_empty() {
-            cx.quit();
+            self.close_empty_window(window, cx);
             return;
         }
+        self.schedule_session_save(cx);
         self.focus_active(window, cx);
     }
 
@@ -1377,6 +1393,8 @@ impl Workspace {
                     self.toast(self.tr("Scrollback cleared").to_string(), None, ToastTone::Accent, cx);
                 }
             }
+            Action::QuakeToggle => cx.defer(workspace_windows::toggle_quake),
+            Action::TearOffTab => self.tear_off_active(window, cx),
         }
     }
 
@@ -1592,6 +1610,16 @@ impl Workspace {
                 }
                 _ => {}
             }
+            return;
+        }
+        #[cfg(feature = "settings-ui")]
+        if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).recording_hotkey()).cloned() {
+            // The keybinding recorder captures every chord, shortcuts included.
+            self.matcher.reset();
+            if !ev.is_held && key == "escape" {
+                self.overlay_transition_keys.insert(key);
+            }
+            view.update(cx, |editor, cx| editor.on_record_key(ev, cx));
             return;
         }
         #[cfg(feature = "settings-ui")]
@@ -1837,6 +1865,20 @@ impl Workspace {
             let tab_el = tab_el.when(group_edge && !side, |d| d.border_r_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())))
                 .when(group_edge && side, |d| d.border_b_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())));
             let tab_el = self.render_tab_drag_source(tab_el, i, tab_id, &title, side, cx);
+            // Compact pinned tabs hide their title: a design-system tooltip
+            // names them, with the jump shortcut and live state.
+            let tab_el = if compact_pin {
+                let shortcut = (i < 9).then(|| self.shortcut_label(&format!("tab-{}", i + 1))).flatten();
+                let mut detail = format!("{} · {panes} {}", self.tr("Pinned"), self.tr(if panes == 1 { "pane" } else { "panes" }));
+                if bell {
+                    detail.push_str(&format!(" · {}", self.tr("bell")));
+                } else if activity {
+                    detail.push_str(&format!(" · {}", self.tr("new output")));
+                }
+                tab_el.tooltip(crate::design::components::tooltip_detail(title.clone(), shortcut.as_deref(), detail))
+            } else {
+                tab_el
+            };
             let accent = div().flex_shrink_0()
                 .when(side, |d| d.w(px(2.)).h_full())
                 .when(!side, |d| d.h(px(2.)).mx(px(7.)).mr(px(if compact_pin { 7. } else { 17. })))
@@ -2676,6 +2718,7 @@ fn is_side_location(location: TabsLocation) -> bool {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.write_probe(window, cx);
         let location = self.effective_tab_location();
         let side = is_side_location(location);
         if !side {
@@ -2712,13 +2755,15 @@ impl Render for Workspace {
         if let Some(settings) = &self.settings {
             return frame.track_focus(&self.settings_focus)
                 .child(div().flex_1().min_h_0().w_full().child(settings.clone()))
-                .when_some(bottom_bar, |frame, bar| frame.child(bar));
+                .when_some(bottom_bar, |frame, bar| frame.child(bar))
+                .into_any_element();
         }
         let viewport = window.viewport_size();
         if let Some(gallery) = &self.gallery {
             return frame.child(div().flex_1().min_h_0().w_full().child(gallery.clone()))
                 .when_some(bottom_bar, |frame, bar| frame.child(bar))
-                .child(self.render_workbench_status(viewport.width, window, cx));
+                .child(self.render_workbench_status(viewport.width, window, cx))
+                .into_any_element();
         }
         let rail_width = if side { (viewport.width * 0.24).min(px(168.)) } else { px(0.) };
         // Invalidate any held release that crossed a rendered viewport change,
@@ -2813,7 +2858,7 @@ impl Render for Workspace {
         } else {
             body.into_any_element()
         };
-        frame.track_focus(&self.workspace_focus)
+        let frame = frame.track_focus(&self.workspace_focus)
             .when(self.workspace_launch_failed && self.profile_picker.is_none(), |view| {
                 view.child(div()
                     .px_3().py_2().flex().items_center().gap_2()
@@ -2834,7 +2879,22 @@ impl Render for Workspace {
             })
             .child(body)
             .when_some(bottom_bar, |frame, bar| frame.child(bar))
-            .child(self.render_workbench_status(viewport.width, window, cx))
+            .child(self.render_workbench_status(viewport.width, window, cx));
+        let frame = frame.relative().when_some(self.tab_drag_listener(cx), |f, l| f.child(l));
+        // The dropdown window slides its whole frame down from the top edge,
+        // closing on an accent rail with a grip.
+        match self.quake_offset(window) {
+            Some(dy) => {
+                let c = crate::design::tk().c;
+                div().size_full().overflow_hidden().bg(rgb(c.canvas))
+                    .child(div().relative().top(px(dy)).size_full().flex().flex_col()
+                        .child(div().flex_1().min_h_0().child(frame.size_full()))
+                        .child(div().flex_shrink_0().h(px(3.)).w_full().bg(rgb(c.accent)).flex().justify_center()
+                            .child(div().w(px(56.)).h(px(3.)).bg(rgb(c.on_accent)))))
+                    .into_any_element()
+            }
+            None => frame.into_any_element(),
+        }
     }
 }
 

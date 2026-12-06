@@ -5112,7 +5112,9 @@ dependencies = [
  "purrminal-vault",
  "serde",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
  "unicode-segmentation",
+ "x11rb",
 ]
 
 [[package]]

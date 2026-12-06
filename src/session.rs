@@ -236,6 +236,8 @@ pub struct Session {
     resizer: Arc<Mutex<Option<Resizer>>>,
     owner: Owner,
     size: Arc<Mutex<GridSize>>,
+    /// Local child process id, for session restore (working directory).
+    child_pid: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -406,6 +408,20 @@ fn local_command(spec: &LaunchSpec) -> CommandBuilder {
 }
 
 impl Session {
+    /// Working directory of the local child (its shell), if known.
+    pub fn cwd(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self.child_pid?;
+            std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.to_str().map(str::to_owned)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.child_pid;
+            None
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn spawn(spec: &LaunchSpec, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
         use std::sync::mpsc;
@@ -459,6 +475,7 @@ impl Session {
 
         let cmd = local_command(spec);
         let child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {}", spec.program))?;
+        let child_pid = child.process_id();
         // The child worker has no operation before this receive that can
         // fail. Releasing owner cancels it if I/O startup fails during handoff.
         start_child.send(child).map_err(|_| anyhow::anyhow!("local PTY child owner exited during launch"))?;
@@ -472,6 +489,7 @@ impl Session {
             resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
             owner: Owner::LinuxChild(owner),
             size: Arc::new(Mutex::new(size)),
+            child_pid,
         })
     }
 
@@ -499,6 +517,7 @@ impl Session {
             events: rx,
             writer: Arc::new(Mutex::new(Some(writer))),
             resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
+            child_pid: child.process_id(),
             owner: Owner::Child(child),
             size: Arc::new(Mutex::new(size)),
         })
@@ -564,7 +583,7 @@ impl Session {
                 }
             }
         });
-        Session { term, events: rx, writer, resizer, owner: Owner::Remote, size: shared_size }
+        Session { term, events: rx, writer, resizer, owner: Owner::Remote, size: shared_size, child_pid: None }
     }
 
     pub(crate) fn max_input_bytes(&self) -> Option<usize> {

@@ -31,12 +31,14 @@ purrminal-remote = { path = "crates/purrminal-remote" }
 anyhow = "1"
 flume = "0.11"
 dirs = "6"
+toml = "1.2.3"
 log = "0.4"
 env_logger = "0.11"
 unicode-segmentation = "1.13.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+x11rb = "0.13.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

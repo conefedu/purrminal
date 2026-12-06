@@ -269,6 +269,7 @@ pub struct TerminalView {
     cursor_blink: bool,
     cursor_motion: purrminal_config::CursorMotion,
     reduced_motion: bool,
+    smooth: crate::smooth_scroll::SmoothScroll,
     _events: Task<()>,
 }
 
@@ -381,6 +382,7 @@ impl TerminalView {
             cursor_blink: config.appearance.cursor_blink,
             cursor_motion: config.appearance.cursor_motion,
             reduced_motion: config.appearance.reduced_motion,
+            smooth: Default::default(),
             _events: task,
         }
     }
@@ -619,6 +621,17 @@ impl TerminalView {
 
     pub fn find_label(&self) -> &'static str { self.find_result.label() }
 
+    /// Move this pane to another window's workspace: adopt its copy-drag
+    /// arbiter and re-register window-bound listeners on next render.
+    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>) {
+        self.copy_drag.cancel_owner(self.pane_id);
+        self.copy_drag = copy_drag;
+        self.ime_blur = None;
+    }
+
+    /// Current working directory of a local shell (session restore).
+    pub fn cwd(&self) -> Option<String> { self.session.cwd() }
+
     /// "3 / 17" while a match is current; `None` otherwise.
     pub fn find_count(&self) -> Option<String> {
         self.find_result.hit()?;
@@ -636,6 +649,7 @@ impl TerminalView {
             return;
         }
         self.blink_epoch = Instant::now();
+        self.smooth.reset();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         let chord = Chord {
@@ -877,7 +891,12 @@ impl TerminalView {
             ScrollDelta::Lines(p) => p.y * 3.0,
             ScrollDelta::Pixels(p) => f32::from(p.y) / line_h,
         };
+        let ended = matches!(ev.touch_phase, TouchPhase::Ended);
         if lines == 0.0 {
+            if ended {
+                self.smooth.input(0.0, 0, true, Instant::now(), self.smooth_enabled());
+                cx.notify();
+            }
             return;
         }
         // One viewport snapshot owns the entire event. Reaching the live bottom
@@ -886,14 +905,24 @@ impl TerminalView {
         let offset = term.grid().display_offset();
         let route = WheelRoute::for_view(*term.mode(), offset, self.exited);
         let n = self.wheel.hops(route, lines);
+        if route != WheelRoute::Local {
+            self.smooth.reset();
+        }
         if n == 0 {
+            if route == WheelRoute::Local {
+                drop(term);
+                self.smooth.input(lines, 0, ended, Instant::now(), self.smooth_enabled());
+            }
             return;
         }
         if route == WheelRoute::Local {
             // The engine adds the current offset before clamping the result.
             let n = n.min(i32::MAX.saturating_sub(offset as i32));
             term.view_mut().scroll_display(Scroll::Delta(n));
+            let moved = term.grid().display_offset() as i32 - offset as i32;
             drop(term);
+            // Smooth scrolling: the grid moved whole lines; draw the glide.
+            self.smooth.input(lines, moved, ended, Instant::now(), self.smooth_enabled());
             cx.notify();
             return;
         }
@@ -911,6 +940,40 @@ impl TerminalView {
             }
             WheelRoute::Local => unreachable!(),
         }
+    }
+
+    /// Smooth scrolling follows the reduced-motion switch.
+    fn smooth_enabled(&self) -> bool {
+        !self.reduced_motion
+    }
+
+    /// Advance the scroll glide/coast one frame; returns the visual offset
+    /// in lines for this paint.
+    fn smooth_frame(&mut self, window: &mut Window) -> f32 {
+        if !self.smooth.animating() {
+            return 0.0;
+        }
+        if !self.smooth_enabled() {
+            self.smooth.reset();
+            return 0.0;
+        }
+        let want = self.smooth.tick(Instant::now());
+        if want != 0 {
+            let mut term = self.session.term.lock().unwrap();
+            let route = WheelRoute::for_view(*term.mode(), term.grid().display_offset(), self.exited);
+            if route == WheelRoute::Local {
+                let before = term.grid().display_offset() as i32;
+                term.view_mut().scroll_display(Scroll::Delta(want));
+                let moved = term.grid().display_offset() as i32 - before;
+                drop(term);
+                self.smooth.coast_result(want, moved);
+            } else {
+                drop(term);
+                self.smooth.reset();
+            }
+        }
+        window.request_animation_frame();
+        self.smooth.shift()
     }
 
     fn write_wheel(&mut self, packet: &[u8], hops: i32, cx: &mut Context<Self>) {
@@ -1287,6 +1350,7 @@ impl Render for TerminalView {
         let cursor_paint = self.cursor_paint(focused, window, cx);
         let hover = self.hover_link.clone().map(|l| (l, self.link_modifier));
         let link_color = palette.cursor;
+        let scroll_shift = self.smooth_frame(window);
 
         div()
             .id("terminal")
@@ -1354,7 +1418,7 @@ impl Render for TerminalView {
                         });
                         let cursor = paint_grid(
                             &term, &palette, &font, font_size, cell_w, line_h, focused, bounds,
-                            find_hit.as_ref(), find_census.as_deref(), cursor_paint, window, cx,
+                            find_hit.as_ref(), find_census.as_deref(), cursor_paint, scroll_shift, window, cx,
                         );
                         if let Some((link, armed)) = &hover {
                             let o = point(bounds.origin.x + px(link.start as f32 * cell_w),
@@ -1478,6 +1542,8 @@ struct PaintSnapshot {
     bgs: Vec<BgRect>,
     batches: Vec<(usize, TextBatch)>,
     rows: usize,
+    /// Extra rows captured above the viewport (smooth-scroll spill).
+    top: usize,
     cols: usize,
     cursor_row: i32,
     cursor_col: usize,
@@ -1492,35 +1558,41 @@ struct PaintSnapshot {
 fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
 ) -> PaintSnapshot {
-    snapshot_grid_with(term, palette, focused, find_hit, None)
+    snapshot_grid_with(term, palette, focused, find_hit, None, (0, 0))
 }
 
 /// `invert_block`: draw a focused block cursor by inverting its cells.
 fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
-    census: Option<&Census>,
+    census: Option<&Census>, spill: (usize, usize),
 ) -> PaintSnapshot {
     let content = term.renderable_content();
     let grid = term.grid();
     let rows = grid.screen_lines();
     let cols = grid.columns();
     let offset = content.display_offset as i32;
+    // Spill rows must exist: history above, the live screen below.
+    let top = spill.0.min(grid.history_size().saturating_sub(offset as usize)).min(rows);
+    let bottom = spill.1.min(offset as usize).min(rows);
+    let total = rows + top + bottom;
+    // Painted row `r` shows grid line `r - top - offset`.
+    let offset = offset + top as i32;
     let selection = content.selection;
     let find_span = find_hit.and_then(|hit| hit.validated_paint_range(
-        term, Line(-offset), Line(rows as i32 - 1 - offset),
+        term, Line(-offset), Line(total as i32 - 1 - offset),
     ));
     // Other matches in view get a quiet wash so the eye can scan them all.
     // A viewport mask keeps this O(cells) however many matches are on screen.
     let mut others = Vec::new();
     if let Some(c) = census {
-        others = vec![false; rows * cols];
-        for m in c.in_lines(Line(-offset), Line(rows as i32 - 1 - offset)) {
+        others = vec![false; total * cols];
+        for m in c.in_lines(Line(-offset), Line(total as i32 - 1 - offset)) {
             if find_span.is_some_and(|cur| cur == m) {
                 continue;
             }
             for line in m.start().line.0..=m.end().line.0 {
                 let row = line + offset;
-                if row < 0 || row >= rows as i32 {
+                if row < 0 || row >= total as i32 {
                     continue;
                 }
                 let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
@@ -1551,7 +1623,7 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     let mut bgs: Vec<BgRect> = Vec::new();
     let mut batches: Vec<(usize, TextBatch)> = Vec::new();
 
-    for row in 0..rows {
+    for row in 0..total {
         let line = Line(row as i32 - offset);
         let r = &grid[line];
         let block_cursor_row = block_cursor && row as i32 == cursor_row;
@@ -1652,7 +1724,7 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
         }
     }
 
-    PaintSnapshot { bgs, batches, rows, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor }
+    PaintSnapshot { bgs, batches, rows, top, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1668,14 +1740,24 @@ fn paint_grid(
     find_hit: Option<&Hit>,
     census: Option<&Census>,
     cursor_paint: CursorPaint,
+    scroll_shift: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> Bounds<Pixels> {
     // A fading or gliding block is drawn as a translucent quad instead of inverted cells.
     let soft = focused && (cursor_paint.alpha < 1.0 || cursor_paint.glide.is_some());
-    let PaintSnapshot { bgs, batches, rows, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
-        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit, census);
-    let origin = bounds.origin;
+    let spill = {
+        let n = scroll_shift.abs().ceil() as usize;
+        if scroll_shift > 0.0 { (n, 0) } else if scroll_shift < 0.0 { (0, n) } else { (0, 0) }
+    };
+    let PaintSnapshot { bgs, batches, rows, top, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
+        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit, census, spill);
+    // Smooth scroll: shift the whole grid; spill rows fill the exposed band.
+    let mut origin = bounds.origin;
+    origin.y += px((scroll_shift - top as f32) * line_h);
+    let painted_rows = rows + top + spill.1;
+    // Spill rows overhang the pane; clip them to it.
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
     let cell_origin = |col: usize, row: usize| point(origin.x + px(col as f32 * cell_w), origin.y + px(row as f32 * line_h));
 
     for bg in &bgs {
@@ -1686,9 +1768,9 @@ fn paint_grid(
     }
 
     // Unfocused / non-block cursor.
-    if show_cursor && cursor_row >= 0 && (cursor_row as usize) < rows {
+    if show_cursor && cursor_row >= 0 && (cursor_row as usize) < painted_rows {
         let o = match cursor_paint.glide {
-            Some((gc, gr)) if focused => point(origin.x + px(gc * cell_w), origin.y + px(gr * line_h)),
+            Some((gc, gr)) if focused => point(origin.x + px(gc * cell_w), origin.y + px((gr + top as f32) * line_h)),
             _ => cell_origin(cursor_col, cursor_row as usize),
         };
         let mut c = hsla(palette.cursor);
@@ -1729,9 +1811,10 @@ fn paint_grid(
     }
 
     Bounds::new(
-        cell_origin(cursor_col.min(cols.saturating_sub(1)), cursor_row.clamp(0, rows.saturating_sub(1) as i32) as usize),
+        cell_origin(cursor_col.min(cols.saturating_sub(1)), cursor_row.clamp(top as i32, (top + rows).saturating_sub(1) as i32) as usize),
         size(px(cell_w), px(line_h)),
     )
+    })
 }
 
 fn marked_bounds(width: Pixels, cursor: Bounds<Pixels>, pane: Bounds<Pixels>) -> Bounds<Pixels> {

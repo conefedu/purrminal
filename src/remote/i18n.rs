@@ -167,8 +167,12 @@ mod tests {
         "no agent (SSH_AUTH_SOCK unset)",
     ];
 
+    /// The locale is process-global; tests that flip it take this lock.
+    static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn runtime_strings_have_translations() {
+        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
         let missing: Vec<_> = RUNTIME.iter().filter(|s| zh(s).is_none()).collect();
         assert!(missing.is_empty(), "untranslated: {missing:#?}");
         set_chinese(true);
@@ -178,6 +182,7 @@ mod tests {
 
     #[test]
     fn templates_keep_placeholders() {
+        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
         for (en, zh) in ZH_TABLE {
             assert_eq!(en.matches("{}").count(), zh.matches("{}").count(), "{en}");
         }

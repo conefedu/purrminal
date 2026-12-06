@@ -164,6 +164,18 @@ pub struct Appearance {
     /// Cursor blink and movement style (Purrminal extension).
     #[serde(skip_serializing_if = "CursorMotion::is_default")]
     pub cursor_motion: CursorMotion,
+    /// System-wide hotkey for the dropdown (Quake) terminal, Tabby notation
+    /// (`Ctrl-Alt-T`, `F12`). Unset = no global grab (Purrminal extension).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quake_hotkey: Option<String>,
+    /// Reopen the last tabs, splits and working directories on launch
+    /// (Purrminal extension).
+    #[serde(skip_serializing_if = "is_true")]
+    pub restore_session: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl Appearance {
@@ -200,6 +212,8 @@ impl Default for Appearance {
             hide_tab_index: false,
             hide_close_button: false,
             reduced_motion: false,
+            quake_hotkey: None,
+            restore_session: true,
             cursor_motion: CursorMotion::Smooth,
         }
     }
