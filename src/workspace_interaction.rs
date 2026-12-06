@@ -494,12 +494,14 @@ impl Workspace {
         let ctrl = m.control || m.platform;
         match key {
             "escape" if !ev.is_held => {
-                self.overlay_transition_keys.insert(key.into());
+                // Clearing keeps focus here, so only the closing press owns the key
+                // until release (a quick second Esc must still close).
                 if !p.entry.text().is_empty() {
                     p.entry = Entry::default();
                     p.model.clear();
                     moved = true;
                 } else {
+                    self.overlay_transition_keys.insert(key.into());
                     self.close_palette(true, window, cx);
                     return;
                 }
@@ -584,7 +586,7 @@ impl Workspace {
         let p = self.ix.palette.as_ref()?;
         let input = if p.entry.text().is_empty() && !p.entry.composition.active() {
             div().relative().flex_1().min_w_0().text_color(rgb(ix::TEXT_FAINT))
-                .child(locale.text("Type a command, profile, theme…  (> @ # ~ to scope)")).child(anchor)
+                .child(locale.text("Search commands, profiles, themes…")).child(anchor)
         } else {
             entry_run_at(&p.entry, ix::ACCENT, ix::ACCENT_WASH, 17., Some(anchor)).flex_1()
         };
@@ -657,7 +659,7 @@ impl Workspace {
                 div().id(row_id)
                     .relative()
                     .flex().flex_row().items_center().gap(px(10.))
-                    .h(px(34.)).px(px(14.)).mx(px(6.))
+                    .h(px(40.)).px(px(14.)).mx(px(6.))
                     .when(is_sel, |d| d.bg(rgb(ix::ACCENT_WASH)))
                     .when(!is_sel, |d| d.hover(|d| d.bg(rgb(ix::HOVER))))
                     .active(|d| d.bg(rgb(ix::PRESSED)))
@@ -1203,12 +1205,27 @@ impl Workspace {
     pub(super) fn render_pane_badges(&self, window: &mut Window) -> Option<AnyElement> {
         let tab = self.tabs.active()?;
         let broadcasting = self.ix.broadcast.contains(&tab.id) && tab.panes.leaves().len() > 1;
-        let zoomed = tab.maximized && tab.panes.leaves().len() > 1;
+        let now = Instant::now();
+        // The zoom badge is a transient cue (the status bar keeps "MAXIMIZED"):
+        // it drops in, holds, then fades away so it never covers output for long.
+        const ZOOM_HOLD: Duration = Duration::from_millis(1600);
+        let zoom_v = self.ix.zoom_since.and_then(|since| {
+            let age = now.saturating_duration_since(since);
+            if age >= ZOOM_HOLD + Duration::from_millis(durations::SLOW) {
+                return None;
+            }
+            window.request_animation_frame();
+            let enter = ease_out_cubic(self.ix.motion.progress(since, durations::BASE, now));
+            let exit = if age > ZOOM_HOLD {
+                1. - self.ix.motion.progress(since + ZOOM_HOLD, durations::SLOW, now)
+            } else { 1. };
+            Some(enter.min(exit))
+        });
+        let zoomed = tab.maximized && tab.panes.leaves().len() > 1 && zoom_v.is_some();
         if !broadcasting && !zoomed {
             return None;
         }
-        let now = Instant::now();
-        let mut row = div().absolute().top(px(8.)).left(px(0.)).w_full().flex().justify_center().gap(px(8.));
+        let mut row = div().absolute().top(px(6.)).right(px(10.)).flex().flex_col().items_end().gap(px(6.));
         if broadcasting {
             row = row.child(div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
                 .bg(hsla_a(0x2a1d08, 0.92)).border_1().border_color(rgb(ix::WARNING))
@@ -1218,11 +1235,7 @@ impl Workspace {
                 .child(div().text_color(rgb(ix::TEXT_MUTED)).child(self.shortcut_label("pane-focus-all").unwrap_or_default())));
         }
         if zoomed {
-            let v = self.ix.zoom_since.map_or(1., |since| {
-                let p = self.ix.motion.progress(since, durations::BASE, now);
-                if p < 1. { window.request_animation_frame(); }
-                ease_out_cubic(p)
-            });
+            let v = zoom_v.unwrap_or(1.);
             row = row.child(div().opacity(v).relative().top(px(lerp(-6., 0., v)))
                 .flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
                 .bg(hsla_a(ix::RAISED, 0.92)).border_1().border_color(rgb(ix::ACCENT))

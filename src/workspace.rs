@@ -1519,7 +1519,7 @@ impl Workspace {
             let panes = tab.panes.leaves().len();
             let (activity, bell) = if is_active { (false, false) } else { self.tab_marks(tab) };
             let broadcasting = self.ix.broadcast.contains(&tab_id) && panes > 1;
-            let compact_pin = pinned && !side;
+            let compact_pin = pinned && !side && !renaming;
             let title_el = if renaming {
                 self.render_rename_field(cx)
             } else if compact_pin {

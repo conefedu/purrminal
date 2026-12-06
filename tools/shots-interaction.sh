@@ -91,8 +91,8 @@ key Escape; key Escape; sleep 0.3
 key F1; type_ '#'; key Down; key Down; shot 03-palette-themes
 key Escape; key Escape; sleep 0.3
 # 3. Link hover + context menu on the URL line
-xdotool mousemove --window "$window" 200 74; sleep 0.3
-click 160 74 3; shot 04-context-menu-link
+xdotool mousemove --window "$window" 220 110; sleep 0.3
+click 220 110 3; shot 04-context-menu-link
 key Escape; sleep 0.3
 # 4. Select all + copy -> toast
 key ctrl+shift+a; key ctrl+shift+c; shot 05-copy-toast 0.35

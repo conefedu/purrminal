@@ -22,7 +22,7 @@ use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc};
-use purrminal_config::{
+use purrminal_config::{CursorMotion, 
     Bell, ColorSchemeMode, Config, CursorShape, Issue, Profile, ProfileKind, Severity, TabsLocation,
     step_font_size, step_scrollback_lines,
 };
@@ -557,6 +557,17 @@ impl SettingsView {
                 ("Blinking cursor", ""),
                 "blink", a.cursor_blink, &[(true, "On"), (false, "Off")], cx,
                 |c, v| c.appearance.cursor_blink = v,
+            ))
+            .child(self.choice_row(
+                ("Cursor motion", "Fade the blink, or glide between cells"),
+                "cursor-motion", a.cursor_motion,
+                &[(CursorMotion::Off, "Off"), (CursorMotion::Smooth, "Smooth"), (CursorMotion::Glide, "Glide")], cx,
+                |c, v| c.appearance.cursor_motion = v,
+            ))
+            .child(self.choice_row(
+                ("Reduce motion", "Make every animation an instant change"),
+                "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
+                |c, v| c.appearance.reduced_motion = v,
             ))
             .child(self.choice_row(
                 ("Tabs location", "Where the tab bar is shown"),
