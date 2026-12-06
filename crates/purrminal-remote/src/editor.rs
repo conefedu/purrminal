@@ -1,0 +1,466 @@
+//! Profile editor model for remote profiles: string fields as typed, with
+//! per-field validation, jump host candidates and forward specs.
+
+use crate::forwards;
+use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetOptions};
+
+pub const BAUD_PRESETS: [u32; 10] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 921_600];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Name,
+    Group,
+    Tags,
+    Host,
+    Port,
+    User,
+    Auth,
+    Keys,
+    JumpHost,
+    Forwards,
+    SerialPort,
+    Baud,
+    DataBits,
+    Parity,
+}
+
+impl Field {
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Name => "Name",
+            Field::Group => "Group",
+            Field::Tags => "Tags",
+            Field::Host => "Host",
+            Field::Port => "Port",
+            Field::User => "User",
+            Field::Auth => "Auth",
+            Field::Keys => "Private keys",
+            Field::JumpHost => "Jump host",
+            Field::Forwards => "Port forwards",
+            Field::SerialPort => "Device",
+            Field::Baud => "Baud",
+            Field::DataBits => "Data bits",
+            Field::Parity => "Parity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftKind {
+    Ssh,
+    Serial,
+    Telnet,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    /// `None` for a new profile.
+    pub id: Option<String>,
+    pub kind: DraftKind,
+    pub name: String,
+    /// Group id ("" = none).
+    pub group: String,
+    /// Comma separated.
+    pub tags: String,
+    pub favorite: bool,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub auth: Option<SshAuth>,
+    /// One path per line.
+    pub keys: String,
+    /// Profile id ("" = direct).
+    pub jump_host: String,
+    /// One forward spec per line (see [`forwards::parse`]).
+    pub forwards: String,
+    pub serial_port: String,
+    pub baud: String,
+    pub databits: String,
+    pub parity: Parity,
+    /// Untouched options carried over from the original profile.
+    base: Option<Profile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: Field,
+    pub message: String,
+}
+
+impl Draft {
+    pub fn new(kind: DraftKind) -> Draft {
+        Draft {
+            id: None,
+            kind,
+            name: String::new(),
+            group: String::new(),
+            tags: String::new(),
+            favorite: false,
+            host: String::new(),
+            port: match kind {
+                DraftKind::Ssh => "22".into(),
+                DraftKind::Telnet => "23".into(),
+                DraftKind::Serial => String::new(),
+            },
+            user: crate::quick::local_user(),
+            auth: None,
+            keys: String::new(),
+            jump_host: String::new(),
+            forwards: String::new(),
+            serial_port: String::new(),
+            baud: "115200".into(),
+            databits: "8".into(),
+            parity: Parity::None,
+            base: None,
+        }
+    }
+
+    pub fn from_profile(p: &Profile) -> Option<Draft> {
+        let mut d = match &p.kind {
+            ProfileKind::Local(_) => return None,
+            ProfileKind::Ssh(o) => Draft {
+                host: o.host.clone(),
+                port: o.port.to_string(),
+                user: o.user.clone(),
+                auth: o.auth,
+                keys: o.private_keys.join("\n"),
+                jump_host: o.jump_host.clone().unwrap_or_default(),
+                forwards: o.forwarded_ports.iter().map(forwards::format).collect::<Vec<_>>().join("\n"),
+                ..Draft::new(DraftKind::Ssh)
+            },
+            ProfileKind::Serial(o) => Draft {
+                serial_port: o.port.clone(),
+                baud: o.baudrate.to_string(),
+                databits: o.databits.to_string(),
+                parity: o.parity,
+                ..Draft::new(DraftKind::Serial)
+            },
+            ProfileKind::Telnet(o) => Draft { host: o.host.clone(), port: o.port.to_string(), ..Draft::new(DraftKind::Telnet) },
+        };
+        d.id = Some(p.id.clone());
+        d.name = p.name.clone();
+        d.group = p.group.clone().unwrap_or_default();
+        d.tags = p.tags.join(", ");
+        d.favorite = p.favorite;
+        d.base = Some(p.clone());
+        Some(d)
+    }
+
+    pub fn fields(&self) -> Vec<Field> {
+        let mut f = vec![Field::Name, Field::Group, Field::Tags];
+        match self.kind {
+            DraftKind::Ssh => f.extend([Field::Host, Field::Port, Field::User, Field::Auth, Field::Keys, Field::JumpHost, Field::Forwards]),
+            DraftKind::Telnet => f.extend([Field::Host, Field::Port]),
+            DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::Parity]),
+        }
+        f
+    }
+
+    /// Text-valued fields for generic editing.
+    pub fn text_mut(&mut self, f: Field) -> Option<&mut String> {
+        Some(match f {
+            Field::Name => &mut self.name,
+            Field::Tags => &mut self.tags,
+            Field::Host => &mut self.host,
+            Field::Port => &mut self.port,
+            Field::User => &mut self.user,
+            Field::Keys => &mut self.keys,
+            Field::Forwards => &mut self.forwards,
+            Field::SerialPort => &mut self.serial_port,
+            Field::Baud => &mut self.baud,
+            Field::DataBits => &mut self.databits,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity => return None,
+        })
+    }
+
+    pub fn text(&self, f: Field) -> Option<&str> {
+        Some(match f {
+            Field::Name => &self.name,
+            Field::Tags => &self.tags,
+            Field::Host => &self.host,
+            Field::Port => &self.port,
+            Field::User => &self.user,
+            Field::Keys => &self.keys,
+            Field::Forwards => &self.forwards,
+            Field::SerialPort => &self.serial_port,
+            Field::Baud => &self.baud,
+            Field::DataBits => &self.databits,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity => return None,
+        })
+    }
+
+    pub fn tag_list(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tags.split([',', ' ']).map(|t| t.trim().trim_start_matches('#').to_lowercase()).filter(|t| !t.is_empty()).collect();
+        v.dedup();
+        v
+    }
+
+    fn parsed_forwards(&self) -> Vec<(usize, Result<purrminal_config::ForwardedPort, forwards::ForwardError>)> {
+        self.forwards.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, l)| (i + 1, forwards::parse(l))).collect()
+    }
+
+    pub fn validate(&self, config: &Config) -> Vec<FieldError> {
+        let mut e = vec![];
+        let mut err = |field, message: String| e.push(FieldError { field, message });
+        if self.name.trim().is_empty() {
+            err(Field::Name, "give the connection a name".into());
+        }
+        if !self.group.is_empty() && !config.groups.iter().any(|g| g.id == self.group) {
+            err(Field::Group, "group no longer exists".into());
+        }
+        let port_ok = |p: &str| p.trim().parse::<u16>().is_ok_and(|p| p > 0);
+        match self.kind {
+            DraftKind::Ssh | DraftKind::Telnet => {
+                let h = self.host.trim();
+                if h.is_empty() {
+                    err(Field::Host, "required".into());
+                } else if h.contains(char::is_whitespace) || h.contains('/') || h.contains('@') {
+                    err(Field::Host, "host only — put the user in the User field".into());
+                }
+                if !port_ok(&self.port) {
+                    err(Field::Port, "1-65535".into());
+                }
+            }
+            DraftKind::Serial => {
+                if self.serial_port.trim().is_empty() {
+                    err(Field::SerialPort, "required, e.g. /dev/ttyUSB0 or COM3".into());
+                }
+                if !self.baud.trim().parse::<u32>().is_ok_and(|b| b > 0) {
+                    err(Field::Baud, "a positive number".into());
+                }
+                if !matches!(self.databits.trim(), "5" | "6" | "7" | "8") {
+                    err(Field::DataBits, "5, 6, 7 or 8".into());
+                }
+            }
+        }
+        if self.kind == DraftKind::Ssh {
+            if self.user.trim().is_empty() {
+                err(Field::User, "required".into());
+            }
+            if !self.jump_host.is_empty() {
+                let me = self.id.as_deref().unwrap_or("");
+                if self.jump_host == me {
+                    err(Field::JumpHost, "a profile cannot jump through itself".into());
+                } else if !jump_candidates(config, self.id.as_deref()).iter().any(|(id, _)| *id == self.jump_host) {
+                    err(Field::JumpHost, "would create a jump loop or is not an SSH profile".into());
+                }
+            }
+            let parsed = self.parsed_forwards();
+            for (line, r) in &parsed {
+                if let Err(fe) = r {
+                    err(Field::Forwards, format!("line {line}: {fe}"));
+                }
+            }
+            let ok: Vec<_> = parsed.iter().filter_map(|(_, r)| r.as_ref().ok().cloned()).collect();
+            for (a, b) in forwards::conflicts(&ok) {
+                err(Field::Forwards, format!("forwards {} and {} listen on the same port", a + 1, b + 1));
+            }
+        }
+        e
+    }
+
+    /// Builds the profile (call after `validate` returned nothing).
+    pub fn to_profile(&self, config: &Config) -> Profile {
+        let kind = match self.kind {
+            DraftKind::Ssh => {
+                let mut o = match self.base.as_ref().map(|p| &p.kind) {
+                    Some(ProfileKind::Ssh(o)) => o.clone(),
+                    _ => SshOptions::default(),
+                };
+                o.host = self.host.trim().into();
+                o.port = self.port.trim().parse().unwrap_or(22);
+                o.user = self.user.trim().into();
+                o.auth = self.auth;
+                o.private_keys = self.keys.lines().map(str::trim).filter(|l| !l.is_empty()).map(Into::into).collect();
+                o.jump_host = (!self.jump_host.is_empty()).then(|| self.jump_host.clone());
+                o.forwarded_ports = self.parsed_forwards().into_iter().filter_map(|(_, r)| r.ok()).collect();
+                ProfileKind::Ssh(o)
+            }
+            DraftKind::Telnet => {
+                let mut o = match self.base.as_ref().map(|p| &p.kind) {
+                    Some(ProfileKind::Telnet(o)) => o.clone(),
+                    _ => TelnetOptions::default(),
+                };
+                o.host = self.host.trim().into();
+                o.port = self.port.trim().parse().unwrap_or(23);
+                ProfileKind::Telnet(o)
+            }
+            DraftKind::Serial => {
+                let mut o = match self.base.as_ref().map(|p| &p.kind) {
+                    Some(ProfileKind::Serial(o)) => o.clone(),
+                    _ => SerialOptions::default(),
+                };
+                o.port = self.serial_port.trim().into();
+                o.baudrate = self.baud.trim().parse().unwrap_or(115_200);
+                o.databits = self.databits.trim().parse().unwrap_or(8);
+                o.parity = self.parity;
+                ProfileKind::Serial(o)
+            }
+        };
+        let prefix = match self.kind {
+            DraftKind::Ssh => "ssh",
+            DraftKind::Serial => "serial",
+            DraftKind::Telnet => "telnet",
+        };
+        let id = self.id.clone().unwrap_or_else(|| config.fresh_profile_id(&format!("{prefix}:{}", slug(&self.name))));
+        let mut p = match &self.base {
+            Some(b) if b.type_name() == prefix => {
+                let mut p = b.clone();
+                p.kind = kind;
+                p
+            }
+            _ => Profile::new(&id, &self.name, kind),
+        };
+        p.id = id;
+        p.name = self.name.trim().into();
+        p.group = (!self.group.is_empty()).then(|| self.group.clone());
+        p.tags = self.tag_list();
+        p.favorite = self.favorite;
+        p
+    }
+}
+
+fn slug(s: &str) -> String {
+    let s: String = s.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() { "host".into() } else { s }
+}
+
+/// SSH profiles usable as a jump host for `me` without creating a loop.
+pub fn jump_candidates<'a>(config: &'a Config, me: Option<&str>) -> Vec<(&'a str, &'a str)> {
+    config
+        .profiles
+        .iter()
+        .filter(|p| matches!(p.kind, ProfileKind::Ssh(_)) && Some(p.id.as_str()) != me)
+        .filter(|p| {
+            // Walk p's chain; it must not reach `me`.
+            let mut cur: Option<&Profile> = Some(*p);
+            let mut steps = 0;
+            while let Some(c) = cur {
+                if Some(c.id.as_str()) == me || steps > config.profiles.len() {
+                    return false;
+                }
+                steps += 1;
+                cur = match &c.kind {
+                    ProfileKind::Ssh(o) => o.jump_host.as_deref().and_then(|j| config.profile(j)),
+                    _ => None,
+                };
+            }
+            true
+        })
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        let mut c = Config::default();
+        let mut a = Profile::new("ssh:a", "A", ProfileKind::Ssh(SshOptions { host: "a".into(), ..Default::default() }));
+        let b = Profile::new("ssh:b", "B", ProfileKind::Ssh(SshOptions { host: "b".into(), jump_host: Some("ssh:a".into()), ..Default::default() }));
+        a.tags = vec!["edge".into()];
+        c.profiles.extend([a, b]);
+        c.groups.push(purrminal_config::ProfileGroup { id: "g".into(), name: "G".into(), ..Default::default() });
+        c
+    }
+
+    #[test]
+    fn new_ssh_profile_roundtrip() {
+        let c = cfg();
+        let mut d = Draft::new(DraftKind::Ssh);
+        d.name = "Prod DB".into();
+        d.host = "10.0.0.5".into();
+        d.port = "2222".into();
+        d.user = "ops".into();
+        d.tags = "#db, prod prod".into();
+        d.group = "g".into();
+        d.jump_host = "ssh:b".into();
+        d.forwards = "L 5433:localhost:5432\n\nD 1080 # socks".into();
+        d.keys = "~/.ssh/id_ed25519\n".into();
+        assert_eq!(d.validate(&c), vec![]);
+        let p = d.to_profile(&c);
+        assert_eq!(p.id, "ssh:prod-db");
+        assert_eq!(p.tags, vec!["db", "prod"]);
+        let ProfileKind::Ssh(o) = &p.kind else { panic!() };
+        assert_eq!((o.port, o.user.as_str(), o.jump_host.as_deref()), (2222, "ops", Some("ssh:b")));
+        assert_eq!(o.forwarded_ports.len(), 2);
+        assert_eq!(o.private_keys, vec!["~/.ssh/id_ed25519"]);
+        let back = Draft::from_profile(&p).unwrap();
+        assert_eq!(back.forwards, "L 5433:localhost:5432\nD 1080 # socks");
+        assert_eq!(back.to_profile(&c), p);
+    }
+
+    #[test]
+    fn validation_messages() {
+        let c = cfg();
+        let mut d = Draft::new(DraftKind::Ssh);
+        d.host = "me@host".into();
+        d.port = "0".into();
+        d.forwards = "L 80:x:1\nQ nope\nL 80:y:2".into();
+        d.group = "missing".into();
+        let fields: Vec<Field> = d.validate(&c).iter().map(|e| e.field).collect();
+        assert_eq!(fields, vec![Field::Name, Field::Group, Field::Host, Field::Port, Field::Forwards, Field::Forwards]);
+        let mut s = Draft::new(DraftKind::Serial);
+        s.name = "uart".into();
+        s.baud = "fast".into();
+        s.databits = "9".into();
+        let fields: Vec<Field> = s.validate(&c).iter().map(|e| e.field).collect();
+        assert_eq!(fields, vec![Field::SerialPort, Field::Baud, Field::DataBits]);
+    }
+
+    #[test]
+    fn jump_loops_are_prevented() {
+        let c = cfg();
+        // A may not jump through B (B already jumps through A).
+        let cands: Vec<&str> = jump_candidates(&c, Some("ssh:a")).iter().map(|x| x.0).collect();
+        assert_eq!(cands, Vec::<&str>::new());
+        let cands: Vec<&str> = jump_candidates(&c, Some("ssh:b")).iter().map(|x| x.0).collect();
+        assert_eq!(cands, vec!["ssh:a"]);
+        let mut d = Draft::from_profile(c.profile("ssh:a").unwrap()).unwrap();
+        d.jump_host = "ssh:b".into();
+        assert_eq!(d.validate(&c)[0].field, Field::JumpHost);
+        d.jump_host = "ssh:a".into();
+        assert_eq!(d.validate(&c)[0].message, "a profile cannot jump through itself");
+    }
+
+    #[test]
+    fn edits_keep_untouched_options() {
+        let mut c = cfg();
+        if let ProfileKind::Ssh(o) = &mut c.profiles[1].kind {
+            o.keepalive_interval = 1234;
+            o.agent_forward = true;
+        }
+        c.profiles[1].color = Some("#ff0".into());
+        let mut d = Draft::from_profile(&c.profiles[1]).unwrap();
+        d.port = "2200".into();
+        let p = d.to_profile(&c);
+        let ProfileKind::Ssh(o) = &p.kind else { panic!() };
+        assert_eq!((o.keepalive_interval, o.agent_forward, o.port), (1234, true, 2200));
+        assert_eq!(p.color.as_deref(), Some("#ff0"));
+        assert_eq!(p.id, "ssh:a");
+    }
+
+    #[test]
+    fn serial_and_telnet_drafts() {
+        let c = cfg();
+        let mut s = Draft::new(DraftKind::Serial);
+        s.name = "Bench".into();
+        s.serial_port = "/dev/ttyUSB0".into();
+        s.baud = "9600".into();
+        s.parity = Parity::Even;
+        assert!(s.validate(&c).is_empty());
+        let p = s.to_profile(&c);
+        let ProfileKind::Serial(o) = &p.kind else { panic!() };
+        assert_eq!((o.baudrate, o.parity), (9600, Parity::Even));
+        assert_eq!(p.id, "serial:bench");
+        let mut t = Draft::new(DraftKind::Telnet);
+        t.name = "SW".into();
+        t.host = "sw1".into();
+        assert!(t.validate(&c).is_empty());
+        assert_eq!(t.to_profile(&c).type_name(), "telnet");
+        assert_eq!(Draft::new(DraftKind::Telnet).fields().len(), 5);
+        assert!(Draft::from_profile(&Profile::default_local()).is_none());
+    }
+}

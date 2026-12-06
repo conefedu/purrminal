@@ -340,6 +340,14 @@ impl Workspace {
 
     /// Detach tab `i` with its live panes, for another window.
     pub(super) fn take_tab(&mut self, i: usize, _window: &mut Window, cx: &mut Context<Self>) -> Option<TabTransfer> {
+        // SSH links (reconnect, SFTP) belong to this window's connection hub.
+        let remote = self.tabs.get(i).is_some_and(|t| {
+            t.panes.leaves().into_iter().any(|id| self.remote.read(cx).link(id).is_some())
+        });
+        if remote {
+            self.toast(self.tr("SSH tabs stay in their window").to_string(), None, ToastTone::Warning, cx);
+            return None;
+        }
         let pinned = self.tabs.is_pinned(i);
         let tab = self.tabs.close(i)?;
         if self.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab.id) {

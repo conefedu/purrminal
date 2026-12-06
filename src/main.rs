@@ -24,6 +24,7 @@ mod recent;
 mod session_restore;
 #[cfg(target_os = "linux")]
 mod pty_admission;
+mod remote;
 mod session;
 mod startup_args;
 #[cfg(feature = "settings-ui")]

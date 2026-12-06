@@ -22,6 +22,8 @@ use crate::line_edit::{Entry, entry_run_at};
 use crate::session::SharedVault;
 use crate::panes::{Axis, Direction, PaneTree, divider_ratio};
 use crate::profile_picker::ProfilePicker;
+use crate::remote::{RemoteEvent, RemoteHub, LinkSlot};
+use crate::remote::sftp_panel::{SftpEvent, SftpPanel};
 use crate::tabs::TabModel;
 use crate::terminal_copy::CopyDrag;
 use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
@@ -166,6 +168,11 @@ pub struct Workspace {
     /// Normal window or the dropdown (Quake) window.
     flavor: Flavor,
     _window_activation: Subscription,
+    /// Connection manager / connect flow / reconnect watch (lane/ssh-ux).
+    remote: Entity<RemoteHub>,
+    sftp: Option<Entity<SftpPanel>>,
+    _remote_events: Subscription,
+    _sftp_events: Option<Subscription>,
 }
 
 const UI_FONT: &str = "Noto Sans CJK SC";
@@ -207,6 +214,8 @@ impl Workspace {
             ws.queue_protocol_focus_sync(window, cx);
         });
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
+        let remote = cx.new(|cx| RemoteHub::new(config.clone(), config_file.clone(), vault.clone(), cx));
+        let remote_events = cx.subscribe_in(&remote, window, Self::on_remote_event);
         let ix = Interaction::new(&config, cx);
         let mut ws = Workspace {
             home: false,
@@ -276,6 +285,10 @@ impl Workspace {
             ix,
             flavor,
             _window_activation: window_activation,
+            remote,
+            sftp: None,
+            _remote_events: remote_events,
+            _sftp_events: None,
         };
         ws.apply_seed(seed, window, cx);
         if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
@@ -291,7 +304,11 @@ impl Workspace {
     /// (`Shift-PageUp/PageDown`) unless the user rebinds those actions.
     fn keymap_for(config: &Config) -> purrminal_keymap::Keymap {
         let mut km = config.keymap(Platform::current());
-        for (action, key) in [("scroll-page-up", "Shift-PageUp"), ("scroll-page-down", "Shift-PageDown")] {
+        for (action, key) in [
+            ("scroll-page-up", "Shift-PageUp"),
+            ("scroll-page-down", "Shift-PageDown"),
+            ("open-sftp", "Ctrl-Shift-B"),
+        ] {
             if !config.hotkeys.contains_key(action) {
                 if let Ok(seq) = purrminal_keymap::KeySequence::parse(key) {
                     km.bind(action, seq);
@@ -317,6 +334,8 @@ impl Workspace {
     }
 
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        let for_hub = config.clone();
+        self.remote.update(cx, |hub, cx| hub.set_config(for_hub, cx));
         if config.terminal.bell != self.config.terminal.bell {
             self.clear_bell_cue();
             self.bell_rearm_at = None;
@@ -390,15 +409,20 @@ impl Workspace {
         };
         // Pane ids are process-wide so tabs can move between windows.
         let id = workspace_windows::alloc_id();
+        self.install_session(id, session, profile, window, cx);
+        Some(id)
+    }
+
+    /// Creates the view for `session` under pane `id` (new or replaced).
+    fn install_session(&mut self, id: u64, session: crate::session::Session, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.schemes.insert(id, profile.color_scheme.clone());
+        self.remember_profile(id, profile);
         let view = cx.new(|cx| TerminalView::new(
             session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), cx,
         ));
         self.attach_terminal(id, &view, window, cx);
         self.terminals.insert(id, view);
-        self.remember_profile(id, profile);
         self.schedule_session_save(cx);
-        Some(id)
     }
 
     /// Subscribe this workspace to a pane's events. The subscription is kept
@@ -406,6 +430,10 @@ impl Workspace {
     fn attach_terminal(&mut self, id: u64, view: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(view, window, move |this, view, ev: &TerminalEvent, window, cx| match ev {
             TerminalEvent::TitleChanged => {
+                if let Some(panel) = this.sftp.clone().filter(|p| p.read(cx).pane == id) {
+                    let title = view.read(cx).title.clone();
+                    panel.update(cx, |p, cx| p.on_title(&title, cx));
+                }
                 if this.tabs.active().is_some_and(|tab| tab.focused == id) {
                     this.sync_window_title(window, cx);
                 }
@@ -429,7 +457,14 @@ impl Workspace {
                 this.queue_protocol_focus_sync(window, cx);
                 cx.notify();
             }
-            TerminalEvent::Exited { keep: false } => this.close_pane(id, window, cx),
+            TerminalEvent::Exited { keep: false } => {
+                // A dropped SSH link (not a shell exit) waits for a reconnect.
+                if this.remote.update(cx, |hub, cx| hub.should_hold(id, cx)) {
+                    cx.notify();
+                } else {
+                    this.close_pane(id, window, cx);
+                }
+            }
             TerminalEvent::Output => {
                 let visible = this.tabs.active().is_some_and(|t| t.panes.contains(id));
                 if !visible && this.ix.activity.insert(id) { cx.notify(); }
@@ -476,6 +511,103 @@ impl Workspace {
             }
         });
         self.ix.subs.insert(id, sub);
+    }
+
+    fn prepared_session(&self, link: &LinkSlot) -> Option<crate::session::Session> {
+        let prepared = link.borrow_mut().take()?;
+        let mut options = alacritty_terminal::term::Config {
+            scrolling_history: self.config.terminal.effective_scrollback_lines() as usize,
+            ..Default::default()
+        };
+        options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(&self.config);
+        let parts = prepared.parts;
+        Some(crate::session::Session::spawn_remote(
+            prepared.description,
+            Box::new(move || Ok(parts)),
+            crate::session::GridSize { cols: 80, rows: 24 },
+            options,
+        ))
+    }
+
+    fn on_remote_event(&mut self, _hub: &Entity<RemoteHub>, ev: &RemoteEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            RemoteEvent::Open { profile, link } => {
+                let id = match self.prepared_session(link) {
+                    Some(session) => {
+                        let id = workspace_windows::alloc_id();
+                        self.install_session(id, session, profile, window, cx);
+                        self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+                        self.remote.update(cx, |hub, _| hub.bind_pane(id));
+                        Some(id)
+                    }
+                    None => {
+                        let ok = self.create_tab(profile, window, cx);
+                        self.workspace_launch_failed = !ok;
+                        None
+                    }
+                };
+                let _ = id;
+                self.focus_active(window, cx);
+                cx.notify();
+            }
+            RemoteEvent::Respawn { pane, profile, link } => {
+                if !self.terminals.contains_key(pane) {
+                    return;
+                }
+                if let Some(session) = self.prepared_session(link) {
+                    self.install_session(*pane, session, profile, window, cx);
+                    if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == *pane) {
+                        self.sftp = None;
+                        self._sftp_events = None;
+                    }
+                    self.focus_active(window, cx);
+                    cx.notify();
+                }
+            }
+            RemoteEvent::ConfigChanged(config) => self.apply_config(config.clone(), cx),
+            RemoteEvent::Dismissed => self.focus_active(window, cx),
+        }
+    }
+
+    fn toggle_connections(&mut self, query: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.remote.read(cx).open;
+        if open && query.is_none() {
+            self.remote.update(cx, |hub, cx| hub.hide(cx));
+        } else {
+            self.remote.update(cx, |hub, cx| hub.show(query, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sftp.take().is_some() {
+            self._sftp_events = None;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(pane) = self.tabs.active().map(|t| t.focused) else { return };
+        let control = self.remote.read(cx).link(pane).map(|l| l.control.clone());
+        let Some(control) = control else {
+            log::info!("SFTP needs an SSH tab opened from Connections");
+            self.toggle_connections(Some("type:ssh"), window, cx);
+            return;
+        };
+        let title = self.terminals.get(&pane).map(|t| t.read(cx).title.clone()).unwrap_or_default();
+        let panel = cx.new(|cx| SftpPanel::new(pane, title, control, cx));
+        let sub = cx.subscribe_in(&panel, window, |this, _, ev: &SftpEvent, window, cx| match ev {
+            SftpEvent::Close => {
+                this.sftp = None;
+                this._sftp_events = None;
+                this.focus_active(window, cx);
+                cx.notify();
+            }
+        });
+        let handle = panel.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        self.sftp = Some(panel);
+        self._sftp_events = Some(sub);
+        cx.notify();
     }
 
     fn create_tab(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -531,6 +663,11 @@ impl Workspace {
     }
 
     fn close_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote.update(cx, |hub, _| hub.unbind_pane(id));
+        if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == id) {
+            self.sftp = None;
+            self._sftp_events = None;
+        }
         self.copy_drag.cancel_owner(id);
         self.terminals.remove(&id);
         self.schemes.remove(&id);
@@ -1196,6 +1333,9 @@ impl Workspace {
                 #[cfg(feature = "settings-ui")]
                 self.toggle_settings(window, cx);
             }
+            Action::Connections => self.toggle_connections(None, window, cx),
+            Action::SerialConnections => self.toggle_connections(Some("type:serial"), window, cx),
+            Action::OpenSftp => self.toggle_sftp(window, cx),
             Action::CommandPalette => self.toggle_palette(window, cx),
             Action::PaneFocusAll => self.toggle_broadcast(cx),
             Action::PinTab => {
@@ -1226,6 +1366,16 @@ impl Workspace {
 
     fn on_key_capture(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.copy_drag.cancel();
+        // The connection manager and the SFTP panel own their keys.
+        if self.remote.read(cx).open {
+            return;
+        }
+        if self.sftp.as_ref().is_some_and(|p| p.read(cx).focus.contains_focused(window, cx)) {
+            let k = ev.keystroke.key.as_str();
+            if matches!(k, "up" | "down" | "enter" | "backspace" | "escape") || ev.keystroke.modifiers.control {
+                return;
+            }
+        }
         let m = ev.keystroke.modifiers;
         let key = normalize_key(&ev.keystroke.key);
         if self.on_design_key(&key, m, ev.is_held, window, cx) {
@@ -1752,6 +1902,15 @@ impl Workspace {
                 .hover(|s| s.bg(rgb(vector::HOVER())))
                 .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::ProfileSelector, window, cx)))
                 .child(if self.profile_picker.is_some() { self.tr("Close profiles") } else { self.tr("Open profile") }),
+        )
+        .child(
+            toolbar_slot("connections-button", 36.)
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(rgb(vector::DIM()))
+                .hover(|s| s.bg(rgb(vector::HOVER())).text_color(rgb(vector::TEXT())))
+                .on_click(cx.listener(|this, _, window, cx| this.dispatch(Action::Connections, window, cx)))
+                .child("⇄"),
         )
         .child(
             toolbar_slot("settings-button", 36.)
@@ -2610,10 +2769,18 @@ impl Render for Workspace {
         };
         let deck_wide = viewport.width - rail_width >= px(940.) && viewport.height >= px(600.);
         let reveal_deck = std::mem::take(&mut self.deck_reveal_pending);
+        let content = match self.sftp.clone() {
+            Some(panel) => div().flex().flex_row().size_full()
+                .child(div().flex_1().min_w_0().h_full().child(content))
+                .child(panel)
+                .into_any_element(),
+            None => content,
+        };
         let body = div().relative().flex_1().min_h_0()
             .when(side, |body| body.min_w_0())
             .when(!side, |body| body.w_full())
             .child(content)
+            .child(self.remote.clone())
             .when_some(self.find.as_ref(), |body, find| body.child(self.render_find(find, cx)))
             .when_some(self.deck.as_ref(), |body, deck| {
                 body.child(self.render_deck(deck, deck_wide, reveal_deck, window, cx))
@@ -2695,8 +2862,8 @@ mod keymap_tests {
     #[test]
     fn unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone() {
         let mut config = Config::default();
-        config.hotkeys.insert("open-sftp".into(), chord(&["a", "b"]));
-        config.hotkeys.insert("open-sftp.profile".into(), chord(&["F8", "F9"]));
+        config.hotkeys.insert("restart-ssh-session".into(), chord(&["a", "b"]));
+        config.hotkeys.insert("restart-ssh-session.profile".into(), chord(&["F8", "F9"]));
         config.hotkeys.insert("aaa.unavailable".into(), chord(&["F10"]));
         config.hotkeys.insert("new-tab".into(), chord(&["F8"]));
         config.hotkeys.insert("split-right".into(), chord(&["F10"]));

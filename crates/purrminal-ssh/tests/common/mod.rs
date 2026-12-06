@@ -87,7 +87,7 @@ impl TestSshd {
                  AuthorizedKeysFile {d}/authorized_keys\nStrictModes no\nUsePAM no\n\
                  PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n\
                  AllowAgentForwarding yes\nAllowTcpForwarding yes\nX11Forwarding no\nPrintMotd no\n\
-                 AcceptEnv PURRMINAL_*\nLogLevel ERROR\nBanner {d}/banner\n",
+                 AcceptEnv PURRMINAL_*\nSubsystem sftp internal-sftp\nLogLevel ERROR\nBanner {d}/banner\n",
                 hk = host_key.display(),
                 d = d.display()
             ),
