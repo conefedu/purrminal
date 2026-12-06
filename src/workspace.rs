@@ -2063,8 +2063,9 @@ impl Workspace {
                         }
                     })))
             ));
+        // Tight gaps: the 318px listing must fit the label ("Ungrouped"), count and Show all.
         let groups = div()
-            .flex().items_center().gap_2().text_sm()
+            .flex().items_center().gap_1().text_sm()
             .child(div().flex_shrink_0().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Group")))
             .child(group_control("profile-group-prev", "‹", true).on_click(cx.listener(
                 |this, _, _, cx| this.change_picker_filter(Some(false), cx)
