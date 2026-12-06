@@ -1,0 +1,638 @@
+//! Multiple windows: tab tear-off and cross-window moves, the dropdown (Quake)
+//! window, and session save/restore. Panes are GPUI entities owned by the
+//! app, so moving a tab hands its `TerminalView`s to another window's
+//! workspace without touching the PTY or SSH session underneath.
+use super::*;
+use purrminal_config::ProfileKind;
+use crate::motion::{Presence, durations, ease_out_cubic};
+use crate::session_restore::{self as sr, Layout, SessionFile, TabState, WindowState};
+use crate::tearoff::{self, Landing, Rect};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-wide pane/tab id, unique across windows.
+pub(crate) fn alloc_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    Normal,
+    Quake,
+}
+
+/// Counts shown in the "Session restored" toast.
+#[derive(Clone, Copy, Debug)]
+pub struct RestoreNote {
+    pub tabs: usize,
+    pub panes: usize,
+    pub skipped: usize,
+}
+
+pub enum Seed {
+    Fresh(Option<Profile>),
+    Adopt(Vec<TabTransfer>),
+    Restore(WindowState, Option<RestoreNote>),
+}
+
+/// A tab in transit between windows: its layout and live panes.
+pub struct TabTransfer {
+    tab: Tab,
+    pinned: bool,
+    views: Vec<(u64, Entity<TerminalView>)>,
+    schemes: Vec<(u64, Option<String>)>,
+    profiles: Vec<(u64, Profile)>,
+    broadcast: bool,
+}
+
+#[derive(Clone)]
+pub struct OpenArgs {
+    pub config: Config,
+    pub config_file: ConfigFile,
+    pub vault: SharedVault,
+}
+
+#[derive(Default)]
+pub struct Hub {
+    windows: Vec<(WindowHandle<Workspace>, Flavor)>,
+    quake: Option<WindowHandle<Workspace>>,
+    /// Tabs of the hidden dropdown; they keep running while it is closed.
+    quake_stash: Vec<TabTransfer>,
+    args: Option<OpenArgs>,
+    save_pending: bool,
+}
+
+impl Global for Hub {}
+
+pub fn default_size() -> Size<Pixels> {
+    let (w, h) = std::env::var("PURRMINAL_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+        .unwrap_or((1100.0f32, 680.0f32));
+    size(px(w), px(h))
+}
+
+fn quake_bounds(cx: &App) -> Bounds<Pixels> {
+    let screen = cx.primary_display().map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.))));
+    let h = (screen.size.height * 0.42).max(px(260.));
+    Bounds::new(screen.origin, size(screen.size.width, h))
+}
+
+/// Live workspace windows (closed ones are pruned).
+fn live(cx: &mut App) -> Vec<(WindowHandle<Workspace>, Flavor)> {
+    let ids: HashSet<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+    let hub = cx.default_global::<Hub>();
+    hub.windows.retain(|(h, _)| ids.contains(&h.window_id()));
+    if hub.quake.is_some_and(|q| !ids.contains(&q.window_id())) {
+        hub.quake = None;
+    }
+    hub.windows.clone()
+}
+
+pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed, flavor: Flavor, bounds: Option<Bounds<Pixels>>) -> Option<WindowHandle<Workspace>> {
+    let bounds = match (bounds, flavor) {
+        (Some(b), _) => b,
+        (None, Flavor::Quake) => quake_bounds(cx),
+        (None, Flavor::Normal) => {
+            let n = live(cx).iter().filter(|(_, f)| *f == Flavor::Normal).count() as f32;
+            let b = Bounds::centered(None, default_size(), cx);
+            Bounds::new(point(b.origin.x + px(32. * n), b.origin.y + px(32. * n)), b.size)
+        }
+    };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        app_id: Some("purrminal".into()),
+        titlebar: Some(TitlebarOptions { title: Some("Purrminal".into()), ..Default::default() }),
+        is_movable: flavor == Flavor::Normal,
+        ..Default::default()
+    };
+    cx.default_global::<Hub>().args.get_or_insert_with(|| args.clone());
+    let OpenArgs { config, config_file, vault } = args;
+    let handle = cx
+        .open_window(options, move |window, cx| cx.new(|cx| Workspace::new(config, config_file, vault, seed, flavor, window, cx)))
+        .map_err(|e| log::error!("open window: {e:#}"))
+        .ok()?;
+    let hub = cx.default_global::<Hub>();
+    hub.windows.push((handle, flavor));
+    if flavor == Flavor::Quake {
+        hub.quake = Some(handle);
+    }
+    let _ = handle.update(cx, |_, window, _| window.activate_window());
+    Some(handle)
+}
+
+// ───────────────────────────── moving tabs ─────────────────────────────
+
+pub enum Target {
+    Window(WindowHandle<Workspace>),
+    NewWindow(Option<Point<Pixels>>),
+}
+
+/// Move one tab out of `from` into another or a new window. The source window
+/// closes if that was its last tab.
+pub fn move_tab(cx: &mut App, from: WindowHandle<Workspace>, tab_id: u64, to: Target) {
+    let taken = from.update(cx, |ws, window, cx| {
+        let i = ws.tabs.position(|t| t.id == tab_id)?;
+        let size = window.bounds().size;
+        let t = ws.take_tab(i, window, cx)?;
+        let empty = ws.tabs.is_empty();
+        if !empty {
+            ws.focus_active(window, cx);
+        }
+        cx.notify();
+        Some((t, empty, ws.open_args(), size))
+    });
+    let Ok(Some((transfer, empty, args, size))) = taken else { return };
+    match to {
+        Target::Window(h) => {
+            let mut transfer = Some(transfer);
+            let ok = h.update(cx, |ws, window, cx| {
+                if let Some(t) = transfer.take() {
+                    ws.adopt_tab(t, window, cx);
+                }
+                ws.toast(ws.tr("Tab moved here").to_string(), None, ToastTone::Accent, cx);
+                window.activate_window();
+            });
+            if ok.is_err()
+                && let Some(t) = transfer
+            {
+                open_window(cx, args, Seed::Adopt(vec![t]), Flavor::Normal, None);
+            }
+        }
+        Target::NewWindow(origin) => {
+            let bounds = origin.map(|o| Bounds::new(o, size));
+            open_window(cx, args, Seed::Adopt(vec![transfer]), Flavor::Normal, bounds);
+        }
+    }
+    if empty {
+        let _ = from.update(cx, |_, window, _| window.remove_window());
+    }
+    schedule_save(cx);
+}
+
+/// Pointer released after a tab drag at a screen position.
+fn finish_tab_drop(cx: &mut App, from: WindowHandle<Workspace>, tab_id: u64, at: Point<Pixels>, strip: Rect, source: Rect, alone: bool) {
+    let mut others = Vec::new();
+    for (h, flavor) in live(cx) {
+        if h.window_id() == from.window_id() || flavor == Flavor::Quake {
+            continue;
+        }
+        if let Ok(b) = h.update(cx, |_, window, _| window.bounds()) {
+            others.push((h, rect(b)));
+        }
+    }
+    match tearoff::landing(f32::from(at.x), f32::from(at.y), source, strip, &others, alone) {
+        Landing::Stay => {}
+        Landing::Window(h) => move_tab(cx, from, tab_id, Target::Window(h)),
+        Landing::NewWindow { x, y } => {
+            let (ox, oy) = tearoff::new_window_origin(x, y, 40.);
+            move_tab(cx, from, tab_id, Target::NewWindow(Some(point(px(ox), px(oy)))));
+        }
+    }
+}
+
+fn rect(b: Bounds<Pixels>) -> Rect {
+    Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
+}
+
+// ───────────────────────────── dropdown (Quake) ─────────────────────────────
+
+pub fn toggle_quake(cx: &mut App) {
+    live(cx);
+    if let Some(h) = cx.default_global::<Hub>().quake {
+        let _ = h.update(cx, |ws, window, cx| ws.quake_toggle_visible(window, cx));
+        return;
+    }
+    let args = live(cx).iter().find(|(_, f)| *f == Flavor::Normal)
+        .and_then(|(h, _)| h.read_with(cx, |ws, _| ws.open_args()).ok())
+        .or_else(|| cx.default_global::<Hub>().args.clone());
+    let Some(args) = args else { return };
+    let stash = std::mem::take(&mut cx.default_global::<Hub>().quake_stash);
+    open_window(cx, args, Seed::Adopt(stash), Flavor::Quake, None);
+}
+
+/// Start the X11 global hotkey listener, if configured.
+pub fn start_quake_hotkey(cx: &mut App, config: &Config) {
+    let Some(hotkey) = config.appearance.quake_hotkey.clone() else { return };
+    let Some(rx) = crate::global_hotkey::spawn(&hotkey) else { return };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while rx.recv_async().await.is_ok() {
+            if cx.update(toggle_quake).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+// ───────────────────────────── session save ─────────────────────────────
+
+pub fn schedule_save(cx: &mut App) {
+    let hub = cx.default_global::<Hub>();
+    if hub.save_pending {
+        return;
+    }
+    hub.save_pending = true;
+    let timer = cx.background_executor().timer(Duration::from_millis(400));
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        timer.await;
+        let _ = cx.update(save_now);
+    })
+    .detach();
+}
+
+/// Snapshot every normal window. An empty result (the app is closing) keeps
+/// the previous file, so a window-manager close still restores next time.
+pub fn save_now(cx: &mut App) {
+    cx.default_global::<Hub>().save_pending = false;
+    let Some(path) = sr::default_path() else { return };
+    let mut file = SessionFile { version: sr::VERSION, windows: Vec::new() };
+    let mut enabled = sr::enabled();
+    for (h, flavor) in live(cx) {
+        if flavor != Flavor::Normal {
+            continue;
+        }
+        if let Ok((on, state)) = h.read_with(cx, |ws, cx| (ws.config.appearance.restore_session, ws.snapshot(cx))) {
+            enabled &= on;
+            file.windows.extend(state);
+        }
+    }
+    if !enabled || file.windows.is_empty() {
+        return;
+    }
+    if let Err(e) = sr::save(&path, &file) {
+        log::warn!("session save {}: {e}", path.display());
+    }
+}
+
+/// Keep working directories fresh even when nothing structural changes.
+pub fn start_periodic_save(cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(15)).await;
+            if cx.update(save_now).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Startup: windows to restore, or `None` for a fresh launch.
+pub fn restorable(config: &Config) -> Option<(SessionFile, RestoreNote)> {
+    if !config.appearance.restore_session || !sr::enabled() {
+        return None;
+    }
+    let file = sr::load(&sr::default_path()?)?;
+    let keep = |id: &str| config.profile(id).is_some_and(|p| matches!(p.kind, ProfileKind::Local(_)));
+    let (file, skipped) = file.restorable(&keep);
+    if file.windows.is_empty() {
+        return None;
+    }
+    let note = RestoreNote { tabs: file.tab_count(), panes: file.pane_count(), skipped };
+    Some((file, note))
+}
+
+// ───────────────────────────── workspace side ─────────────────────────────
+
+impl Workspace {
+    pub(super) fn open_args(&self) -> OpenArgs {
+        OpenArgs { config: self.config.clone(), config_file: self.config_file.clone(), vault: self.vault.clone() }
+    }
+
+    pub(super) fn apply_seed(&mut self, seed: Seed, window: &mut Window, cx: &mut Context<Self>) {
+        match seed {
+            Seed::Fresh(profile) => {
+                let profile = profile.unwrap_or_else(|| self.config.default_profile());
+                self.new_tab(profile, window, cx);
+            }
+            Seed::Adopt(tabs) => {
+                for t in tabs {
+                    self.adopt_tab(t, window, cx);
+                }
+            }
+            Seed::Restore(state, note) => {
+                self.restore_window(state, window, cx);
+                if let Some(n) = note {
+                    let mut detail = format!("{} {} · {} {}", n.tabs, self.tr("tabs"), n.panes, self.tr("panes"));
+                    if n.skipped > 0 {
+                        detail.push_str(&format!(" · {} {}", n.skipped, self.tr("remote panes not reconnected")));
+                    }
+                    self.toast(self.tr("Session restored").to_string(), Some(detail), ToastTone::Success, cx);
+                }
+            }
+        }
+        if self.tabs.is_empty() && self.flavor == Flavor::Normal {
+            let profile = self.config.default_profile();
+            self.new_tab(profile, window, cx);
+        }
+        if self.flavor == Flavor::Quake {
+            self.ix.quake = Some(Presence::enter(Instant::now()));
+            if self.tabs.is_empty() {
+                let profile = self.config.default_profile();
+                self.new_tab(profile, window, cx);
+            }
+        }
+        self.focus_active(window, cx);
+    }
+
+    /// Detach tab `i` with its live panes, for another window.
+    pub(super) fn take_tab(&mut self, i: usize, _window: &mut Window, cx: &mut Context<Self>) -> Option<TabTransfer> {
+        let pinned = self.tabs.is_pinned(i);
+        let tab = self.tabs.close(i)?;
+        if self.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab.id) {
+            self.ix.rename = None;
+        }
+        let mut views = Vec::new();
+        let mut schemes = Vec::new();
+        let mut profiles = Vec::new();
+        for id in tab.panes.leaves() {
+            self.copy_drag.cancel_owner(id);
+            self.ix.subs.remove(&id);
+            if let Some(v) = self.terminals.remove(&id) {
+                views.push((id, v));
+            }
+            if let Some(s) = self.schemes.remove(&id) {
+                schemes.push((id, s));
+            }
+            if let Some(p) = self.ix.pane_profiles.remove(&id) {
+                profiles.push((id, p));
+            }
+            self.ix.activity.remove(&id);
+            self.ix.bells.remove(&id);
+            if self.ix.menu.as_ref().is_some_and(|m| m.pane == id) {
+                self.ix.menu = None;
+            }
+            if self.find.as_ref().is_some_and(|f| f.pane == id) {
+                self.find = None;
+            }
+        }
+        let broadcast = self.ix.broadcast.remove(&tab.id);
+        cx.notify();
+        Some(TabTransfer { tab, pinned, views, schemes, profiles, broadcast })
+    }
+
+    pub(super) fn adopt_tab(&mut self, t: TabTransfer, window: &mut Window, cx: &mut Context<Self>) {
+        let font = self.font_size;
+        for (id, view) in t.views {
+            let copy_drag = self.copy_drag.clone();
+            view.update(cx, |v, cx| {
+                v.rehome(copy_drag);
+                v.font_size = font;
+                cx.notify();
+            });
+            self.attach_terminal(id, &view, window, cx);
+            self.terminals.insert(id, view);
+        }
+        self.schemes.extend(t.schemes);
+        self.ix.pane_profiles.extend(t.profiles);
+        let tab_id = t.tab.id;
+        if t.broadcast {
+            self.ix.broadcast.insert(tab_id);
+        }
+        let mut index = self.tabs.open(t.tab);
+        if t.pinned {
+            index = self.tabs.set_pinned(index, true).unwrap_or(index);
+        }
+        self.tabs.select(index);
+        self.ix.tab_born.insert(tab_id, Instant::now());
+        self.sync_broadcast(cx);
+        self.sync_window_title(window, cx);
+        self.schedule_session_save(cx);
+        cx.notify();
+    }
+
+    /// The last tab closed: close this window (the app quits with the last one).
+    pub(super) fn close_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flavor == Flavor::Normal {
+            let others = cx.windows().len() > 1;
+            if !others && let Some(path) = sr::default_path() {
+                // Closing the last tab on purpose means "start fresh next time".
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        window.remove_window();
+    }
+
+    pub(super) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
+        if self.ix.restoring || self.flavor != Flavor::Normal {
+            return;
+        }
+        schedule_save(cx);
+    }
+
+    pub(super) fn snapshot(&self, cx: &App) -> Option<WindowState> {
+        let mut tabs = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let Some(layout) = self.layout_of(&tab.panes, cx) else { continue };
+            let focused = tab.panes.leaves().iter().position(|p| *p == tab.focused).unwrap_or(0);
+            tabs.push(TabState { name: tab.name.clone(), pinned: self.tabs.is_pinned(i), focused, layout });
+        }
+        let active = self.tabs.active_index().unwrap_or(0).min(tabs.len().saturating_sub(1));
+        (!tabs.is_empty()).then_some(WindowState { active, tabs })
+    }
+
+    fn layout_of(&self, tree: &PaneTree, cx: &App) -> Option<Layout> {
+        match tree {
+            PaneTree::Leaf(id) => {
+                let profile = self.ix.pane_profiles.get(id)?;
+                let cwd = match profile.kind {
+                    ProfileKind::Local(_) => self.terminals.get(id).and_then(|v| v.read(cx).cwd()),
+                    _ => None,
+                };
+                Some(Layout::leaf(profile.id.clone(), cwd))
+            }
+            PaneTree::Split { axis, ratio, first, second, .. } => {
+                let a = self.layout_of(first, cx);
+                let b = self.layout_of(second, cx);
+                match (a, b) {
+                    (Some(a), Some(b)) => Some(Layout::Split {
+                        axis: if *axis == Axis::Horizontal { "row".into() } else { "column".into() },
+                        ratio: *ratio,
+                        first: Box::new(a),
+                        second: Box::new(b),
+                    }),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    fn restore_window(&mut self, state: WindowState, window: &mut Window, cx: &mut Context<Self>) {
+        self.ix.restoring = true;
+        let mut opened = Vec::new();
+        for t in state.tabs {
+            let Some(tree) = self.build_layout(&t.layout, window, cx) else { continue };
+            let leaves = tree.leaves();
+            let id = leaves[0];
+            let focused = leaves.get(t.focused).copied().unwrap_or(id);
+            let mut index = self.tabs.open(Tab { id, panes: tree, focused, maximized: false, name: t.name });
+            if t.pinned {
+                index = self.tabs.set_pinned(index, true).unwrap_or(index);
+            }
+            opened.push(id);
+            let _ = index;
+        }
+        if let Some(active) = opened.get(state.active)
+            && let Some(i) = self.tabs.position(|t| t.id == *active)
+        {
+            self.tabs.select(i);
+        }
+        self.ix.restoring = false;
+        self.sync_window_title(window, cx);
+    }
+
+    fn build_layout(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneTree> {
+        match layout {
+            Layout::Leaf { profile, cwd } => {
+                let mut p = self.config.profile(profile)?.clone();
+                if let (ProfileKind::Local(opts), Some(dir)) = (&mut p.kind, cwd)
+                    && std::path::Path::new(dir).is_dir()
+                {
+                    opts.cwd = Some(dir.clone());
+                }
+                self.spawn_terminal(&p, window, cx).map(PaneTree::Leaf)
+            }
+            Layout::Split { axis, ratio, first, second } => {
+                let a = self.build_layout(first, window, cx);
+                let b = self.build_layout(second, window, cx);
+                match (a, b) {
+                    (Some(a), Some(b)) => Some(PaneTree::Split {
+                        id: b.leaves()[0],
+                        axis: if axis == "column" { Axis::Vertical } else { Axis::Horizontal },
+                        ratio: ratio.clamp(0.1, 0.9),
+                        first: Box::new(a),
+                        second: Box::new(b),
+                    }),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    // ── tear-off ──
+
+    pub(super) fn note_strip_cell(&mut self, cell: Bounds<Pixels>, pointer: Point<Pixels>) {
+        let hint = match self.ix.strip_hint {
+            Some(h) => h.union(&cell),
+            None => cell,
+        };
+        self.ix.strip_hint = Some(hint);
+        let d = px(tearoff::TEAR_DISTANCE);
+        let near = pointer.x >= hint.origin.x - d && pointer.x < hint.origin.x + hint.size.width + d
+            && pointer.y >= hint.origin.y - d && pointer.y < hint.origin.y + hint.size.height + d;
+        self.ix.tear_hint.set(!near);
+    }
+
+    /// Window-level release listener while a tab drag is active.
+    pub(super) fn tab_drag_listener(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ix.dragging?;
+        let weak = cx.entity().downgrade();
+        Some(canvas(|_, _, _| (), move |_, _, window, _| {
+            let weak = weak.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                let _ = weak.update(cx, |ws, cx| ws.end_tab_drag(ev.position, window, cx));
+            });
+        }).absolute().top_0().left_0().size_full().into_any_element())
+    }
+
+    fn end_tab_drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.ix.dragging.take() else { return };
+        self.ix.tear_hint.set(false);
+        let Some(from) = window.window_handle().downcast::<Workspace>() else { return };
+        let wb = window.bounds();
+        let at = point(wb.origin.x + position.x, wb.origin.y + position.y);
+        let strip_local = self.ix.strip_hint.take()
+            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(wb.size.width, px(36.))));
+        let strip = Rect {
+            x: f32::from(wb.origin.x + strip_local.origin.x),
+            y: f32::from(wb.origin.y + strip_local.origin.y),
+            w: f32::from(strip_local.size.width),
+            h: f32::from(strip_local.size.height),
+        };
+        let source = rect(wb);
+        let alone = self.tabs.len() == 1;
+        cx.notify();
+        cx.defer(move |cx| finish_tab_drop(cx, from, tab_id, at, strip, source, alone));
+    }
+
+    /// Palette/keyboard: move the active tab into a new window.
+    pub(super) fn tear_off_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.tabs.active().map(|t| t.id) else { return };
+        let Some(from) = window.window_handle().downcast::<Workspace>() else { return };
+        if self.tabs.len() == 1 {
+            self.toast(self.tr("Only tab in this window").to_string(), None, ToastTone::Warning, cx);
+            return;
+        }
+        let wb = window.bounds();
+        let origin = point(wb.origin.x + px(48.), wb.origin.y + px(48.));
+        cx.defer(move |cx| move_tab(cx, from, tab_id, Target::NewWindow(Some(origin))));
+    }
+
+    // ── dropdown ──
+
+    pub(super) fn quake_toggle_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        match self.ix.quake.as_mut() {
+            Some(p) if !p.is_exiting() && window.is_window_active() => {
+                p.exit(now);
+                let ms = self.ix.motion.duration(durations::SLOW);
+                let timer = cx.background_executor().timer(ms + Duration::from_millis(16));
+                cx.spawn_in(window, async move |this, cx| {
+                    timer.await;
+                    let _ = this.update_in(cx, |ws, window, cx| ws.quake_stash_and_close(window, cx));
+                })
+                .detach();
+            }
+            _ => {
+                // Shown but unfocused, or mid-exit: bring it back.
+                self.ix.quake = Some(Presence::enter(now));
+                window.activate_window();
+                self.focus_active(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn quake_stash_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ix.quake.as_ref().is_some_and(|p| p.is_exiting()) {
+            return;
+        }
+        let only_window = cx.windows().len() <= 1;
+        if only_window {
+            // Never quit the app (and its shells) just to hide the dropdown.
+            window.minimize_window();
+            return;
+        }
+        let mut stash = Vec::new();
+        while !self.tabs.is_empty() {
+            if let Some(t) = self.take_tab(0, window, cx) {
+                stash.push(t);
+            }
+        }
+        let hub = cx.default_global::<Hub>();
+        hub.quake_stash = stash;
+        hub.quake = None;
+        window.remove_window();
+    }
+
+    /// Dropdown slide: content offset in pixels (negative = above the top edge).
+    pub(super) fn quake_offset(&mut self, window: &mut Window) -> Option<f32> {
+        let motion = self.ix.motion;
+        let p = self.ix.quake.as_mut()?;
+        let ms = if p.is_exiting() { durations::SLOW } else { durations::SLOW };
+        let (v, more) = p.sample(motion, ms, Instant::now());
+        if more {
+            window.request_animation_frame();
+        }
+        let h = f32::from(window.bounds().size.height);
+        Some(-(1. - ease_out_cubic(v)) * h)
+    }
+}

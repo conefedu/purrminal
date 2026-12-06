@@ -41,6 +41,9 @@ mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
 use workspace_interaction::{Interaction, ToastTone};
+#[path = "workspace_windows.rs"]
+pub(crate) mod workspace_windows;
+use workspace_windows::{Flavor, Seed};
 use workspace_side_tabs::SideTabReveal;
 
 pub struct Tab {
@@ -149,7 +152,6 @@ pub struct Workspace {
     side_tab_reveal: SideTabReveal,
     tab_strip_layout: Option<(Option<usize>, usize, Pixels)>,
     terminals: HashMap<u64, Entity<TerminalView>>,
-    next_id: u64,
     font_size: f32,
     last_window_title: Option<String>,
     protocol_focus: Option<u64>,
@@ -161,6 +163,8 @@ pub struct Workspace {
     focus_sync_pending: bool,
     /// Palette, toasts, context menu, tab gestures, broadcast (see workspace_interaction.rs).
     ix: Interaction,
+    /// Normal window or the dropdown (Quake) window.
+    flavor: Flavor,
     _window_activation: Subscription,
 }
 
@@ -179,7 +183,8 @@ impl Workspace {
         config: Config,
         config_file: ConfigFile,
         vault: SharedVault,
-        initial: Option<Profile>,
+        seed: Seed,
+        flavor: Flavor,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -260,7 +265,6 @@ impl Workspace {
             side_tab_reveal: SideTabReveal::default(),
             tab_strip_layout: None,
             terminals: HashMap::new(),
-            next_id: 1,
             last_window_title: None,
             protocol_focus: None,
             bell_context_since: Instant::now(),
@@ -270,10 +274,10 @@ impl Workspace {
             copy_drag,
             focus_sync_pending: false,
             ix,
+            flavor,
             _window_activation: window_activation,
         };
-        let profile = initial.unwrap_or_else(|| ws.config.default_profile());
-        ws.new_tab(profile, window, cx);
+        ws.apply_seed(seed, window, cx);
         if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
             ws.home = true;
         }
@@ -384,14 +388,23 @@ impl Workspace {
                 return None;
             }
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        // Pane ids are process-wide so tabs can move between windows.
+        let id = workspace_windows::alloc_id();
         self.schemes.insert(id, profile.color_scheme.clone());
         let view = cx.new(|cx| TerminalView::new(
             session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), cx,
         ));
-        // GPUI removes the listener when its TerminalView emitter is released.
-        cx.subscribe_in(&view, window, move |this, view, ev: &TerminalEvent, window, cx| match ev {
+        self.attach_terminal(id, &view, window, cx);
+        self.terminals.insert(id, view);
+        self.remember_profile(id, profile);
+        self.schedule_session_save(cx);
+        Some(id)
+    }
+
+    /// Subscribe this workspace to a pane's events. The subscription is kept
+    /// per pane, so a tab moved to another window stops reporting here.
+    fn attach_terminal(&mut self, id: u64, view: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(view, window, move |this, view, ev: &TerminalEvent, window, cx| match ev {
             TerminalEvent::TitleChanged => {
                 if this.tabs.active().is_some_and(|tab| tab.focused == id) {
                     this.sync_window_title(window, cx);
@@ -461,10 +474,8 @@ impl Workspace {
                 this.queue_protocol_focus_sync(window, cx);
                 cx.notify();
             }
-        }).detach();
-        self.terminals.insert(id, view);
-        self.remember_profile(id, profile);
-        Some(id)
+        });
+        self.ix.subs.insert(id, sub);
     }
 
     fn create_tab(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -523,6 +534,7 @@ impl Workspace {
         self.copy_drag.cancel_owner(id);
         self.terminals.remove(&id);
         self.schemes.remove(&id);
+        self.ix.subs.remove(&id);
         if self.ix.menu.as_ref().is_some_and(|m| m.pane == id) { self.ix.menu = None; }
         let Some(i) = self.tabs.position(|t| t.panes.contains(id)) else { return };
         if self.tabs.get(i).is_some_and(|t| t.panes.leaves().len() == 1) {
@@ -545,10 +557,11 @@ impl Workspace {
         } else {
             self.tabs.close(i);
             if self.tabs.is_empty() {
-                cx.quit();
+                self.close_empty_window(window, cx);
                 return;
             }
         }
+        self.schedule_session_save(cx);
         self.focus_active(window, cx);
     }
 
@@ -562,12 +575,14 @@ impl Workspace {
                 self.copy_drag.cancel_owner(id);
                 self.terminals.remove(&id);
                 self.schemes.remove(&id);
+                self.ix.subs.remove(&id);
             }
         }
         if self.tabs.is_empty() {
-            cx.quit();
+            self.close_empty_window(window, cx);
             return;
         }
+        self.schedule_session_save(cx);
         self.focus_active(window, cx);
     }
 
@@ -1204,6 +1219,8 @@ impl Workspace {
                     self.toast(self.tr("Scrollback cleared").to_string(), None, ToastTone::Accent, cx);
                 }
             }
+            Action::QuakeToggle => cx.defer(workspace_windows::toggle_quake),
+            Action::TearOffTab => self.tear_off_active(window, cx),
         }
     }
 
@@ -2512,13 +2529,15 @@ impl Render for Workspace {
         if let Some(settings) = &self.settings {
             return frame.track_focus(&self.settings_focus)
                 .child(div().flex_1().min_h_0().w_full().child(settings.clone()))
-                .when_some(bottom_bar, |frame, bar| frame.child(bar));
+                .when_some(bottom_bar, |frame, bar| frame.child(bar))
+                .into_any_element();
         }
         let viewport = window.viewport_size();
         if let Some(gallery) = &self.gallery {
             return frame.child(div().flex_1().min_h_0().w_full().child(gallery.clone()))
                 .when_some(bottom_bar, |frame, bar| frame.child(bar))
-                .child(self.render_workbench_status(viewport.width, window, cx));
+                .child(self.render_workbench_status(viewport.width, window, cx))
+                .into_any_element();
         }
         let rail_width = if side { (viewport.width * 0.24).min(px(168.)) } else { px(0.) };
         // Invalidate any held release that crossed a rendered viewport change,
@@ -2605,7 +2624,7 @@ impl Render for Workspace {
         } else {
             body.into_any_element()
         };
-        frame.track_focus(&self.workspace_focus)
+        let frame = frame.track_focus(&self.workspace_focus)
             .when(self.workspace_launch_failed && self.profile_picker.is_none(), |view| {
                 view.child(div()
                     .px_3().py_2().flex().items_center().gap_2()
@@ -2626,7 +2645,22 @@ impl Render for Workspace {
             })
             .child(body)
             .when_some(bottom_bar, |frame, bar| frame.child(bar))
-            .child(self.render_workbench_status(viewport.width, window, cx))
+            .child(self.render_workbench_status(viewport.width, window, cx));
+        let frame = frame.relative().when_some(self.tab_drag_listener(cx), |f, l| f.child(l));
+        // The dropdown window slides its whole frame down from the top edge,
+        // closing on an accent rail with a grip.
+        match self.quake_offset(window) {
+            Some(dy) => {
+                let c = crate::design::tk().c;
+                div().size_full().overflow_hidden().bg(rgb(c.canvas))
+                    .child(div().relative().top(px(dy)).size_full().flex().flex_col()
+                        .child(div().flex_1().min_h_0().child(frame.size_full()))
+                        .child(div().flex_shrink_0().h(px(3.)).w_full().bg(rgb(c.accent)).flex().justify_center()
+                            .child(div().w(px(56.)).h(px(3.)).bg(rgb(c.on_accent)))))
+                    .into_any_element()
+            }
+            None => frame.into_any_element(),
+        }
     }
 }
 

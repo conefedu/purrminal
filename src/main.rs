@@ -4,6 +4,7 @@ mod actions;
 mod config_file;
 mod cursor_motion;
 mod fuzzy;
+mod global_hotkey;
 mod design;
 mod i18n;
 #[cfg(feature = "settings-ui")]
@@ -20,6 +21,7 @@ mod panes;
 mod profile_picker;
 mod profile_preview_model;
 mod recent;
+mod session_restore;
 #[cfg(target_os = "linux")]
 mod pty_admission;
 mod session;
@@ -29,6 +31,7 @@ mod settings_view;
 #[cfg(feature = "settings-ui")]
 mod settings_local_profile;
 mod tabs;
+mod tearoff;
 mod terminal_copy;
 mod terminal_find;
 mod terminal_ime;
@@ -74,29 +77,30 @@ fn main() {
     };
     design::init_from_env();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
-    let (w, h) = std::env::var("PURRMINAL_SIZE")
-        .ok()
-        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-        .unwrap_or((1100.0f32, 680.0f32));
+    // A profile on the command line means "open this", not "restore last time".
+    let restore = if initial.is_none() { workspace::workspace_windows::restorable(&config) } else { None };
 
     Application::new().run(move |cx: &mut App| {
+        use workspace::workspace_windows::{self as windows, Flavor, OpenArgs, Seed};
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("purrminal".into()),
-                titlebar: Some(TitlebarOptions { title: Some("Purrminal".into()), ..Default::default() }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| workspace::Workspace::new(config.clone(), config_file.clone(), vault.clone(), initial.clone(), window, cx)),
-        )
-        .expect("open window");
+        let args = OpenArgs { config: config.clone(), config_file: config_file.clone(), vault: vault.clone() };
+        let mut opened = false;
+        if let Some((file, note)) = restore.clone() {
+            for (i, w) in file.windows.into_iter().enumerate() {
+                let note = (i == 0).then_some(note);
+                opened |= windows::open_window(cx, args.clone(), Seed::Restore(w, note), Flavor::Normal, None).is_some();
+            }
+        }
+        if !opened {
+            windows::open_window(cx, args, Seed::Fresh(initial.clone()), Flavor::Normal, None).expect("open window");
+        }
+        windows::start_quake_hotkey(cx, &config);
+        windows::start_periodic_save(cx);
         cx.activate(true);
     });
     #[cfg(target_os = "linux")]

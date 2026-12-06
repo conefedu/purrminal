@@ -136,6 +136,7 @@ pub(super) struct DraggedTab {
     title: SharedString,
     index: usize,
     pinned: bool,
+    tear: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Render for DraggedTab {
@@ -149,6 +150,8 @@ impl Render for DraggedTab {
             .child(div().px(px(4.)).bg(rgb(ix::ACCENT_WASH())).text_color(rgb(ix::ACCENT())).text_size(px(10.))
                 .child(if self.pinned { "PIN".to_string() } else { format!("{:02}", self.index + 1) }))
             .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.title.clone()))
+            .when(self.tear.get(), |d| d.border_color(rgb(ix::SIGNAL()))
+                .child(dc::badge("New window", dc::Tone::Signal)))
     }
 }
 
@@ -184,6 +187,18 @@ pub(super) struct Interaction {
     pub zoom_since: Option<Instant>,
     /// Drop target highlight while dragging a tab.
     pub drag_over: Option<u64>,
+    /// Per-pane event subscriptions (dropped when a pane leaves this window).
+    pub subs: HashMap<u64, Subscription>,
+    /// Tab being dragged, for tear-off on release.
+    pub dragging: Option<u64>,
+    /// Union of tab cell bounds seen during a drag (window coordinates).
+    pub strip_hint: Option<Bounds<Pixels>>,
+    /// Shared with the drag ghost: the release would tear the tab off.
+    pub tear_hint: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Replaying a saved session: suppress saves and recent-host bumps.
+    pub restoring: bool,
+    /// Dropdown (Quake) window slide state.
+    pub quake: Option<Presence>,
 }
 
 impl Interaction {
@@ -212,6 +227,12 @@ impl Interaction {
             focus_flash: None,
             zoom_since: None,
             drag_over: None,
+            subs: HashMap::new(),
+            dragging: None,
+            strip_hint: None,
+            tear_hint: Default::default(),
+            restoring: false,
+            quake: None,
         }
     }
 
@@ -938,6 +959,7 @@ impl Workspace {
     }
 
     pub(super) fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_session_save(cx);
         let Some(r) = self.ix.rename.take() else { return };
         if commit && let Some(i) = self.tabs.position(|t| t.id == r.tab_id) && let Some(tab) = self.tabs.get_mut(i) {
             let name = r.entry.text().trim().to_owned();
@@ -1061,6 +1083,7 @@ impl Workspace {
     }
 
     pub(super) fn drop_tab_on(&mut self, dragged: u64, target: u64, cx: &mut Context<Self>) {
+        self.schedule_session_save(cx);
         self.ix.drag_over = None;
         let Some(from) = self.tabs.position(|t| t.id == dragged) else { return };
         let Some(to) = self.tabs.position(|t| t.id == target) else { return };
@@ -1071,6 +1094,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_pin(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.schedule_session_save(cx);
         let Some(i) = self.tabs.position(|t| t.id == tab_id) else { return };
         let before = self.tab_order();
         let pin = !self.tabs.is_pinned(i);
@@ -1097,13 +1121,23 @@ impl Workspace {
 
     pub(super) fn render_tab_drag_source(&self, tab: Stateful<Div>, i: usize, tab_id: u64, title: &str, side: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let pinned = self.tabs.is_pinned(i);
-        let ghost = DraggedTab { tab_id, title: title.to_owned().into(), index: i, pinned };
+        let ghost = DraggedTab { tab_id, title: title.to_owned().into(), index: i, pinned, tear: self.ix.tear_hint.clone() };
         let over = self.ix.drag_over == Some(tab_id);
-        tab.on_drag(ghost, |d, _, _, cx| cx.new(|_| d.clone()))
+        let weak = cx.entity().downgrade();
+        tab.on_drag(ghost, move |d, _, _, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                ws.ix.dragging = Some(d.tab_id);
+                ws.ix.strip_hint = None;
+                ws.ix.tear_hint.set(false);
+                cx.notify();
+            });
+            cx.new(|_| d.clone())
+        })
             .drag_over::<DraggedTab>(move |s, d, _, _| {
                 if d.tab_id == tab_id { s } else { s.bg(rgb(ix::ACCENT_WASH())) }
             })
             .on_drag_move::<DraggedTab>(cx.listener(move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+                this.note_strip_cell(ev.bounds, ev.event.position);
                 let inside = ev.bounds.contains(&ev.event.position);
                 let dragged = ev.drag(cx).tab_id;
                 let next = if inside && dragged != tab_id { Some(tab_id) } else if this.ix.drag_over == Some(tab_id) { None } else { this.ix.drag_over };

@@ -47,6 +47,10 @@ pub enum Action {
     ReopenTab,
     /// Clear the active pane's scrollback.
     Clear,
+    /// Purrminal: show or hide the dropdown (Quake) terminal.
+    QuakeToggle,
+    /// Purrminal: move the active tab into a new window.
+    TearOffTab,
 }
 
 impl Action {
@@ -93,6 +97,8 @@ impl Action {
             Action::RenameTab => "rename-tab".into(),
             Action::ReopenTab => "reopen-tab".into(),
             Action::Clear => "clear".into(),
+            Action::QuakeToggle => "purrminal-quake".into(),
+            Action::TearOffTab => "purrminal-tab-new-window".into(),
         }
     }
 
@@ -146,6 +152,8 @@ pub const ALL: &[Action] = &[
     Action::RenameTab,
     Action::ReopenTab,
     Action::Clear,
+    Action::QuakeToggle,
+    Action::TearOffTab,
 ];
 
 /// Purrminal-only actions (not in Tabby's hotkey table) and their default keys.
@@ -196,6 +204,8 @@ impl Action {
             Action::RenameTab => ("Rename tab", "Tabs", "title label name 重命名 标签"),
             Action::ReopenTab => ("Reopen closed tab", "Tabs", "undo restore 恢复 重新打开 标签"),
             Action::Clear => ("Clear scrollback", "Edit", "reset history clean 清屏 清除"),
+            Action::QuakeToggle => ("Toggle dropdown terminal", "Windows", "quake guake dropdown hotkey 下拉 终端"),
+            Action::TearOffTab => ("Move tab to new window", "Windows", "tear off detach window 拆分 新窗口 移动"),
         }
     }
 }
@@ -219,8 +229,7 @@ mod tests {
         let ids: Vec<&str> = purrminal_keymap::ACTIONS.iter().map(|(id, _)| *id).collect();
         for a in ALL {
             let id = a.id();
-            if EXTENSION_DEFAULTS.iter().any(|(ext, _)| *ext == id) {
-                assert!(id.starts_with("purrminal-"), "{id}");
+            if id.starts_with("purrminal-") {
                 continue;
             }
             assert!(ids.contains(&id.as_str()), "{} not a Tabby action", a.id());

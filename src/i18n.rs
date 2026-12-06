@@ -140,7 +140,6 @@ impl Locale {
             "Search commands, profiles, themes…" => "搜索命令、配置、主题…",
             "All" => "全部",
             "Actions" => "操作",
-            "Profiles" => "配置",
             "Themes" => "主题",
             "Recent" => "最近",
             "Tab switches the source · Esc clears" => "Tab 切换来源 · Esc 清空",

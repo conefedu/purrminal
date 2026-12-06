@@ -619,6 +619,17 @@ impl TerminalView {
 
     pub fn find_label(&self) -> &'static str { self.find_result.label() }
 
+    /// Move this pane to another window's workspace: adopt its copy-drag
+    /// arbiter and re-register window-bound listeners on next render.
+    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>) {
+        self.copy_drag.cancel_owner(self.pane_id);
+        self.copy_drag = copy_drag;
+        self.ime_blur = None;
+    }
+
+    /// Current working directory of a local shell (session restore).
+    pub fn cwd(&self) -> Option<String> { self.session.cwd() }
+
     /// "3 / 17" while a match is current; `None` otherwise.
     pub fn find_count(&self) -> Option<String> {
         self.find_result.hit()?;
