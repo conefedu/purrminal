@@ -16,6 +16,8 @@ pub(crate) struct ClientHandler {
     pub agent_forward_to: Option<PathBuf>,
     /// Remote (`-R`) forwards: server port → local target.
     pub remote_forwards: crate::forward::RemoteMap,
+    /// Algorithms agreed in the last key exchange.
+    pub negotiated: Arc<Mutex<Option<crate::Negotiated>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -37,6 +39,21 @@ impl client::Handler for ClientHandler {
         let ok = matches!(v, Verdict::Accepted);
         *self.verdict.lock().unwrap() = Some(v);
         Ok(ok)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        *self.negotiated.lock().unwrap() = Some(crate::Negotiated {
+            kex: names.kex.as_ref().to_string(),
+            cipher: names.cipher.as_ref().to_string(),
+            mac: names.client_mac.as_ref().to_string(),
+            host_key: names.key.to_string(),
+        });
+        Ok(())
     }
 
     async fn auth_banner(

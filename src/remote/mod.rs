@@ -6,7 +6,9 @@
 //! closed it only renders link alerts (auto-reconnect) in a corner.
 
 pub mod connect;
+pub mod i18n;
 pub mod sftp_panel;
+pub mod status;
 pub mod style;
 pub mod text_field;
 mod view;
@@ -41,7 +43,8 @@ pub type LinkSlot = Rc<RefCell<Option<PreparedLink>>>;
 
 pub enum RemoteEvent {
     /// Open a tab. With a filled slot the session is already connected.
-    Open { profile: Profile, link: LinkSlot },
+    /// `split`: open beside this pane instead of in a new tab.
+    Open { profile: Profile, link: LinkSlot, split: Option<u64> },
     /// Replace a pane's dead session with a reconnected one.
     Respawn { pane: u64, profile: Profile, link: LinkSlot },
     ConfigChanged(Config),
@@ -77,6 +80,9 @@ pub struct ConnectCard {
     /// Wall-clock start for the elapsed readout.
     pub started: Instant,
     pub banner: Option<String>,
+    /// Opened from outside the manager (profile picker, palette): cancelling
+    /// closes the overlay instead of returning to the list.
+    pub routed: bool,
 }
 
 pub enum Mode {
@@ -92,6 +98,29 @@ pub struct LiveLink {
     pub flow: ConnectFlow,
     pub attempt: Option<AttemptHandle>,
     pub secrets: Secrets,
+    /// Last SSH ping round trip.
+    pub rtt_ms: Option<u32>,
+    pub ping_inflight: bool,
+    pub last_ping: Option<Instant>,
+}
+
+/// Live numbers for a pane's status-bar segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkStats {
+    pub rtt_ms: Option<u32>,
+    pub cipher: Option<String>,
+    pub kex: Option<String>,
+    pub rx: u64,
+    pub tx: u64,
+    pub state: &'static str,
+}
+
+/// ssh-agent identities, loaded in the background when the manager opens.
+#[derive(Debug, Clone, Default)]
+pub struct AgentView {
+    pub keys: Vec<purrminal_ssh::AgentKey>,
+    pub error: Option<String>,
+    pub loaded: bool,
 }
 
 pub struct RemoteHub {
@@ -120,6 +149,11 @@ pub struct RemoteHub {
     pub toast: Option<(String, Instant)>,
     /// Profile id armed for deletion (press Delete twice).
     pub delete_armed: Option<String>,
+    /// Hosts from `~/.ssh/config` not saved as profiles yet.
+    pub imports: Vec<Profile>,
+    pub agent: AgentView,
+    pending_split: Option<u64>,
+    last_traffic: HashMap<u64, (u64, u64)>,
 }
 
 const TICK: Duration = Duration::from_millis(120);
@@ -161,6 +195,10 @@ impl RemoteHub {
             _ticker: ticker,
             toast: None,
             delete_armed: None,
+            imports: vec![],
+            agent: AgentView::default(),
+            pending_split: None,
+            last_traffic: HashMap::new(),
         };
         hub.refresh_rows();
         hub
@@ -172,7 +210,9 @@ impl RemoteHub {
 
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         self.config = config;
-        self.catalog = Catalog::new(&self.config);
+        i18n::set_locale(&self.config);
+        self.imports.retain(|p| self.config.profile(&p.id).is_none());
+        self.catalog = Catalog::with_imports(&self.config, &self.imports);
         self.refresh_rows();
         cx.notify();
     }
@@ -198,10 +238,128 @@ impl RemoteHub {
         // hide profiles; callers can still seed one (e.g. `type:ssh`).
         self.query = TextField::new(query.unwrap_or(""));
         self.pane = Pane::Search;
-        self.catalog = Catalog::new(&self.config);
+        self.reload_sources(cx);
         self.refresh_rows();
         window.focus(&self.focus);
         cx.notify();
+    }
+
+    /// Re-reads `~/.ssh/config` and (in the background) the ssh-agent keys.
+    fn reload_sources(&mut self, cx: &mut Context<Self>) {
+        let home = dirs::home_dir();
+        self.imports = home
+            .as_deref()
+            .map(|h| purrminal_remote::sshconfig::to_profiles(&purrminal_remote::sshconfig::load_user_config(h), &self.config, Some(h)))
+            .unwrap_or_default();
+        self.catalog = Catalog::with_imports(&self.config, &self.imports);
+        let sock: Option<PathBuf> = self.config.ssh.agent_socket.clone().map(PathBuf::from).or_else(|| std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from));
+        let Some(sock) = sock else {
+            self.agent = AgentView { keys: vec![], error: Some("no agent (SSH_AUTH_SOCK unset)".into()), loaded: true };
+            return;
+        };
+        let task = cx.background_spawn(async move { purrminal_ssh::agent_keys_blocking(Some(&sock)) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |hub, cx| {
+                hub.agent = match r {
+                    Ok(keys) => AgentView { keys, error: None, loaded: true },
+                    Err(e) => AgentView { keys: vec![], error: Some(e.to_string()), loaded: true },
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Saves imported `~/.ssh/config` hosts (and the jump hosts they need).
+    pub fn import_hosts(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let mut want: Vec<String> = ids;
+        let mut i = 0;
+        while i < want.len() {
+            if let Some(ProfileKind::Ssh(o)) = self.imports.iter().find(|p| p.id == want[i]).map(|p| &p.kind) {
+                if let Some(j) = &o.jump_host {
+                    if self.imports.iter().any(|p| &p.id == j) && !want.contains(j) {
+                        want.push(j.clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut next = self.config.clone();
+        let mut n = 0;
+        for p in self.imports.iter().filter(|p| want.contains(&p.id)) {
+            if next.profile(&p.id).is_none() {
+                next.profiles.push(p.clone());
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        let keep = self.selected_id();
+        if self.persist(next, cx).is_ok() {
+            self.flash(i18n::tf("Imported {} host(s) from ~/.ssh/config", &[&n]));
+        }
+        if let Some(id) = keep {
+            if let Some(i) = self.rows.iter().position(|r| r.profile_id() == Some(id.as_str())) {
+                self.selected = Some(i);
+            }
+        }
+        cx.notify();
+    }
+
+    /// A profile picked outside the manager (picker, palette, welcome):
+    /// SSH runs through the connect card; others open directly.
+    pub fn open_profile(&mut self, profile: Profile, split: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_split = split;
+        let ssh = matches!(profile.kind, ProfileKind::Ssh(_));
+        if ssh {
+            self.open = true;
+            window.focus(&self.focus);
+        }
+        self.connect(profile, window, cx);
+        if let Mode::Connect(card) = &mut self.mode {
+            card.routed = true;
+        }
+    }
+
+    /// Status-bar numbers for `pane`, when it is a hub-opened SSH link.
+    pub fn link_stats(&self, pane: u64) -> Option<LinkStats> {
+        let l = self.links.get(&pane)?;
+        let n = l.control.negotiated();
+        let (rx, tx) = l.control.traffic();
+        let state = match &l.flow.state {
+            FlowState::Connected { .. } => "live",
+            FlowState::Reconnecting { .. } | FlowState::Connecting { .. } => "retry",
+            _ => "down",
+        };
+        Some(LinkStats { rtt_ms: l.rtt_ms, cipher: n.as_ref().map(|n| n.cipher.clone()), kex: n.map(|n| n.kex), rx, tx, state })
+    }
+
+    /// Pings live links every few seconds for the latency segment.
+    fn ping_links(&mut self, cx: &mut Context<Self>) {
+        for (pane, l) in self.links.iter_mut() {
+            if l.ping_inflight || !matches!(l.flow.state, FlowState::Connected { .. }) || l.last_ping.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                continue;
+            }
+            l.ping_inflight = true;
+            l.last_ping = Some(Instant::now());
+            let control = l.control.clone();
+            let pane = *pane;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let r = control.ping_async().await;
+                let _ = this.update(cx, |hub, cx| {
+                    if let Some(l) = hub.links.get_mut(&pane) {
+                        l.ping_inflight = false;
+                        if let Ok(d) = r {
+                            l.rtt_ms = Some(d.as_micros().div_ceil(1000) as u32);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
@@ -292,7 +450,7 @@ impl RemoteHub {
 
     pub fn connect_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected_id() else { return };
-        let Some(p) = self.config.profile(&id).cloned() else { return };
+        let Some(p) = self.config.profile(&id).cloned().or_else(|| self.imports.iter().find(|p| p.id == id).cloned()) else { return };
         self.connect(p, window, cx);
     }
 
@@ -302,7 +460,8 @@ impl RemoteHub {
             self.recents.record(&profile.id, unix_now(), Outcome::Connected, None);
             self.save_recents();
             self.hide(cx);
-            cx.emit(RemoteEvent::Open { profile, link: Rc::default() });
+            let split = self.pending_split.take();
+            cx.emit(RemoteEvent::Open { profile, link: Rc::default(), split });
             return;
         }
         let ProfileKind::Ssh(o) = &profile.kind else { unreachable!() };
@@ -318,6 +477,7 @@ impl RemoteHub {
             remember: true,
             started: Instant::now(),
             banner: None,
+            routed: false,
         };
         for c in flow.handle(FlowEvent::Start { now }) {
             if c == Command::Attempt {
@@ -387,6 +547,7 @@ impl RemoteHub {
     }
 
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        let routed = matches!(&self.mode, Mode::Connect(c) if c.routed);
         if let Mode::Connect(card) = &mut self.mode {
             card.flow.handle(FlowEvent::Cancel);
             if let Some(tx) = card.hostkey_reply.take() {
@@ -395,6 +556,10 @@ impl RemoteHub {
             card.attempt = None;
         }
         self.mode = Mode::Browse;
+        self.pending_split = None;
+        if routed {
+            self.hide(cx);
+        }
         cx.notify();
     }
 
@@ -428,7 +593,8 @@ impl RemoteHub {
         self.pending_bind = Some((profile.clone(), control, secrets));
         self.open = false;
         self.mode = Mode::Browse;
-        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))) });
+        let split = self.pending_split.take();
+        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))), split });
         cx.notify();
     }
 
@@ -439,7 +605,7 @@ impl RemoteHub {
             let now = self.now_ms();
             flow.handle(FlowEvent::Start { now });
             flow.handle(FlowEvent::Connected { now });
-            self.links.insert(pane, LiveLink { profile, control, flow, attempt: None, secrets });
+            self.links.insert(pane, LiveLink { profile, control, flow, attempt: None, secrets, rtt_ms: None, ping_inflight: false, last_ping: None });
         }
     }
 
@@ -495,6 +661,14 @@ impl RemoteHub {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let now = self.now_ms();
         let mut dirty = false;
+        self.ping_links(cx);
+        // Traffic counters feed the status bar; repaint when they move.
+        for (pane, l) in &self.links {
+            let t = l.control.traffic();
+            if self.last_traffic.insert(*pane, t) != Some(t) {
+                dirty = true;
+            }
+        }
         if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4)) {
             self.toast = None;
             dirty = true;

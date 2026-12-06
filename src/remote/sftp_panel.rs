@@ -9,19 +9,36 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use purrminal_remote::fileops::{self, ModeBits, Preview};
 use purrminal_remote::humanize;
 use purrminal_remote::paths::{breadcrumbs, cwd_from_title};
 use purrminal_remote::transfers::{Direction, TransferId, TransferQueue, TransferState};
 use purrminal_sftp::{Entry, EntryKind, Sftp};
 use purrminal_ssh::SshControl;
 
+use super::i18n::{t, tf};
 use super::style::*;
+use super::text_field::TextField;
 
 enum Msg {
     Opened(Result<(Sftp, String), String>),
     Listed(String, Result<Vec<Entry>, String>),
     Progress(TransferId, String, u64, u64, usize),
     Finished(TransferId, Result<u64, String>),
+    /// A file operation finished: notice text (or error).
+    OpDone(Result<String, String>),
+    PreviewLoaded(String, Result<Vec<u8>, String>),
+}
+
+/// A modal drawer at the bottom of the panel.
+pub enum Sheet {
+    Rename { path: String, name: String, field: TextField, error: Option<&'static str> },
+    Mkdir { field: TextField, error: Option<&'static str> },
+    Delete { path: String, name: String, is_dir: bool },
+    Chmod { path: String, name: String, bits: ModeBits, original: ModeBits, cursor: (usize, usize) },
+    Preview { path: String, name: String, size: u64, content: Option<Result<Preview, String>> },
+    /// Typed local path, when no system file dialog is available.
+    UploadPath { field: TextField, error: Option<String> },
 }
 
 pub enum SftpEvent {
@@ -50,6 +67,10 @@ pub struct SftpPanel {
     scroll: ScrollHandle,
     _pump: Task<()>,
     pub show_hidden: bool,
+    pub sheet: Option<Sheet>,
+    /// Last operation result, `(text, is_error, when)`.
+    pub notice: Option<(String, bool, Instant)>,
+    preview_scroll: ScrollHandle,
 }
 
 impl SftpPanel {
@@ -94,6 +115,9 @@ impl SftpPanel {
             scroll: ScrollHandle::new(),
             _pump: pump,
             show_hidden: false,
+            sheet: None,
+            notice: None,
+            preview_scroll: ScrollHandle::new(),
         }
     }
 
@@ -132,6 +156,20 @@ impl SftpPanel {
                 Msg::Progress(id, file, done, total, files) => {
                     let now = self.now();
                     self.queue.progress(id, now, &file, done, total, files);
+                }
+                Msg::OpDone(r) => {
+                    self.notice = Some(match r {
+                        Ok(m) => (m, false, Instant::now()),
+                        Err(e) => (e, true, Instant::now()),
+                    });
+                    self.refresh(cx);
+                }
+                Msg::PreviewLoaded(path, r) => {
+                    if let Some(Sheet::Preview { path: p, size, content, .. }) = &mut self.sheet {
+                        if *p == path {
+                            *content = Some(r.map(|b| fileops::classify(&b, *size)));
+                        }
+                    }
                 }
                 Msg::Finished(id, r) => {
                     let now = self.now();
@@ -252,7 +290,250 @@ impl SftpPanel {
         cx.notify();
     }
 
+    fn selected_entry(&self) -> Option<Entry> {
+        self.selected.and_then(|i| self.entries.get(i)).cloned()
+    }
+
+    fn siblings(&self) -> Vec<&str> {
+        self.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// Runs `op` on a worker thread; its message lands in the notice line.
+    fn run_op<F, Fut>(&mut self, op: F)
+    where
+        F: FnOnce(Sftp) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let Some(s) = self.sftp.clone() else { return };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = purrminal_ssh::block_on(op(s));
+            let _ = tx.send(Msg::OpDone(r));
+        });
+    }
+
+    pub fn begin_rename(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.selected_entry() {
+            self.sheet = Some(Sheet::Rename { path: e.path.clone(), field: TextField::new(&e.name), name: e.name, error: None });
+            cx.notify();
+        }
+    }
+
+    pub fn begin_mkdir(&mut self, cx: &mut Context<Self>) {
+        if self.sftp.is_some() {
+            self.sheet = Some(Sheet::Mkdir { field: TextField::default(), error: None });
+            cx.notify();
+        }
+    }
+
+    pub fn begin_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.selected_entry() {
+            self.sheet = Some(Sheet::Delete { path: e.path.clone(), is_dir: e.is_dir(), name: e.name });
+            cx.notify();
+        }
+    }
+
+    pub fn begin_chmod(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.selected_entry() {
+            let bits = ModeBits(e.mode & 0o7777);
+            self.sheet = Some(Sheet::Chmod { path: e.path.clone(), name: e.name, bits, original: bits, cursor: (0, 0) });
+            cx.notify();
+        }
+    }
+
+    pub fn begin_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = self.selected_entry() else { return };
+        if e.is_dir() {
+            return;
+        }
+        let Some(s) = self.sftp.clone() else { return };
+        self.sheet = Some(Sheet::Preview { path: e.path.clone(), name: e.name.clone(), size: e.size, content: None });
+        self.preview_scroll = ScrollHandle::new();
+        let tx = self.tx.clone();
+        let path = e.path.clone();
+        std::thread::spawn(move || {
+            let p2 = path.clone();
+            let r = purrminal_ssh::block_on(async move { s.read_head(&p2, fileops::PREVIEW_BYTES).await });
+            let _ = tx.send(Msg::PreviewLoaded(path, r.map_err(|e| e.to_string())));
+        });
+        cx.notify();
+    }
+
+    /// System file dialog; falls back to a typed path where none exists.
+    pub fn begin_upload(&mut self, cx: &mut Context<Self>) {
+        if self.sftp.is_none() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some(t("Upload").to_string().into()) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let r = rx.await;
+            let _ = this.update(cx, |p, cx| {
+                match r {
+                    Ok(Ok(Some(paths))) => p.upload(&paths, cx),
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        p.sheet = Some(Sheet::UploadPath { field: TextField::new(&dirs::home_dir().map(|h| format!("{}/", h.display())).unwrap_or_default()), error: None });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_sheet(&mut self, cx: &mut Context<Self>) {
+        let siblings: Vec<String> = self.siblings().into_iter().map(String::from).collect();
+        let sib: Vec<&str> = siblings.iter().map(String::as_str).collect();
+        let cwd = self.cwd.clone();
+        let Some(sheet) = self.sheet.take() else { return };
+        match sheet {
+            Sheet::Rename { path, name, mut field, .. } => match fileops::validate_name(&field.text, &sib, Some(&name)) {
+                Ok(new) => {
+                    let to = purrminal_sftp::join(&purrminal_sftp::parent(&path), &new);
+                    let msg = tf("Renamed to {}", &[&new]);
+                    self.run_op(move |s| async move { s.rename(&path, &to).await.map(|_| msg).map_err(|e| e.to_string()) });
+                }
+                Err(e) => {
+                    let error = Some(e.message());
+                    field.text = field.text.clone();
+                    self.sheet = Some(Sheet::Rename { path, name, field, error });
+                }
+            },
+            Sheet::Mkdir { field, .. } => match fileops::validate_name(&field.text, &sib, None) {
+                Ok(new) => {
+                    let path = purrminal_sftp::join(&cwd, &new);
+                    let msg = tf("Created folder {}", &[&new]);
+                    self.run_op(move |s| async move { s.mkdir(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
+                }
+                Err(e) => self.sheet = Some(Sheet::Mkdir { field, error: Some(e.message()) }),
+            },
+            Sheet::Delete { path, name, .. } => {
+                let msg = tf("Deleted {}", &[&name]);
+                self.run_op(move |s| async move { s.delete(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
+            }
+            Sheet::Chmod { path, name, bits, original, .. } => {
+                if bits == original {
+                    return;
+                }
+                let msg = tf("{} is now {}", &[&name, &bits.octal()]);
+                self.run_op(move |s| async move { s.chmod(&path, bits.0).await.map(|_| msg).map_err(|e| e.to_string()) });
+            }
+            Sheet::Preview { .. } => {}
+            Sheet::UploadPath { field, .. } => {
+                let p = PathBuf::from(field.text.trim());
+                if p.exists() {
+                    self.upload(&[p], cx);
+                } else {
+                    self.sheet = Some(Sheet::UploadPath { error: Some(t("No such local file or folder").to_string()), field });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn sheet_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+        let typed = ev.keystroke.key_char.clone().filter(|_| !ctrl);
+        let clip = if ctrl && k == "v" { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
+        if k == "escape" {
+            self.sheet = None;
+            cx.notify();
+            return;
+        }
+        if k == "enter" && !matches!(self.sheet, Some(Sheet::Preview { .. })) {
+            return self.submit_sheet(cx);
+        }
+        match self.sheet.as_mut() {
+            Some(Sheet::Rename { field, error, .. }) | Some(Sheet::Mkdir { field, error }) => {
+                match k {
+                    "backspace" => {
+                        field.backspace(ctrl);
+                    }
+                    "u" if ctrl => {
+                        field.clear();
+                    }
+                    _ => {
+                        if let Some(s) = clip.or(typed) {
+                            field.insert(&s, false);
+                        }
+                    }
+                }
+                *error = None;
+            }
+            Some(Sheet::UploadPath { field, error }) => {
+                match k {
+                    "backspace" => {
+                        field.backspace(ctrl);
+                    }
+                    _ => {
+                        if let Some(s) = clip.or(typed) {
+                            field.insert(&s, false);
+                        }
+                    }
+                }
+                *error = None;
+            }
+            Some(Sheet::Delete { .. }) => {
+                if k == "y" {
+                    return self.submit_sheet(cx);
+                }
+                if k == "n" {
+                    self.sheet = None;
+                }
+            }
+            Some(Sheet::Chmod { bits, cursor, .. }) => match k {
+                "up" => cursor.0 = (cursor.0 + 2) % 3,
+                "down" => cursor.0 = (cursor.0 + 1) % 3,
+                "left" => cursor.1 = (cursor.1 + 2) % 3,
+                "right" => cursor.1 = (cursor.1 + 1) % 3,
+                "space" => bits.toggle(cursor.0, cursor.1),
+                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d.as_bytes()[0] < b'8' => {
+                    // Typing digits enters an octal mode, newest digit last.
+                    let cur = bits.octal();
+                    let next = format!("{}{d}", &cur[cur.len() - 2..]);
+                    if let Some(m) = ModeBits::parse_octal(&next) {
+                        *bits = ModeBits((bits.0 & 0o7000) | m.0);
+                    }
+                }
+                _ => {}
+            },
+            Some(Sheet::Preview { .. }) => match k {
+                "space" => self.sheet = None,
+                "down" | "up" | "pagedown" | "pageup" => {
+                    let step = if k.starts_with("page") { 300. } else { 40. };
+                    let off = self.preview_scroll.offset();
+                    let dy = if k == "down" || k == "pagedown" { -step } else { step };
+                    self.preview_scroll.set_offset(point(off.x, (off.y + px(dy)).min(px(0.))));
+                }
+                _ => {}
+            },
+            None => {}
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.sheet.is_some() {
+            self.sheet_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let ctrl = ev.keystroke.modifiers.control;
+        match ev.keystroke.key.as_str() {
+            "f2" => self.begin_rename(cx),
+            "f7" => self.begin_mkdir(cx),
+            "n" if ctrl && ev.keystroke.modifiers.shift => self.begin_mkdir(cx),
+            "delete" => self.begin_delete(cx),
+            "i" if ctrl => self.begin_chmod(cx),
+            "space" => self.begin_preview(cx),
+            "u" if ctrl => self.begin_upload(cx),
+            _ => return self.nav_key(ev, cx),
+        }
+        cx.stop_propagation();
+    }
+
+    fn nav_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let vis: Vec<usize> = self.visible().iter().map(|(i, _)| *i).collect();
         let pos = self.selected.and_then(|s| vis.iter().position(|v| *v == s));
         let k = ev.keystroke.key.as_str();
@@ -288,20 +569,21 @@ impl Focusable for SftpPanel {
 
 impl Render for SftpPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tk();
+        let tc = tk();
         let crumbs = breadcrumbs(&self.cwd, 4, self.home.as_deref());
         let vis: Vec<(usize, Entry)> = self.visible().into_iter().map(|(i, e)| (i, e.clone())).collect();
         let hidden = self.entries.len() - vis.len();
         let active = self.queue.active();
         let overall = self.queue.overall();
+        let toolbar = self.render_toolbar(cx).into_any_element();
         let rows = vis.iter().map(|(i, e)| {
             let i = *i;
             let selected = self.selected == Some(i);
             let (glyph, color) = match e.kind {
-                EntryKind::Directory => ("▸", t.accent),
+                EntryKind::Directory => ("▸", tc.accent),
                 EntryKind::Symlink => ("↗", 0x9fa8ff),
-                EntryKind::File => ("·", t.text_muted),
-                EntryKind::Other => ("◦", t.text_faint),
+                EntryKind::File => ("·", tc.text_muted),
+                EntryKind::Other => ("◦", tc.text_faint),
             };
             let is_dir = e.is_dir();
             div()
@@ -312,13 +594,13 @@ impl Render for SftpPanel {
                 .gap(px(8.))
                 .h(px(26.))
                 .px(px(10.))
-                .when(selected, |d| d.bg(hx(t.accent_wash)))
-                .when(!selected, |d| d.hover(|d| d.bg(hx(t.hover))))
-                .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(t.accent))))
+                .when(selected, |d| d.bg(hx(tc.accent_wash)))
+                .when(!selected, |d| d.hover(|d| d.bg(hx(tc.hover))))
+                .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(tc.accent))))
                 .child(div().w(px(10.)).font_family(MONO).text_color(hx(color)).child(glyph))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).text_color(hx(if is_dir { t.text } else { 0xc4cdd5 })).child(e.name.clone()))
-                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_faint)).child(humanize::mode(e.mode, is_dir, e.kind == EntryKind::Symlink)))
-                .child(div().w(px(58.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(t.text_muted)).child(if is_dir { "—".into() } else { humanize::bytes(e.size) }))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).text_color(hx(if is_dir { tc.text } else { 0xc4cdd5 })).child(e.name.clone()))
+                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(humanize::mode(e.mode, is_dir, e.kind == EntryKind::Symlink)))
+                .child(div().w(px(58.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(tc.text_muted)).child(if is_dir { "—".into() } else { humanize::bytes(e.size) }))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     this.selected = Some(i);
                     window.focus(&this.focus);
@@ -331,11 +613,11 @@ impl Render for SftpPanel {
         let transfers = self.queue.items.iter().rev().take(6).map(|tr| {
             let id = tr.id;
             let (tone, status) = match &tr.state {
-                TransferState::Queued => (t.text_faint, "queued".to_string()),
-                TransferState::Running => (t.signal, format!("{} · {}", humanize::rate(tr.rate), tr.eta_secs().map(humanize::eta).unwrap_or_else(|| "…".into()))),
-                TransferState::Done { elapsed_ms } => (t.success, format!("done · {:.1}s", *elapsed_ms as f32 / 1000.)),
-                TransferState::Failed(e) => (t.danger, e.clone()),
-                TransferState::Cancelled => (t.text_faint, "cancelled".into()),
+                TransferState::Queued => (tc.text_faint, "queued".to_string()),
+                TransferState::Running => (tc.signal, format!("{} · {}", humanize::rate(tr.rate), tr.eta_secs().map(humanize::eta).unwrap_or_else(|| "…".into()))),
+                TransferState::Done { elapsed_ms } => (tc.success, format!("done · {:.1}s", *elapsed_ms as f32 / 1000.)),
+                TransferState::Failed(e) => (tc.danger, e.clone()),
+                TransferState::Cancelled => (tc.text_faint, "cancelled".into()),
             };
             let running = !tr.state.finished();
             div()
@@ -345,7 +627,7 @@ impl Render for SftpPanel {
                 .px(px(10.))
                 .py(px(6.))
                 .border_t_1()
-                .border_color(hx(t.line))
+                .border_color(hx(tc.line))
                 .child(
                     div()
                         .flex()
@@ -353,9 +635,9 @@ impl Render for SftpPanel {
                         .gap(px(6.))
                         .child(div().font_family(MONO).text_color(hx(tone)).child(if tr.direction == Direction::Upload { "↑" } else { "↓" }))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.)).child(tr.name()))
-                        .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_muted)).child(format!("{}/{}", humanize::bytes(tr.transferred), humanize::bytes(tr.total))))
+                        .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted)).child(format!("{}/{}", humanize::bytes(tr.transferred), humanize::bytes(tr.total))))
                         .when(running, |d| {
-                            d.child(div().id(("tx-cancel", id as usize)).px(px(4.)).text_color(hx(t.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(t.danger))).child("✕").on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx))))
+                            d.child(div().id(("tx-cancel", id as usize)).px(px(4.)).text_color(hx(tc.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(tc.danger))).child("✕").on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx))))
                         }),
                 )
                 .child(meter(tr.fraction(), 30, tone, 296.))
@@ -372,11 +654,11 @@ impl Render for SftpPanel {
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(hx(t.surface))
+            .bg(hx(tc.surface))
             .border_l_1()
-            .border_color(hx(t.line_strong))
+            .border_color(hx(tc.line_strong))
             .font_family(UI)
-            .text_color(hx(t.text))
+            .text_color(hx(tc.text))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.drag_over = false;
                 this.upload(paths.paths(), cx);
@@ -390,17 +672,17 @@ impl Render for SftpPanel {
                     .px(px(10.))
                     .h(px(36.))
                     .border_b_1()
-                    .border_color(hx(t.line))
-                    .child(div().w(px(6.)).h(px(6.)).bg(hx(if self.sftp.is_some() { t.accent } else { t.signal })))
+                    .border_color(hx(tc.line))
+                    .child(div().w(px(6.)).h(px(6.)).bg(hx(if self.sftp.is_some() { tc.accent } else { tc.signal })))
                     .child(div().font_family(MONO).text_size(px(11.)).child(caps("SFTP")))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_faint)).child(self.title.split(':').next().unwrap_or_default().trim().to_string()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(self.title.split(':').next().unwrap_or_default().trim().to_string()))
                     .child(
                         div()
                             .id("sftp-follow")
                             .px(px(6.))
                             .border_1()
-                            .border_color(hx(if self.follow { t.accent } else { t.line }))
-                            .text_color(hx(if self.follow { t.accent } else { t.text_faint }))
+                            .border_color(hx(if self.follow { tc.accent } else { tc.line }))
+                            .text_color(hx(if self.follow { tc.accent } else { tc.text_faint }))
                             .font_family(MONO)
                             .text_size(px(9.5))
                             .cursor_pointer()
@@ -412,7 +694,7 @@ impl Render for SftpPanel {
                                 cx.notify();
                             })),
                     )
-                    .child(div().id("sftp-close").px(px(4.)).text_color(hx(t.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(t.text))).child("✕").on_click(cx.listener(|_, _, _, cx| cx.emit(SftpEvent::Close)))),
+                    .child(div().id("sftp-close").px(px(4.)).text_color(hx(tc.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(tc.text))).child("✕").on_click(cx.listener(|_, _, _, cx| cx.emit(SftpEvent::Close)))),
             )
             .child(
                 div()
@@ -426,20 +708,20 @@ impl Render for SftpPanel {
                     .font_family(MONO)
                     .text_size(px(11.))
                     .border_b_1()
-                    .border_color(hx(t.line))
+                    .border_color(hx(tc.line))
                     .children(crumbs.into_iter().enumerate().map(|(i, c)| {
                         let path = c.path.clone();
                         div()
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .when(i > 0, |d| d.child(div().text_color(hx(t.text_faint)).child("/")))
+                            .when(i > 0, |d| d.child(div().text_color(hx(tc.text_faint)).child("/")))
                             .child(
                                 div()
                                     .id(("crumb", i))
                                     .px(px(3.))
-                                    .text_color(hx(if path.as_deref() == Some(self.cwd.as_str()) { t.text } else { t.accent }))
-                                    .when(path.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(hx(t.hover))))
+                                    .text_color(hx(if path.as_deref() == Some(self.cwd.as_str()) { tc.text } else { tc.accent }))
+                                    .when(path.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(hx(tc.hover))))
                                     .child(c.label.clone())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(p) = &path {
@@ -450,6 +732,7 @@ impl Render for SftpPanel {
                             )
                     })),
             )
+            .child(toolbar)
             .child(
                 div()
                     .id("sftp-list")
@@ -460,14 +743,14 @@ impl Render for SftpPanel {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .when(self.cwd != "/" && !self.cwd.is_empty(), |d| {
-                        d.child(div().id("sftp-up").flex().items_center().gap(px(8.)).h(px(26.)).px(px(10.)).cursor_pointer().hover(|d| d.bg(hx(t.hover))).child(div().w(px(10.)).font_family(MONO).text_color(hx(t.text_faint)).child("‹")).child(div().text_size(px(12.)).text_color(hx(t.text_muted)).child("..")).on_click(cx.listener(|this, _, _, cx| {
+                        d.child(div().id("sftp-up").flex().items_center().gap(px(8.)).h(px(26.)).px(px(10.)).cursor_pointer().hover(|d| d.bg(hx(tc.hover))).child(div().w(px(10.)).font_family(MONO).text_color(hx(tc.text_faint)).child("‹")).child(div().text_size(px(12.)).text_color(hx(tc.text_muted)).child("..")).on_click(cx.listener(|this, _, _, cx| {
                             this.follow = false;
                             this.up(cx);
                         })))
                     })
                     .children(rows)
-                    .when(self.loading, |d| d.child(div().p(px(10.)).font_family(MONO).text_size(px(11.)).text_color(hx(t.text_faint)).child("reading…")))
-                    .when_some(self.error.clone(), |d, e| d.child(div().m(px(10.)).p(px(8.)).border_l_2().border_color(hx(t.danger)).bg(hxa(t.danger, 0.08)).text_size(px(12.)).text_color(hx(t.danger)).child(e))),
+                    .when(self.loading, |d| d.child(div().p(px(10.)).font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child("reading…")))
+                    .when_some(self.error.clone(), |d, e| d.child(div().m(px(10.)).p(px(8.)).border_l_2().border_color(hx(tc.danger)).bg(hxa(tc.danger, 0.08)).text_size(px(12.)).text_color(hx(tc.danger)).child(e))),
             )
             .child(
                 div()
@@ -477,10 +760,10 @@ impl Render for SftpPanel {
                     .px(px(10.))
                     .h(px(26.))
                     .border_t_1()
-                    .border_color(hx(t.line))
+                    .border_color(hx(tc.line))
                     .font_family(MONO)
                     .text_size(px(10.))
-                    .text_color(hx(t.text_faint))
+                    .text_color(hx(tc.text_faint))
                     .child(dc::status_segment("Items", format!("{:02}", vis.len()), None))
                     .when(hidden > 0, |d| d.child(dc::status_segment("Hidden", format!("{hidden:02}"), None)))
                     .when(self.follow, |d| d.child(dc::status_segment("Follow", "cwd", Some(Tone::Accent))))
@@ -492,7 +775,7 @@ impl Render for SftpPanel {
                     div()
                         .flex()
                         .flex_col()
-                        .bg(hx(t.raised))
+                        .bg(hx(tc.raised))
                         .child(
                             div()
                                 .flex()
@@ -501,10 +784,10 @@ impl Render for SftpPanel {
                                 .px(px(10.))
                                 .h(px(26.))
                                 .child(label("Transfers"))
-                                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(t.signal)).child(if active > 0 { format!("{active} active") } else { "idle".into() }))
+                                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.signal)).child(if active > 0 { format!("{active} active") } else { "idle".into() }))
                                 .child(div().flex_1())
-                                .when_some(overall, |d, f| d.child(div().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_muted)).child(format!("{:.0}%", f * 100.))))
-                                .child(div().id("tx-clear").font_family(MONO).text_size(px(10.)).text_color(hx(t.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(t.text))).child(caps("clear")).on_click(cx.listener(|this, _, _, cx| {
+                                .when_some(overall, |d, f| d.child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted)).child(format!("{:.0}%", f * 100.))))
+                                .child(div().id("tx-clear").font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(tc.text))).child(caps("clear")).on_click(cx.listener(|this, _, _, cx| {
                                     this.queue.clear_finished();
                                     cx.notify();
                                 }))),
@@ -512,6 +795,202 @@ impl Render for SftpPanel {
                         .children(transfers),
                 )
             })
-            .child(brackets(t.line_strong, 6.))
+            .when_some(self.notice.clone().filter(|(_, _, at)| at.elapsed().as_secs() < 6), |d, (m, err, _)| {
+                d.child(div().px(px(10.)).py(px(5.)).border_t_1().border_color(hx(tc.line)).bg(hx(if err { mix(tc.surface, tc.danger, 0.12) } else { mix(tc.surface, tc.success, 0.10) })).font_family(MONO).text_size(px(10.5)).text_color(hx(if err { tc.danger } else { tc.success })).child(m))
+            })
+            .when(self.sheet.is_some(), |d| d.child(self.render_sheet(cx)))
+            .child(brackets(tc.line_strong, 6.))
     }
+}
+
+impl SftpPanel {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tc = tk();
+        let has_sel = self.selected_entry().is_some();
+        let is_file = self.selected_entry().is_some_and(|e| !e.is_dir());
+        let tool = |id: &'static str, glyph: &'static str, label: &str, enabled: bool| {
+            dc::button(id, label.to_string(), ButtonKind::Ghost).size(dc::ButtonSize::Small).leading(glyph).disabled(!enabled).on(tc.surface).build()
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .px(px(6.))
+            .py(px(4.))
+            .border_b_1()
+            .border_color(hx(tc.line))
+            .child(tool("sftp-up-btn", "↑", t_("Upload"), self.sftp.is_some()).tooltip(dc::tooltip(t("Upload files (or drop them here)"), Some("Ctrl+U"))).on_click(cx.listener(|this, _, _, cx| this.begin_upload(cx))))
+            .child(tool("sftp-mkdir-btn", "+", t_("Folder"), self.sftp.is_some()).tooltip(dc::tooltip(t("New folder"), Some("F7"))).on_click(cx.listener(|this, _, _, cx| this.begin_mkdir(cx))))
+            .child(tool("sftp-ren-btn", "✎", t_("Rename"), has_sel).tooltip(dc::tooltip(t("Rename"), Some("F2"))).on_click(cx.listener(|this, _, _, cx| this.begin_rename(cx))))
+            .child(tool("sftp-chmod-btn", "⚙", t_("Mode"), has_sel).tooltip(dc::tooltip(t("Permissions"), Some("Ctrl+I"))).on_click(cx.listener(|this, _, _, cx| this.begin_chmod(cx))))
+            .child(tool("sftp-view-btn", "◉", t_("View"), is_file).tooltip(dc::tooltip(t("Preview"), Some("Space"))).on_click(cx.listener(|this, _, _, cx| this.begin_preview(cx))))
+            .child(tool("sftp-del-btn", "✕", t_("Delete"), has_sel).tooltip(dc::tooltip(t("Delete"), Some("Del"))).on_click(cx.listener(|this, _, _, cx| this.begin_delete(cx))))
+    }
+
+    fn render_sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tc = tk();
+        let Some(sheet) = &self.sheet else { return div().into_any_element() };
+        let field_row = |id: &'static str, label: &str, text: &str, error: Option<&str>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(dc::input_frame(id, label, div().flex().items_center().font_family(MONO).text_size(px(12.5)).overflow_hidden().whitespace_nowrap().child(text.to_string()).child(dc::caret(ElementId::Name(format!("{id}-caret").into()))), true, error.is_some()))
+                .when_some(error, |d, e| d.child(div().text_size(px(11.)).text_color(hx(tc.danger)).child(t_(e).to_string())))
+        };
+        let ok_l = cx.listener(|this, _: &ClickEvent, _, cx| this.submit_sheet(cx));
+        let cancel_l = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.sheet = None;
+            cx.notify();
+        });
+        let mut cell_l: Vec<Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>> = (0..9)
+            .map(|n| {
+                let (who, what) = (n / 3, n % 3);
+                Some(Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(Sheet::Chmod { bits, cursor, .. }) = &mut this.sheet {
+                        bits.toggle(who, what);
+                        *cursor = (who, what);
+                    }
+                    cx.notify();
+                })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>)
+            })
+            .collect();
+        let mut ok_l = Some(ok_l);
+        let mut cancel_l = Some(cancel_l);
+        let mut actions = |primary: &str, kind: ButtonKind| {
+            let ok = ok_l.take().unwrap();
+            let cancel = cancel_l.take().unwrap();
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(dc::button("sheet-ok", primary.to_string(), kind).size(dc::ButtonSize::Small).shortcut("↵").on(tc.raised).build().on_click(ok))
+                .child(dc::button("sheet-cancel", t("Cancel").to_string(), ButtonKind::Ghost).size(dc::ButtonSize::Small).shortcut("Esc").on(tc.raised).build().on_click(cancel))
+        };
+        let (title, tone, body): (String, u32, AnyElement) = match sheet {
+            Sheet::Rename { name, field, error, .. } => (tf("Rename {}", &[name]), tc.accent, div().flex().flex_col().gap(px(8.)).child(field_row("ren-field", t("New name"), &field.text, *error)).child(actions(t("Rename"), ButtonKind::Primary)).into_any_element()),
+            Sheet::Mkdir { field, error } => (t("New folder").to_string(), tc.accent, div().flex().flex_col().gap(px(8.)).child(field_row("mkdir-field", t("Name"), &field.text, *error)).child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(tf("in {}", &[&self.cwd]))).child(actions(t("Create"), ButtonKind::Primary)).into_any_element()),
+            Sheet::UploadPath { field, error } => (t("Upload from path").to_string(), tc.accent, div().flex().flex_col().gap(px(8.)).child(div().text_size(px(11.)).text_color(hx(tc.text_muted)).child(t("No system file dialog here; type a local file or folder path."))).child(field_row("up-field", t("Local"), &field.text, error.as_deref())).child(actions(t("Upload"), ButtonKind::Primary)).into_any_element()),
+            Sheet::Delete { name, is_dir, path } => (
+                t("Delete permanently?").to_string(),
+                tc.danger,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().items_center().gap(px(8.)).child(div().font_family(MONO).text_color(hx(tc.danger)).child(if *is_dir { "▸" } else { "·" })).child(div().text_size(px(13.)).child(name.clone())))
+                    .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).overflow_hidden().child(path.clone()))
+                    .child(div().text_size(px(11.5)).text_color(hx(tc.text_muted)).child(if *is_dir { t("The folder and everything inside it will be removed from the server. This can't be undone.") } else { t("The file will be removed from the server. This can't be undone.") }))
+                    .child(actions(t("Delete"), ButtonKind::Danger))
+                    .into_any_element(),
+            ),
+            Sheet::Chmod { name, bits, original, cursor, .. } => {
+                let mut cells: Vec<Vec<_>> = vec![Vec::new(), Vec::new(), Vec::new()];
+                for (n, l) in std::mem::take(&mut cell_l).into_iter().enumerate() {
+                    cells[n / 3].push(l);
+                }
+                let grid = div().flex().flex_col().gap(px(3.)).child(
+                    div().flex().gap(px(3.)).child(div().w(px(64.))).children(fileops::WHAT.iter().map(|w| div().w(px(54.)).flex().justify_center().font_family(MONO).text_size(px(9.5)).text_color(hx(tc.text_faint)).child(caps(w)))),
+                ).children((0..3).map(|who| {
+                    div().flex().gap(px(3.)).items_center().child(div().w(px(64.)).text_size(px(11.5)).text_color(hx(tc.text_muted)).child(t_(fileops::WHO[who]).to_string())).children(std::mem::take(&mut cells[who]).into_iter().enumerate().map(move |(what, l)| {
+                        let on = bits.get(who, what);
+                        let focused = *cursor == (who, what);
+                        div()
+                            .id(("perm", who * 3 + what))
+                            .w(px(54.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .bg(hx(if on { mix(tc.raised, tc.accent, 0.22) } else { tc.sunken }))
+                            .border_1()
+                            .border_color(hx(if focused { tc.accent } else if on { mix(tc.raised, tc.accent, 0.5) } else { tc.line }))
+                            .text_color(hx(if on { tc.accent } else { tc.text_faint }))
+                            .child(if on { ["r", "w", "x"][what] } else { "–" })
+                            .when_some(l, |d, l| d.on_click(l))
+                    }))
+                }));
+                let changed = bits != original;
+                (
+                    tf("Permissions · {}", &[name]),
+                    tc.signal,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(grid)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(div().font_family(MONO).text_size(px(20.)).text_color(hx(if changed { tc.signal } else { tc.text })).child(bits.octal()))
+                                .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text_muted)).child(bits.symbolic()))
+                                .when(changed, |d| d.child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(tf("was {}", &[&original.octal()])))),
+                        )
+                        .child(div().text_size(px(10.5)).text_color(hx(tc.text_faint)).child(t("Arrows move · Space toggles · digits type octal")))
+                        .child(actions(t("Apply"), ButtonKind::Primary))
+                        .into_any_element(),
+                )
+            }
+            Sheet::Preview { name, size, content, .. } => {
+                let body: AnyElement = match content {
+                    None => div().font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child(t("reading…")).into_any_element(),
+                    Some(Err(e)) => div().text_size(px(12.)).text_color(hx(tc.danger)).child(e.clone()).into_any_element(),
+                    Some(Ok(Preview::Empty)) => div().text_size(px(12.)).text_color(hx(tc.text_faint)).child(t("Empty file")).into_any_element(),
+                    Some(Ok(Preview::Text { lines, truncated })) => div()
+                        .flex()
+                        .flex_col()
+                        .children(lines.iter().enumerate().map(|(i, l)| {
+                            div().flex().gap(px(8.)).font_family(MONO).text_size(px(11.)).line_height(px(15.)).child(div().w(px(28.)).flex_shrink_0().flex().justify_end().text_color(hx(tc.text_faint)).child(format!("{}", i + 1))).child(div().whitespace_nowrap().text_color(hx(tc.text)).child(if l.is_empty() { " ".to_string() } else { l.clone() }))
+                        }))
+                        .when(*truncated, |d| d.child(div().pt(px(6.)).font_family(MONO).text_size(px(10.)).text_color(hx(tc.signal)).child(t("… preview truncated"))))
+                        .into_any_element(),
+                    Some(Ok(Preview::Binary { rows, size_read })) => div()
+                        .flex()
+                        .flex_col()
+                        .child(div().pb(px(4.)).font_family(MONO).text_size(px(10.)).text_color(hx(tc.signal)).child(tf("binary · first {} bytes", &[size_read])))
+                        .children(rows.iter().map(|r| div().font_family(MONO).text_size(px(10.5)).line_height(px(14.)).whitespace_nowrap().text_color(hx(tc.text_muted)).child(r.clone())))
+                        .into_any_element(),
+                };
+                (
+                    name.clone(),
+                    tc.info,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(tf("{} · Space or Esc closes · ↑↓ scroll", &[&humanize::bytes(*size)])))
+                        .child(div().id("preview-body").h(px(300.)).overflow_scroll().track_scroll(&self.preview_scroll).p(px(8.)).bg(hx(tc.sunken)).border_1().border_color(hx(tc.line)).child(body))
+                        .into_any_element(),
+                )
+            }
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .bg(hxa(tc.scrim, 0.55))
+            .child(
+                plate(cut::MD, tc.raised, mix(tc.surface, tc.scrim, 0.55), elevation::OVERLAY)
+                    .m(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(hx(tone)))
+                    .child(div().flex().items_center().gap(px(8.)).child(div().w(px(6.)).h(px(6.)).bg(hx(tone))).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(13.)).text_color(hx(tc.text)).child(title)))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+}
+
+/// Translate a `&'static str` coming from a model (labels, error texts).
+fn t_(s: &str) -> &str {
+    t(s)
 }
