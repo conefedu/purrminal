@@ -2242,7 +2242,12 @@ impl Workspace {
                 let ended = view.read(cx).exited;
                 let broadcasting = multi && view.read(cx).broadcast;
                 let (border, width) = self.pane_border(*id, *id == focused, broadcasting, Instant::now(), window);
-                div()
+                // Split chrome: every leaf keeps a 4px gutter so the design
+                // system's animated focus ring can spring in around the focused
+                // pane without being clipped or resizing the terminal.
+                let ring = (multi && *id == focused && !self.ix.motion.reduced)
+                    .then(|| crate::design::components::focus_ring(ElementId::NamedInteger("pane-ring".into(), *id)));
+                let leaf = div()
                     .size_full()
                     .overflow_hidden()
                     .flex()
@@ -2252,8 +2257,11 @@ impl Workspace {
                     .when(ended, |d| d.child(div().flex_shrink_0().px_2().py_1()
                         .text_xs().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                         .child(self.tr("Session ended · Read-only"))))
-                    .child(div().flex_1().min_h_0().w_full().child(view.clone()))
-                    .into_any_element()
+                    .child(div().flex_1().min_h_0().w_full().child(view.clone()));
+                if !multi {
+                    return leaf.into_any_element();
+                }
+                div().size_full().p(px(4.)).child(div().relative().size_full().child(leaf).children(ring)).into_any_element()
             }
             PaneTree::Split { id, axis, ratio, first, second } => {
                 let pane = |grow, child| {

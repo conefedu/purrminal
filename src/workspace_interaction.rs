@@ -7,6 +7,8 @@ use crate::fuzzy::highlight_runs;
 use crate::motion::{Motion, Presence, durations, ease_out_back, ease_out_cubic, lerp};
 use crate::palette::{Command as PaletteCommand, Item as PaletteItem, Palette, Source};
 use crate::recent::Recent;
+use crate::design::components as dc;
+use crate::design::tokens::{Cuts, cut, elevation, typ};
 
 /// Interface colors for this layer, read live from the design system tokens
 /// (`design::tk()`), so a UI theme switch restyles palette, menus and toasts too.
@@ -59,6 +61,16 @@ pub(super) enum ToastTone {
 }
 
 impl ToastTone {
+    fn design(self) -> dc::Tone {
+        match self {
+            ToastTone::Accent => dc::Tone::Accent,
+            ToastTone::Success => dc::Tone::Success,
+            ToastTone::Warning => dc::Tone::Warning,
+            ToastTone::Danger => dc::Tone::Danger,
+        }
+    }
+
+    #[allow(dead_code)]
     fn color(self) -> u32 {
         match self {
             ToastTone::Accent => ix::ACCENT(),
@@ -265,25 +277,12 @@ impl Workspace {
         for t in &mut self.ix.toasts {
             let (v, more) = t.presence.sample(motion, durations::BASE, now);
             animating |= more;
-            let tone = t.tone.color();
-            stack = stack.child(
-                div()
-                    .id(("toast", t.id))
-                    .relative()
-                    .left(px(lerp(24., 0., v)))
-                    .opacity(v)
-                    .flex().flex_row()
-                    .min_w(px(220.)).max_w(px(380.))
-                    .bg(rgb(ix::RAISED())).border_1().border_color(rgb(ix::LINE_STRONG())).shadow_lg()
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(tone)))
-                    .child(div().flex().flex_col().gap(px(2.)).px(px(12.)).py(px(8.)).min_w_0()
-                        .child(div().flex().items_center().gap(px(8.))
-                            .child(div().w(px(6.)).h(px(6.)).bg(rgb(tone)))
-                            .child(div().text_size(px(12.)).text_color(rgb(ix::TEXT())).child(t.title.clone())))
-                        .when_some(t.detail.clone(), |d, detail| d.child(div()
-                            .text_size(px(11.)).text_color(rgb(ix::TEXT_MUTED()))
-                            .overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail)))),
-            );
+            // Card, countdown bar and slide-in come from the design system toast;
+            // this stack owns ordering and the exit fade.
+            let exit = if t.presence.is_exiting() { v } else { 1. };
+            let card = dc::toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(),
+                t.title.clone(), t.detail.clone().unwrap_or_default(), Duration::from_millis(durations::TOAST_HOLD));
+            stack = stack.child(div().id(("toast", t.id)).relative().left(px(lerp(24., 0., exit))).opacity(exit).child(card));
         }
         if animating {
             window.request_animation_frame();
@@ -586,25 +585,27 @@ impl Workspace {
         }).absolute().top_0().left_0().size_full().into_any_element();
         let locale = Locale::for_config(&self.config);
         let p = self.ix.palette.as_ref()?;
+        let c = crate::design::tk().c;
         let input = if p.entry.text().is_empty() && !p.entry.composition.active() {
-            div().relative().flex_1().min_w_0().text_color(rgb(ix::TEXT_FAINT()))
-                .child(locale.text("Search commands, profiles, themes…")).child(anchor)
+            div().relative().flex_1().min_w_0().truncate().text_color(rgb(c.text_faint))
+                .child(locale.text("Search commands, profiles, themes…").to_string()).child(anchor)
         } else {
-            entry_run_at(&p.entry, ix::ACCENT(), ix::ACCENT_WASH(), 17., Some(anchor)).flex_1()
+            entry_run_at(&p.entry, c.accent, c.accent_wash, 13., Some(anchor)).flex_1()
         };
         let scope = p.model.scope();
         let counts = p.model.counts();
         let mut chips = div().flex().flex_row().gap(px(4.)).flex_shrink_0();
-        let chip = |label: String, active: bool, id: ElementId| {
-            div().id(id).px(px(7.)).py(px(2.)).text_size(px(10.5))
-                .border_1()
-                .border_color(rgb(if active { ix::ACCENT() } else { ix::LINE() }))
-                .bg(rgb(if active { ix::ACCENT_WASH() } else { ix::SUNKEN() }))
-                .text_color(rgb(if active { ix::ACCENT() } else { ix::TEXT_MUTED() }))
+        // Scope chips: small cut-corner tabs in the design system's micro type.
+        let chip = move |label: String, active: bool, id: ElementId| {
+            let stroke = if active { c.accent } else { c.line_strong };
+            dc::text_style(div(), typ::MICRO).id(id).relative().h(px(20.)).px(px(7.)).flex().items_center()
+                .bg(rgb(if active { c.accent_wash } else { c.sunken }))
+                .text_color(rgb(if active { c.accent } else { c.text_muted }))
                 .cursor_pointer()
-                .hover(|d| d.border_color(rgb(ix::LINE_STRONG())).text_color(rgb(ix::TEXT())))
-                .active(|d| d.bg(rgb(ix::PRESSED())))
-                .child(label)
+                .hover(|d| d.text_color(rgb(c.text)))
+                .active(|d| d.bg(rgb(c.pressed)))
+                .child(dc::caps(label))
+                .child(dc::chamfer(Cuts::tab(cut::XS), Some(c.raised), Some(stroke), Some(c.text_faint)))
         };
         chips = chips.child(chip(locale.text("All").to_string(), scope.is_none(), "pal-chip-all".into())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -612,7 +613,7 @@ impl Workspace {
                 cx.notify();
             })));
         for (src, n) in counts {
-            chips = chips.child(chip(format!("{} {} {n}", src.sigil(), locale.text(src.label())), scope == Some(src),
+            chips = chips.child(chip(format!("{} {n}", src.sigil()), scope == Some(src),
                 ElementId::NamedInteger("pal-chip".into(), src as u64))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(p) = this.ix.palette.as_mut() { p.model.set_filter(Some(src)); }
@@ -623,60 +624,43 @@ impl Workspace {
         let selected = p.model.selected_index().unwrap_or(0);
         let page = 9usize;
         let start = selected.saturating_sub(page / 2).min(hits.len().saturating_sub(page));
-        let mut list = div().flex().flex_col().py(px(4.));
+        let mut list = div().flex().flex_col();
         let mut last_source: Option<Source> = None;
+        let mut section = 0;
         for (row, hit) in hits.iter().enumerate().skip(start).take(page) {
             let item = &p.model.items()[hit.item];
             let is_sel = row == selected;
             if p.model.query().trim().is_empty() && last_source != Some(item.source) {
-                list = list.child(div().px(px(14.)).pt(px(6.)).pb(px(2.)).text_size(px(10.))
-                    .text_color(rgb(ix::TEXT_FAINT())).child(locale.text(item.source.label()).to_uppercase()));
+                section += 1;
+                let n = counts.iter().find(|(s, _)| *s == item.source).map_or(0, |(_, n)| *n);
+                list = list.child(div().px(px(12.)).pt(px(8.)).pb(px(4.)).bg(rgb(c.surface))
+                    .child(dc::section_header(format!("{section:02}"), locale.text(item.source.label()), format!("{n}"))));
             }
             last_source = Some(item.source);
-            let mut title = div().flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
+            let mut title = dc::text_style(div(), typ::BODY).flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
             for (seg, hl) in highlight_runs(&item.title, &hit.title_positions) {
-                title = title.child(div().text_color(rgb(if hl { ix::ACCENT() } else if item.enabled { ix::TEXT() } else { ix::TEXT_FAINT() }))
+                title = title.child(div().text_color(rgb(if hl { c.accent } else if item.enabled { c.text } else { c.text_faint }))
                     .when(hl, |d| d.font_weight(FontWeight::BOLD)).child(seg));
             }
-            let glyph = match item.source {
-                Source::Action => "›",
-                Source::Profile => "◇",
-                Source::Theme => "◐",
-                Source::Recent => "↺",
-            };
             let theme_swatch = if let PaletteCommand::ApplyTheme(name) = &item.command {
                 self.config.find_color_scheme(name).map(|s| {
-                    let c = |rgb_: purrminal_themes::Rgb| rgb(((rgb_.r as u32) << 16) | ((rgb_.g as u32) << 8) | rgb_.b as u32);
-                    let mut sw = div().flex().flex_row().border_1().border_color(rgb(ix::LINE())).child(div().w(px(10.)).h(px(12.)).bg(c(s.background)));
+                    let col = |rgb_: purrminal_themes::Rgb| rgb(((rgb_.r as u32) << 16) | ((rgb_.g as u32) << 8) | rgb_.b as u32);
+                    let mut sw = div().flex().flex_row().border_1().border_color(rgb(c.line)).child(div().w(px(10.)).h(px(12.)).bg(col(s.background)));
                     for k in [1usize, 2, 3, 4, 5, 6] {
-                        sw = sw.child(div().w(px(5.)).h(px(12.)).bg(c(s.colors[k])));
+                        sw = sw.child(div().w(px(5.)).h(px(12.)).bg(col(s.colors[k])));
                     }
                     sw
                 })
             } else {
                 None
             };
+            let trailing = div().flex().flex_row().items_center().gap(px(8.)).flex_shrink_0()
+                .when_some(theme_swatch, |d, sw| d.child(sw))
+                .when_some(item.shortcut.clone(), |d, sc| d.child(dc::keys(&sc)));
             let row_id = ElementId::NamedInteger("pal-row".into(), row as u64);
             list = list.child(
-                div().id(row_id)
-                    .relative()
-                    .flex().flex_row().items_center().gap(px(10.))
-                    .h(px(40.)).px(px(14.)).mx(px(6.))
-                    .when(is_sel, |d| d.bg(rgb(ix::ACCENT_WASH())))
-                    .when(!is_sel, |d| d.hover(|d| d.bg(rgb(ix::HOVER()))))
-                    .active(|d| d.bg(rgb(ix::PRESSED())))
-                    .cursor_pointer()
-                    .child(div().absolute().left_0().top(px(7.)).bottom(px(7.)).w(px(2.))
-                        .when(is_sel, |d| d.bg(rgb(ix::ACCENT()))))
-                    .child(div().w(px(14.)).flex_shrink_0().text_color(rgb(if is_sel { ix::ACCENT() } else { ix::TEXT_FAINT() })).child(glyph))
-                    .child(div().flex().flex_col().flex_1().min_w_0()
-                        .child(title)
-                        .when(!item.detail.is_empty(), |d| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT()))
-                            .overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.detail.clone()))))
-                    .when_some(theme_swatch, |d, sw| d.child(sw))
-                    .when_some(item.shortcut.clone(), |d, sc| d.child(div().flex_shrink_0().px(px(6.)).py(px(1.))
-                        .border_1().border_color(rgb(ix::LINE())).bg(rgb(ix::SUNKEN()))
-                        .text_size(px(10.)).text_color(rgb(ix::TEXT_MUTED())).child(sc)))
+                dc::list_row_rich(row_id, item.source.sigil().to_string(), title, item.detail.clone(), trailing, is_sel)
+                    .active(|d| d.bg(rgb(crate::design::tk().c.pressed)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(p) = this.ix.palette.as_mut() && p.model.select(row) {
                             this.palette_accept(window, cx);
@@ -693,37 +677,39 @@ impl Workspace {
             );
         }
         if hits.is_empty() {
-            list = list.child(div().flex().flex_col().items_center().gap(px(4.)).py(px(26.))
-                .child(div().text_color(rgb(ix::TEXT_MUTED())).child(locale.text("No matches")))
-                .child(div().text_size(px(11.)).text_color(rgb(ix::TEXT_FAINT())).child(locale.text("Tab switches the source · Esc clears"))));
+            list = list.child(div().flex().flex_col().items_center().gap(px(4.)).py(px(26.)).bg(rgb(c.surface))
+                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text_muted)).child(locale.text("No matches").to_string()))
+                .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(locale.text("Tab switches the source · Esc clears").to_string())));
         }
         let total = hits.len();
-        let footer = div().flex().flex_row().items_center().justify_between().px(px(14.)).h(px(28.))
-            .border_t_1().border_color(rgb(ix::LINE())).bg(rgb(ix::SUNKEN()))
-            .text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT()))
-            .child(div().child(format!("{} / {}", if total == 0 { 0 } else { selected + 1 }, total)))
-            .child(div().child(locale.text("↑↓ select · Enter run · Tab source · Esc close")));
-        // Panel drops 10px and fades; the scrim fades separately.
+        let hint = |k: &str, label: &str| div().flex().flex_row().items_center().gap(px(5.))
+            .child(dc::keys(k)).child(locale.text(label).to_string());
+        let footer = dc::text_style(div(), typ::SMALL).flex().flex_row().items_center().justify_between().px(px(12.)).h(px(30.))
+            .border_t_1().border_color(rgb(c.line)).bg(rgb(c.sunken)).text_color(rgb(c.text_faint))
+            .child(dc::text_style(div(), typ::MICRO).child(format!("{:03} / {:03}", if total == 0 { 0 } else { selected + 1 }, total)))
+            .child(div().flex().flex_row().gap(px(12.))
+                .child(hint("↑+↓", "select")).child(hint("Enter", "run")).child(hint("Tab", "source")).child(hint("Esc", "close")));
+        let field = dc::input_frame("pal-input", locale.text("Run"), input, true, false).flex_1();
+        // Panel drops 10px and fades; the scrim fades separately. The corner
+        // backdrop tracks the scrim so the chamfer reads against the dimmed view.
+        let backdrop = crate::design::tokens::mix(c.canvas, c.scrim, 0.55 * v);
+        let card = dc::panel(Cuts::diagonal(cut::LG), c.surface, backdrop, elevation::MODAL)
+            .w_full().flex().flex_col().overflow_hidden()
+            .child(div().h(px(2.)).w(relative(lerp(0.2, 1.0, v))).bg(rgb(c.accent)))
+            .child(div().flex().flex_row().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).bg(rgb(c.raised))
+                .child(field)
+                .child(chips))
+            .child(list)
+            .child(footer);
         let panel = div()
             .id("command-palette")
             .track_focus(&focus)
             .occlude()
             .relative()
             .top(px(lerp(-10., 0., v)))
-            .w(px(640.)).max_w(relative(0.92))
-            .flex().flex_col()
-            .bg(rgb(ix::RAISED()))
-            .border_1().border_color(rgb(ix::LINE_STRONG()))
-            .shadow_2xl()
+            .w(px(680.)).max_w(relative(0.92))
             .opacity(v)
-            .child(div().h(px(2.)).w(relative(lerp(0.2, 1.0, v))).bg(rgb(ix::ACCENT())))
-            .child(div().flex().flex_row().items_center().gap(px(10.)).px(px(14.)).h(px(46.))
-                .child(div().text_color(rgb(ix::ACCENT())).text_size(px(15.)).child("⌘"))
-                .child(input.text_size(px(15.)))
-                .child(chips))
-            .child(div().h(px(1.)).bg(rgb(ix::LINE())))
-            .child(list)
-            .child(footer)
+            .child(card)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
             div()
@@ -731,7 +717,7 @@ impl Workspace {
                 .absolute().top_0().left_0().size_full()
                 .flex().flex_col().items_center()
                 .pt(px(56.))
-                .bg(hsla_a(ix::SCRIM(), 0.55 * v))
+                .bg(hsla_a(c.scrim, 0.55 * v))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_palette(true, window, cx)))
                 .child(panel)
                 .into_any_element(),
@@ -885,7 +871,7 @@ impl Workspace {
                     .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ix::HOVER()))).active(|d| d.bg(rgb(ix::PRESSED()))))
                     .child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(2.)).when(sel, |d| d.bg(rgb(ix::ACCENT()))))
                     .child(locale.text(label).to_string())
-                    .when_some(shortcut, |d, s| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT())).child(s)))
+                    .when_some(shortcut, |d, s| d.child(dc::keys(&s).when(!enabled, |k| k.opacity(0.5))))
                     .when(enabled, |d| d.on_click(cx.listener(move |this, _, window, cx| this.run_menu(cmd, window, cx))))
                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                         if *h && enabled && let Some(m) = this.ix.menu.as_mut() && m.selected != i {
@@ -895,19 +881,21 @@ impl Workspace {
                     })),
             );
         }
+        let c = crate::design::tk().c;
+        let card = dc::panel(Cuts::diagonal(cut::MD), c.raised, c.canvas, elevation::OVERLAY)
+            .min_w(px(240.)).flex().flex_col().overflow_hidden()
+            .font_family(UI_FONT).text_size(px(12.5))
+            .child(div().h(px(2.)).w(relative(lerp(0.3, 1.0, v))).bg(rgb(c.accent)))
+            .when_some(m.link.clone(), |d, link| d.child(dc::text_style(div(), typ::MICRO).px(px(12.)).pt(px(6.)).max_w(px(320.))
+                .text_color(rgb(c.signal)).truncate().child(link)))
+            .child(list);
         let panel = div()
             .id("context-menu")
             .track_focus(&self.ix.menu_focus)
             .occlude()
-            .min_w(px(220.))
-            .bg(rgb(ix::RAISED())).border_1().border_color(rgb(ix::LINE_STRONG())).shadow_xl()
-            .font_family(UI_FONT).text_size(px(12.5))
             .opacity(v)
             .relative().top(px(lerp(-4., 0., v)))
-            .child(div().h(px(2.)).w(relative(lerp(0.3, 1.0, v))).bg(rgb(ix::ACCENT())))
-            .when_some(m.link.clone(), |d, link| d.child(div().px(px(12.)).pt(px(6.)).max_w(px(320.))
-                .text_size(px(10.5)).text_color(rgb(ix::SIGNAL())).overflow_hidden().whitespace_nowrap().text_ellipsis().child(link)))
-            .child(list)
+            .child(card)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
             deferred(

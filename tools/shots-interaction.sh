@@ -102,6 +102,9 @@ key ctrl+shift+s; sleep 0.5; key ctrl+shift+d; sleep 0.5
 key ctrl+shift+i; sleep 0.2; type_ 'echo hello from every pane'; key Return
 shot 06-broadcast 0.6
 key ctrl+shift+i; sleep 1.6
+# 5b. Find: every match washed, current one solid, n / total counter
+key ctrl+shift+f; sleep 0.3; type_ 'every'; key Return; sleep 0.2; key Return; shot 06b-find-all-matches 0.4
+key Escape; sleep 0.3
 # 6. Zoom pane badge
 key ctrl+alt+Return; shot 07-zoom-pane 0.5
 key ctrl+alt+Return; sleep 0.3
