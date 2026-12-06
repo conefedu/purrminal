@@ -8,27 +8,29 @@ use crate::motion::{Motion, Presence, durations, ease_out_back, ease_out_cubic, 
 use crate::palette::{Command as PaletteCommand, Item as PaletteItem, Palette, Source};
 use crate::recent::Recent;
 
-/// Interface colors used by this layer. Values follow the VECTOR chrome; field
-/// names mirror `lane/design` tokens so they can be swapped for `design::tk()`.
+/// Interface colors for this layer, read live from the design system tokens
+/// (`design::tk()`), so a UI theme switch restyles palette, menus and toasts too.
+#[allow(non_snake_case)]
 pub(super) mod ix {
-    pub const CANVAS: u32 = 0x0b1016;
-    pub const RAISED: u32 = 0x16212b;
-    pub const SUNKEN: u32 = 0x0e151c;
-    pub const HOVER: u32 = 0x1e2c38;
-    pub const PRESSED: u32 = 0x24384a;
-    pub const LINE: u32 = 0x2a3845;
-    pub const LINE_STRONG: u32 = 0x3b5163;
-    pub const TEXT: u32 = 0xe8f1f6;
-    pub const TEXT_MUTED: u32 = 0xa7bac8;
-    pub const TEXT_FAINT: u32 = 0x6d8293;
-    pub const ACCENT: u32 = 0x62e2cf;
-    pub const ACCENT_WASH: u32 = 0x18343a;
-    pub const ON_ACCENT: u32 = 0x07211d;
-    pub const SIGNAL: u32 = 0x8fb8ff;
-    pub const SUCCESS: u32 = 0x7fdc8f;
-    pub const WARNING: u32 = 0xf2b45a;
-    pub const DANGER: u32 = 0xff7a72;
-    pub const SCRIM: u32 = 0x05080b;
+    use crate::design::tk;
+    pub fn CANVAS() -> u32 { tk().c.canvas }
+    pub fn RAISED() -> u32 { tk().c.raised }
+    pub fn SUNKEN() -> u32 { tk().c.sunken }
+    pub fn HOVER() -> u32 { tk().c.hover }
+    pub fn PRESSED() -> u32 { tk().c.pressed }
+    pub fn LINE() -> u32 { tk().c.line }
+    pub fn LINE_STRONG() -> u32 { tk().c.line_strong }
+    pub fn TEXT() -> u32 { tk().c.text }
+    pub fn TEXT_MUTED() -> u32 { tk().c.text_muted }
+    pub fn TEXT_FAINT() -> u32 { tk().c.text_faint }
+    pub fn ACCENT() -> u32 { tk().c.accent }
+    pub fn ACCENT_WASH() -> u32 { tk().c.accent_wash }
+    pub fn ON_ACCENT() -> u32 { tk().c.on_accent }
+    pub fn SIGNAL() -> u32 { tk().c.signal }
+    pub fn SUCCESS() -> u32 { tk().c.success }
+    pub fn WARNING() -> u32 { tk().c.warning }
+    pub fn DANGER() -> u32 { tk().c.danger }
+    pub fn SCRIM() -> u32 { tk().c.scrim }
 }
 
 pub(super) fn hsla_a(c: u32, a: f32) -> Hsla {
@@ -49,20 +51,20 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Tone {
+pub(super) enum ToastTone {
     Accent,
     Success,
     Warning,
     Danger,
 }
 
-impl Tone {
+impl ToastTone {
     fn color(self) -> u32 {
         match self {
-            Tone::Accent => ix::ACCENT,
-            Tone::Success => ix::SUCCESS,
-            Tone::Warning => ix::WARNING,
-            Tone::Danger => ix::DANGER,
+            ToastTone::Accent => ix::ACCENT(),
+            ToastTone::Success => ix::SUCCESS(),
+            ToastTone::Warning => ix::WARNING(),
+            ToastTone::Danger => ix::DANGER(),
         }
     }
 }
@@ -71,7 +73,7 @@ pub(super) struct Toast {
     id: u64,
     title: String,
     detail: Option<String>,
-    tone: Tone,
+    tone: ToastTone,
     presence: Presence,
 }
 
@@ -129,10 +131,10 @@ impl Render for DraggedTab {
         div()
             .flex().items_center().gap(px(8.)).h(px(30.)).px(px(10.))
             .min_w(px(120.)).max_w(px(220.))
-            .bg(rgb(ix::RAISED)).border_1().border_color(rgb(ix::ACCENT))
+            .bg(rgb(ix::RAISED())).border_1().border_color(rgb(ix::ACCENT()))
             .shadow_lg().opacity(0.94)
-            .font_family(UI_FONT).text_size(px(12.)).text_color(rgb(ix::TEXT))
-            .child(div().px(px(4.)).bg(rgb(ix::ACCENT_WASH)).text_color(rgb(ix::ACCENT)).text_size(px(10.))
+            .font_family(UI_FONT).text_size(px(12.)).text_color(rgb(ix::TEXT()))
+            .child(div().px(px(4.)).bg(rgb(ix::ACCENT_WASH())).text_color(rgb(ix::ACCENT())).text_size(px(10.))
                 .child(if self.pinned { "PIN".to_string() } else { format!("{:02}", self.index + 1) }))
             .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.title.clone()))
     }
@@ -217,7 +219,7 @@ const TAB_W_PINNED: f32 = 52.;
 impl Workspace {
     // ───────────────────────────── toasts ─────────────────────────────
 
-    pub(super) fn toast(&mut self, title: impl Into<String>, detail: Option<String>, tone: Tone, cx: &mut Context<Self>) {
+    pub(super) fn toast(&mut self, title: impl Into<String>, detail: Option<String>, tone: ToastTone, cx: &mut Context<Self>) {
         let id = self.ix.next_toast;
         self.ix.next_toast += 1;
         let now = Instant::now();
@@ -272,14 +274,14 @@ impl Workspace {
                     .opacity(v)
                     .flex().flex_row()
                     .min_w(px(220.)).max_w(px(380.))
-                    .bg(rgb(ix::RAISED)).border_1().border_color(rgb(ix::LINE_STRONG)).shadow_lg()
+                    .bg(rgb(ix::RAISED())).border_1().border_color(rgb(ix::LINE_STRONG())).shadow_lg()
                     .child(div().w(px(3.)).flex_shrink_0().bg(rgb(tone)))
                     .child(div().flex().flex_col().gap(px(2.)).px(px(12.)).py(px(8.)).min_w_0()
                         .child(div().flex().items_center().gap(px(8.))
                             .child(div().w(px(6.)).h(px(6.)).bg(rgb(tone)))
-                            .child(div().text_size(px(12.)).text_color(rgb(ix::TEXT)).child(t.title.clone())))
+                            .child(div().text_size(px(12.)).text_color(rgb(ix::TEXT())).child(t.title.clone())))
                         .when_some(t.detail.clone(), |d, detail| d.child(div()
-                            .text_size(px(11.)).text_color(rgb(ix::TEXT_MUTED))
+                            .text_size(px(11.)).text_color(rgb(ix::TEXT_MUTED()))
                             .overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail)))),
             );
         }
@@ -452,7 +454,7 @@ impl Workspace {
                 self.toast(
                     format!("{} · {name}", self.tr("Color scheme")),
                     Some(self.tr("Open Settings and Save changes to keep it").to_string()),
-                    Tone::Accent,
+                    ToastTone::Accent,
                     cx,
                 );
             }
@@ -585,10 +587,10 @@ impl Workspace {
         let locale = Locale::for_config(&self.config);
         let p = self.ix.palette.as_ref()?;
         let input = if p.entry.text().is_empty() && !p.entry.composition.active() {
-            div().relative().flex_1().min_w_0().text_color(rgb(ix::TEXT_FAINT))
+            div().relative().flex_1().min_w_0().text_color(rgb(ix::TEXT_FAINT()))
                 .child(locale.text("Search commands, profiles, themes…")).child(anchor)
         } else {
-            entry_run_at(&p.entry, ix::ACCENT, ix::ACCENT_WASH, 17., Some(anchor)).flex_1()
+            entry_run_at(&p.entry, ix::ACCENT(), ix::ACCENT_WASH(), 17., Some(anchor)).flex_1()
         };
         let scope = p.model.scope();
         let counts = p.model.counts();
@@ -596,12 +598,12 @@ impl Workspace {
         let chip = |label: String, active: bool, id: ElementId| {
             div().id(id).px(px(7.)).py(px(2.)).text_size(px(10.5))
                 .border_1()
-                .border_color(rgb(if active { ix::ACCENT } else { ix::LINE }))
-                .bg(rgb(if active { ix::ACCENT_WASH } else { ix::SUNKEN }))
-                .text_color(rgb(if active { ix::ACCENT } else { ix::TEXT_MUTED }))
+                .border_color(rgb(if active { ix::ACCENT() } else { ix::LINE() }))
+                .bg(rgb(if active { ix::ACCENT_WASH() } else { ix::SUNKEN() }))
+                .text_color(rgb(if active { ix::ACCENT() } else { ix::TEXT_MUTED() }))
                 .cursor_pointer()
-                .hover(|d| d.border_color(rgb(ix::LINE_STRONG)).text_color(rgb(ix::TEXT)))
-                .active(|d| d.bg(rgb(ix::PRESSED)))
+                .hover(|d| d.border_color(rgb(ix::LINE_STRONG())).text_color(rgb(ix::TEXT())))
+                .active(|d| d.bg(rgb(ix::PRESSED())))
                 .child(label)
         };
         chips = chips.child(chip(locale.text("All").to_string(), scope.is_none(), "pal-chip-all".into())
@@ -628,12 +630,12 @@ impl Workspace {
             let is_sel = row == selected;
             if p.model.query().trim().is_empty() && last_source != Some(item.source) {
                 list = list.child(div().px(px(14.)).pt(px(6.)).pb(px(2.)).text_size(px(10.))
-                    .text_color(rgb(ix::TEXT_FAINT)).child(locale.text(item.source.label()).to_uppercase()));
+                    .text_color(rgb(ix::TEXT_FAINT())).child(locale.text(item.source.label()).to_uppercase()));
             }
             last_source = Some(item.source);
             let mut title = div().flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
             for (seg, hl) in highlight_runs(&item.title, &hit.title_positions) {
-                title = title.child(div().text_color(rgb(if hl { ix::ACCENT } else if item.enabled { ix::TEXT } else { ix::TEXT_FAINT }))
+                title = title.child(div().text_color(rgb(if hl { ix::ACCENT() } else if item.enabled { ix::TEXT() } else { ix::TEXT_FAINT() }))
                     .when(hl, |d| d.font_weight(FontWeight::BOLD)).child(seg));
             }
             let glyph = match item.source {
@@ -645,7 +647,7 @@ impl Workspace {
             let theme_swatch = if let PaletteCommand::ApplyTheme(name) = &item.command {
                 self.config.find_color_scheme(name).map(|s| {
                     let c = |rgb_: purrminal_themes::Rgb| rgb(((rgb_.r as u32) << 16) | ((rgb_.g as u32) << 8) | rgb_.b as u32);
-                    let mut sw = div().flex().flex_row().border_1().border_color(rgb(ix::LINE)).child(div().w(px(10.)).h(px(12.)).bg(c(s.background)));
+                    let mut sw = div().flex().flex_row().border_1().border_color(rgb(ix::LINE())).child(div().w(px(10.)).h(px(12.)).bg(c(s.background)));
                     for k in [1usize, 2, 3, 4, 5, 6] {
                         sw = sw.child(div().w(px(5.)).h(px(12.)).bg(c(s.colors[k])));
                     }
@@ -660,21 +662,21 @@ impl Workspace {
                     .relative()
                     .flex().flex_row().items_center().gap(px(10.))
                     .h(px(40.)).px(px(14.)).mx(px(6.))
-                    .when(is_sel, |d| d.bg(rgb(ix::ACCENT_WASH)))
-                    .when(!is_sel, |d| d.hover(|d| d.bg(rgb(ix::HOVER))))
-                    .active(|d| d.bg(rgb(ix::PRESSED)))
+                    .when(is_sel, |d| d.bg(rgb(ix::ACCENT_WASH())))
+                    .when(!is_sel, |d| d.hover(|d| d.bg(rgb(ix::HOVER()))))
+                    .active(|d| d.bg(rgb(ix::PRESSED())))
                     .cursor_pointer()
                     .child(div().absolute().left_0().top(px(7.)).bottom(px(7.)).w(px(2.))
-                        .when(is_sel, |d| d.bg(rgb(ix::ACCENT))))
-                    .child(div().w(px(14.)).flex_shrink_0().text_color(rgb(if is_sel { ix::ACCENT } else { ix::TEXT_FAINT })).child(glyph))
+                        .when(is_sel, |d| d.bg(rgb(ix::ACCENT()))))
+                    .child(div().w(px(14.)).flex_shrink_0().text_color(rgb(if is_sel { ix::ACCENT() } else { ix::TEXT_FAINT() })).child(glyph))
                     .child(div().flex().flex_col().flex_1().min_w_0()
                         .child(title)
-                        .when(!item.detail.is_empty(), |d| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT))
+                        .when(!item.detail.is_empty(), |d| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT()))
                             .overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.detail.clone()))))
                     .when_some(theme_swatch, |d, sw| d.child(sw))
                     .when_some(item.shortcut.clone(), |d, sc| d.child(div().flex_shrink_0().px(px(6.)).py(px(1.))
-                        .border_1().border_color(rgb(ix::LINE)).bg(rgb(ix::SUNKEN))
-                        .text_size(px(10.)).text_color(rgb(ix::TEXT_MUTED)).child(sc)))
+                        .border_1().border_color(rgb(ix::LINE())).bg(rgb(ix::SUNKEN()))
+                        .text_size(px(10.)).text_color(rgb(ix::TEXT_MUTED())).child(sc)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(p) = this.ix.palette.as_mut() && p.model.select(row) {
                             this.palette_accept(window, cx);
@@ -692,13 +694,13 @@ impl Workspace {
         }
         if hits.is_empty() {
             list = list.child(div().flex().flex_col().items_center().gap(px(4.)).py(px(26.))
-                .child(div().text_color(rgb(ix::TEXT_MUTED)).child(locale.text("No matches")))
-                .child(div().text_size(px(11.)).text_color(rgb(ix::TEXT_FAINT)).child(locale.text("Tab switches the source · Esc clears"))));
+                .child(div().text_color(rgb(ix::TEXT_MUTED())).child(locale.text("No matches")))
+                .child(div().text_size(px(11.)).text_color(rgb(ix::TEXT_FAINT())).child(locale.text("Tab switches the source · Esc clears"))));
         }
         let total = hits.len();
         let footer = div().flex().flex_row().items_center().justify_between().px(px(14.)).h(px(28.))
-            .border_t_1().border_color(rgb(ix::LINE)).bg(rgb(ix::SUNKEN))
-            .text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT))
+            .border_t_1().border_color(rgb(ix::LINE())).bg(rgb(ix::SUNKEN()))
+            .text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT()))
             .child(div().child(format!("{} / {}", if total == 0 { 0 } else { selected + 1 }, total)))
             .child(div().child(locale.text("↑↓ select · Enter run · Tab source · Esc close")));
         // Panel drops 10px and fades; the scrim fades separately.
@@ -710,16 +712,16 @@ impl Workspace {
             .top(px(lerp(-10., 0., v)))
             .w(px(640.)).max_w(relative(0.92))
             .flex().flex_col()
-            .bg(rgb(ix::RAISED))
-            .border_1().border_color(rgb(ix::LINE_STRONG))
+            .bg(rgb(ix::RAISED()))
+            .border_1().border_color(rgb(ix::LINE_STRONG()))
             .shadow_2xl()
             .opacity(v)
-            .child(div().h(px(2.)).w(relative(lerp(0.2, 1.0, v))).bg(rgb(ix::ACCENT)))
+            .child(div().h(px(2.)).w(relative(lerp(0.2, 1.0, v))).bg(rgb(ix::ACCENT())))
             .child(div().flex().flex_row().items_center().gap(px(10.)).px(px(14.)).h(px(46.))
-                .child(div().text_color(rgb(ix::ACCENT)).text_size(px(15.)).child("⌘"))
+                .child(div().text_color(rgb(ix::ACCENT())).text_size(px(15.)).child("⌘"))
                 .child(input.text_size(px(15.)))
                 .child(chips))
-            .child(div().h(px(1.)).bg(rgb(ix::LINE)))
+            .child(div().h(px(1.)).bg(rgb(ix::LINE())))
             .child(list)
             .child(footer)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -729,7 +731,7 @@ impl Workspace {
                 .absolute().top_0().left_0().size_full()
                 .flex().flex_col().items_center()
                 .pt(px(56.))
-                .bg(hsla_a(ix::SCRIM, 0.55 * v))
+                .bg(hsla_a(ix::SCRIM(), 0.55 * v))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_palette(true, window, cx)))
                 .child(panel)
                 .into_any_element(),
@@ -869,7 +871,7 @@ impl Workspace {
             if matches!(cmd, MenuCmd::Copy) && m.link.is_some()
                 || matches!(cmd, MenuCmd::Find | MenuCmd::SplitRight | MenuCmd::Clear)
             {
-                list = list.child(div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(ix::LINE)));
+                list = list.child(div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(ix::LINE())));
             }
             let sel = i == m.selected && enabled;
             let danger = matches!(cmd, MenuCmd::ClosePane);
@@ -878,12 +880,12 @@ impl Workspace {
                     .relative()
                     .flex().flex_row().items_center().justify_between().gap(px(18.))
                     .h(px(28.)).px(px(12.)).mx(px(4.))
-                    .text_color(rgb(if !enabled { ix::TEXT_FAINT } else if danger { ix::DANGER } else { ix::TEXT }))
-                    .when(sel, |d| d.bg(rgb(ix::ACCENT_WASH)))
-                    .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ix::HOVER))).active(|d| d.bg(rgb(ix::PRESSED))))
-                    .child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(2.)).when(sel, |d| d.bg(rgb(ix::ACCENT))))
+                    .text_color(rgb(if !enabled { ix::TEXT_FAINT() } else if danger { ix::DANGER() } else { ix::TEXT() }))
+                    .when(sel, |d| d.bg(rgb(ix::ACCENT_WASH())))
+                    .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(ix::HOVER()))).active(|d| d.bg(rgb(ix::PRESSED()))))
+                    .child(div().absolute().left_0().top(px(6.)).bottom(px(6.)).w(px(2.)).when(sel, |d| d.bg(rgb(ix::ACCENT()))))
                     .child(locale.text(label).to_string())
-                    .when_some(shortcut, |d, s| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT)).child(s)))
+                    .when_some(shortcut, |d, s| d.child(div().text_size(px(10.5)).text_color(rgb(ix::TEXT_FAINT())).child(s)))
                     .when(enabled, |d| d.on_click(cx.listener(move |this, _, window, cx| this.run_menu(cmd, window, cx))))
                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                         if *h && enabled && let Some(m) = this.ix.menu.as_mut() && m.selected != i {
@@ -898,13 +900,13 @@ impl Workspace {
             .track_focus(&self.ix.menu_focus)
             .occlude()
             .min_w(px(220.))
-            .bg(rgb(ix::RAISED)).border_1().border_color(rgb(ix::LINE_STRONG)).shadow_xl()
+            .bg(rgb(ix::RAISED())).border_1().border_color(rgb(ix::LINE_STRONG())).shadow_xl()
             .font_family(UI_FONT).text_size(px(12.5))
             .opacity(v)
             .relative().top(px(lerp(-4., 0., v)))
-            .child(div().h(px(2.)).w(relative(lerp(0.3, 1.0, v))).bg(rgb(ix::ACCENT)))
+            .child(div().h(px(2.)).w(relative(lerp(0.3, 1.0, v))).bg(rgb(ix::ACCENT())))
             .when_some(m.link.clone(), |d, link| d.child(div().px(px(12.)).pt(px(6.)).max_w(px(320.))
-                .text_size(px(10.5)).text_color(rgb(ix::SIGNAL)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(link)))
+                .text_size(px(10.5)).text_color(rgb(ix::SIGNAL())).overflow_hidden().whitespace_nowrap().text_ellipsis().child(link)))
             .child(list)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
@@ -921,14 +923,14 @@ impl Workspace {
 
     pub(super) fn copied_toast(&mut self, chars: usize, cx: &mut Context<Self>) {
         let title = format!("{} · {chars} {}", self.tr("Copied"), if chars == 1 { "char" } else { "chars" });
-        self.toast(title, None, Tone::Success, cx);
+        self.toast(title, None, ToastTone::Success, cx);
     }
 
     pub(super) fn link_toast(&mut self, target: String, ok: bool, cx: &mut Context<Self>) {
         if ok {
-            self.toast(self.tr("Opening link").to_string(), Some(target), Tone::Accent, cx);
+            self.toast(self.tr("Opening link").to_string(), Some(target), ToastTone::Accent, cx);
         } else {
-            self.toast(self.tr("Could not open link").to_string(), Some(target), Tone::Danger, cx);
+            self.toast(self.tr("Could not open link").to_string(), Some(target), ToastTone::Danger, cx);
         }
     }
 
@@ -1016,9 +1018,9 @@ impl Workspace {
         }).absolute().top_0().left_0().size_full().into_any_element();
         div().id("tab-rename").track_focus(&focus)
             .flex_1().min_w_0().px(px(4.)).py(px(1.))
-            .bg(rgb(ix::SUNKEN)).border_1().border_color(rgb(ix::ACCENT))
-            .text_color(rgb(ix::TEXT))
-            .child(entry_run_at(&r.entry, ix::ACCENT, ix::ACCENT_WASH, 14., Some(anchor)))
+            .bg(rgb(ix::SUNKEN())).border_1().border_color(rgb(ix::ACCENT()))
+            .text_color(rgb(ix::TEXT()))
+            .child(entry_run_at(&r.entry, ix::ACCENT(), ix::ACCENT_WASH(), 14., Some(anchor)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .into_any_element()
     }
@@ -1086,7 +1088,7 @@ impl Workspace {
         let pin = !self.tabs.is_pinned(i);
         self.tabs.set_pinned(i, pin);
         self.note_tab_moves(&before);
-        self.toast(if pin { self.tr("Tab pinned") } else { self.tr("Tab unpinned") }.to_string(), None, Tone::Accent, cx);
+        self.toast(if pin { self.tr("Tab pinned") } else { self.tr("Tab unpinned") }.to_string(), None, ToastTone::Accent, cx);
         cx.notify();
     }
 
@@ -1111,7 +1113,7 @@ impl Workspace {
         let over = self.ix.drag_over == Some(tab_id);
         tab.on_drag(ghost, |d, _, _, cx| cx.new(|_| d.clone()))
             .drag_over::<DraggedTab>(move |s, d, _, _| {
-                if d.tab_id == tab_id { s } else { s.bg(rgb(ix::ACCENT_WASH)) }
+                if d.tab_id == tab_id { s } else { s.bg(rgb(ix::ACCENT_WASH())) }
             })
             .on_drag_move::<DraggedTab>(cx.listener(move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
                 let inside = ev.bounds.contains(&ev.event.position);
@@ -1127,13 +1129,13 @@ impl Workspace {
                 cx.stop_propagation();
                 let Some(index) = this.tabs.position(|t| t.id == tab_id) else { return };
                 if this.tabs.is_pinned(index) {
-                    this.toast(this.tr("Pinned tabs ignore middle-click · unpin first").to_string(), None, Tone::Warning, cx);
+                    this.toast(this.tr("Pinned tabs ignore middle-click · unpin first").to_string(), None, ToastTone::Warning, cx);
                     return;
                 }
                 this.close_tab(index, window, cx);
             }))
-            .when(over && !side, |d| d.border_l_2().border_color(rgb(ix::ACCENT)))
-            .when(over && side, |d| d.border_t_2().border_color(rgb(ix::ACCENT)))
+            .when(over && !side, |d| d.border_l_2().border_color(rgb(ix::ACCENT())))
+            .when(over && side, |d| d.border_t_2().border_color(rgb(ix::ACCENT())))
     }
 
     // ───────────────────────────── panes ─────────────────────────────
@@ -1149,9 +1151,9 @@ impl Workspace {
         self.sync_broadcast(cx);
         if on {
             self.toast(format!("{} · {n} {}", self.tr("Broadcast on"), self.tr("panes")),
-                Some(self.tr("Typing goes to every pane in this tab").to_string()), Tone::Warning, cx);
+                Some(self.tr("Typing goes to every pane in this tab").to_string()), ToastTone::Warning, cx);
         } else {
-            self.toast(self.tr("Broadcast off").to_string(), None, Tone::Accent, cx);
+            self.toast(self.tr("Broadcast off").to_string(), None, ToastTone::Accent, cx);
         }
         cx.notify();
     }
@@ -1191,7 +1193,7 @@ impl Workspace {
 
     /// Border color for a leaf: focus flash fades from bright accent to the resting accent.
     pub(super) fn pane_border(&self, id: u64, focused: bool, broadcasting: bool, now: Instant, window: &mut Window) -> (u32, f32) {
-        let rest = if broadcasting { ix::WARNING } else if focused { vector::ACCENT } else { vector::LINE };
+        let rest = if broadcasting { ix::WARNING() } else if focused { vector::ACCENT() } else { vector::LINE() };
         if let Some((pane, since)) = self.ix.focus_flash && pane == id && focused {
             let p = self.ix.motion.progress(since, durations::SLOW, now);
             if p < 1.0 {
@@ -1228,22 +1230,22 @@ impl Workspace {
         let mut row = div().absolute().top(px(6.)).right(px(10.)).flex().flex_col().items_end().gap(px(6.));
         if broadcasting {
             row = row.child(div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
-                .bg(hsla_a(0x2a1d08, 0.92)).border_1().border_color(rgb(ix::WARNING))
-                .text_size(px(11.)).text_color(rgb(ix::WARNING))
-                .child(div().w(px(6.)).h(px(6.)).bg(rgb(ix::WARNING)))
+                .bg(hsla_a(0x2a1d08, 0.92)).border_1().border_color(rgb(ix::WARNING()))
+                .text_size(px(11.)).text_color(rgb(ix::WARNING()))
+                .child(div().w(px(6.)).h(px(6.)).bg(rgb(ix::WARNING())))
                 .child(format!("{} · {} {}", self.tr("BROADCAST"), tab.panes.leaves().len(), self.tr("panes")))
-                .child(div().text_color(rgb(ix::TEXT_MUTED)).child(self.shortcut_label("pane-focus-all").unwrap_or_default())));
+                .child(div().text_color(rgb(ix::TEXT_MUTED())).child(self.shortcut_label("pane-focus-all").unwrap_or_default())));
         }
         if zoomed {
             let v = zoom_v.unwrap_or(1.);
             row = row.child(div().opacity(v).relative().top(px(lerp(-6., 0., v)))
                 .flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
-                .bg(hsla_a(ix::RAISED, 0.92)).border_1().border_color(rgb(ix::ACCENT))
-                .text_size(px(11.)).text_color(rgb(ix::ACCENT))
+                .bg(hsla_a(ix::RAISED(), 0.92)).border_1().border_color(rgb(ix::ACCENT()))
+                .text_size(px(11.)).text_color(rgb(ix::ACCENT()))
                 .child(format!("{} · {}/{}", self.tr("ZOOM"),
                     tab.panes.leaves().iter().position(|p| *p == tab.focused).map_or(1, |i| i + 1),
                     tab.panes.leaves().len()))
-                .child(div().text_color(rgb(ix::TEXT_MUTED)).child(self.shortcut_label("pane-maximize").unwrap_or_default())));
+                .child(div().text_color(rgb(ix::TEXT_MUTED())).child(self.shortcut_label("pane-maximize").unwrap_or_default())));
         }
         Some(row.into_any_element())
     }
@@ -1301,11 +1303,11 @@ impl Workspace {
 
     pub(super) fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.ix.closed.pop() else {
-            self.toast(self.tr("No closed tabs to reopen").to_string(), None, Tone::Warning, cx);
+            self.toast(self.tr("No closed tabs to reopen").to_string(), None, ToastTone::Warning, cx);
             return;
         };
         let name = profile.name.clone();
         self.new_tab(profile, window, cx);
-        self.toast(format!("{} · {name}", self.tr("Reopened")), None, Tone::Accent, cx);
+        self.toast(format!("{} · {name}", self.tr("Reopened")), None, ToastTone::Accent, cx);
     }
 }

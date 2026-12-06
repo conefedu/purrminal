@@ -34,16 +34,18 @@ impl Palette {
     }
 }
 
-/// UI chrome colors, after Tabby's dark theme (`theme.vars.scss`).
+/// UI chrome colors, resolved from the active design theme (`crate::design`).
+#[allow(non_snake_case)]
 pub mod ui {
-    pub const BODY_BG: u32 = 0x131d27;
-    pub const TAB_BAR_BG: u32 = 0x0f1720;
-    pub const TAB_ACTIVE_BG: u32 = 0x1d272d;
-    pub const TAB_HOVER_BG: u32 = 0x18232c;
-    pub const TEXT: u32 = 0xcccccc;
-    pub const TEXT_DIM: u32 = 0x7f8b96;
-    pub const ACCENT: u32 = 0x4fadff;
-    pub const DIVIDER: u32 = 0x26333d;
+    use crate::design::tk;
+    pub fn BODY_BG() -> u32 { tk().c.surface }
+    pub fn TAB_BAR_BG() -> u32 { tk().c.chrome }
+    pub fn TAB_ACTIVE_BG() -> u32 { tk().c.hover }
+    pub fn TAB_HOVER_BG() -> u32 { tk().c.hover }
+    pub fn TEXT() -> u32 { tk().c.text }
+    pub fn TEXT_DIM() -> u32 { tk().c.text_muted }
+    pub fn ACCENT() -> u32 { tk().c.accent }
+    pub fn DIVIDER() -> u32 { tk().c.line }
 }
 
 #[cfg(test)]

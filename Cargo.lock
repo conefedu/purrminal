@@ -5060,6 +5060,112 @@ dependencies = [
 ]
 
 [[package]]
+name = "purrminal"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "dirs 6.0.0",
+ "env_logger",
+ "flume",
+ "gpui",
+ "libc",
+ "log",
+ "portable-pty",
+ "purrminal-config",
+ "purrminal-keymap",
+ "purrminal-serial",
+ "purrminal-session",
+ "purrminal-ssh",
+ "purrminal-telnet",
+ "purrminal-themes",
+ "purrminal-vault",
+ "serde",
+ "tempfile",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "purrminal-config"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "purrminal-keymap",
+ "purrminal-themes",
+ "serde",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "purrminal-keymap"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-serial"
+version = "0.1.0"
+dependencies = [
+ "purrminal-config",
+ "purrminal-session",
+ "serialport",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "purrminal-session"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-ssh"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "log",
+ "purrminal-config",
+ "purrminal-session",
+ "russh",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "purrminal-telnet"
+version = "0.1.0"
+dependencies = [
+ "purrminal-config",
+ "purrminal-session",
+]
+
+[[package]]
+name = "purrminal-themes"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-vault"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "base64",
+ "cbc 0.1.2",
+ "getrandom 0.3.4",
+ "hex",
+ "keyring",
+ "pbkdf2 0.12.2",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6762,112 +6868,6 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "purrminal-config"
-version = "0.1.0"
-dependencies = [
- "pretty_assertions",
- "serde",
- "serde_yaml",
- "purrminal-keymap",
- "purrminal-themes",
- "tempfile",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "purrminal"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "dirs 6.0.0",
- "env_logger",
- "flume",
- "gpui",
- "libc",
- "log",
- "portable-pty",
- "serde",
- "purrminal-config",
- "purrminal-keymap",
- "purrminal-serial",
- "purrminal-session",
- "purrminal-ssh",
- "purrminal-telnet",
- "purrminal-themes",
- "purrminal-vault",
- "tempfile",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "purrminal-keymap"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-serial"
-version = "0.1.0"
-dependencies = [
- "serialport",
- "purrminal-config",
- "purrminal-session",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "purrminal-session"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-ssh"
-version = "0.1.0"
-dependencies = [
- "dirs 6.0.0",
- "log",
- "russh",
- "purrminal-config",
- "purrminal-session",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "purrminal-telnet"
-version = "0.1.0"
-dependencies = [
- "purrminal-config",
- "purrminal-session",
-]
-
-[[package]]
-name = "purrminal-themes"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-vault"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
- "base64",
- "cbc 0.1.2",
- "getrandom 0.3.4",
- "hex",
- "keyring",
- "pbkdf2 0.12.2",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "zeroize",
 ]
 
 [[package]]
