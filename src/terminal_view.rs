@@ -19,7 +19,7 @@ use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
 use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target};
 use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text};
-use crate::terminal_find::{Hit, Query, ResultState as FindResult};
+use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult};
 use crate::terminal_ime::{Composition, defer_key_to_platform};
 use crate::theme::Palette;
 
@@ -250,6 +250,8 @@ pub struct TerminalView {
     ime: Composition,
     marked_layout: Option<MarkedLayout>,
     find_result: FindResult,
+    /// All matches for the open find query; only meaningful while `find_result` is a match.
+    find_census: Option<std::sync::Arc<Census>>,
     find_revision: u64,
     ime_blur: Option<Subscription>,
     locale: Locale,
@@ -362,6 +364,7 @@ impl TerminalView {
             ime: Composition::default(),
             marked_layout: None,
             find_result: FindResult::default(),
+            find_census: None,
             find_revision: 0,
             ime_blur: None,
             locale: Locale::for_config(config),
@@ -602,16 +605,25 @@ impl TerminalView {
                 nav.unwrap_or(FindDirection::Right), revision,
             );
             self.find_revision = revision;
+            let current = self.find_result.hit().and_then(|hit| hit.validated_range(grid.view_mut())).cloned();
+            self.find_census = query.census(grid.view_mut(), current.as_ref()).map(std::sync::Arc::new);
         }
         cx.notify();
     }
 
     pub fn clear_find(&mut self, cx: &mut Context<Self>) {
         self.find_result = FindResult::Idle;
+        self.find_census = None;
         cx.notify();
     }
 
     pub fn find_label(&self) -> &'static str { self.find_result.label() }
+
+    /// "3 / 17" while a match is current; `None` otherwise.
+    pub fn find_count(&self) -> Option<String> {
+        self.find_result.hit()?;
+        self.find_census.as_ref().map(|c| c.label())
+    }
 
     pub fn screen_rows(&self) -> usize {
         self.session.size().rows
@@ -1241,6 +1253,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let term = self.session.term.clone();
         let find_hit = self.find_result.hit().cloned();
+        let find_census = find_hit.as_ref().and(self.find_census.clone());
         let palette = self.palette;
         let focused = !self.exited && self.focus_handle.is_focused(window);
         if self.ime_blur.is_none() {
@@ -1341,7 +1354,7 @@ impl Render for TerminalView {
                         });
                         let cursor = paint_grid(
                             &term, &palette, &font, font_size, cell_w, line_h, focused, bounds,
-                            find_hit.as_ref(), cursor_paint, window, cx,
+                            find_hit.as_ref(), find_census.as_deref(), cursor_paint, window, cx,
                         );
                         if let Some((link, armed)) = &hover {
                             let o = point(bounds.origin.x + px(link.start as f32 * cell_w),
@@ -1479,12 +1492,13 @@ struct PaintSnapshot {
 fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
 ) -> PaintSnapshot {
-    snapshot_grid_with(term, palette, focused, find_hit)
+    snapshot_grid_with(term, palette, focused, find_hit, None)
 }
 
 /// `invert_block`: draw a focused block cursor by inverting its cells.
 fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+    census: Option<&Census>,
 ) -> PaintSnapshot {
     let content = term.renderable_content();
     let grid = term.grid();
@@ -1495,6 +1509,29 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     let find_span = find_hit.and_then(|hit| hit.validated_paint_range(
         term, Line(-offset), Line(rows as i32 - 1 - offset),
     ));
+    // Other matches in view get a quiet wash so the eye can scan them all.
+    // A viewport mask keeps this O(cells) however many matches are on screen.
+    let mut others = Vec::new();
+    if let Some(c) = census {
+        others = vec![false; rows * cols];
+        for m in c.in_lines(Line(-offset), Line(rows as i32 - 1 - offset)) {
+            if find_span.is_some_and(|cur| cur == m) {
+                continue;
+            }
+            for line in m.start().line.0..=m.end().line.0 {
+                let row = line + offset;
+                if row < 0 || row >= rows as i32 {
+                    continue;
+                }
+                let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
+                let to = if line == m.end().line.0 { m.end().column.0 } else { cols - 1 };
+                for col in from..=to.min(cols - 1) {
+                    others[row as usize * cols + col] = true;
+                }
+            }
+        }
+    }
+    let other_bg = blend(0xf6bd65, palette.background, 0.30);
     let cursor_shape = content.cursor.shape;
     let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && cursor_shape != CursorShape::Hidden;
     let cursor_row = content.cursor.point.line.0 + offset;
@@ -1538,6 +1575,9 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
             }
             if selection.is_some_and(|s| s.contains(point)) {
                 bg = sel_bg;
+            }
+            if others.get(row * cols + col).copied().unwrap_or(false) {
+                bg = other_bg;
             }
             if find_span.is_some_and(|span| span.contains(&point)) {
                 bg = 0xf6bd65;
@@ -1626,6 +1666,7 @@ fn paint_grid(
     focused: bool,
     bounds: Bounds<Pixels>,
     find_hit: Option<&Hit>,
+    census: Option<&Census>,
     cursor_paint: CursorPaint,
     window: &mut Window,
     cx: &mut App,
@@ -1633,7 +1674,7 @@ fn paint_grid(
     // A fading or gliding block is drawn as a translucent quad instead of inverted cells.
     let soft = focused && (cursor_paint.alpha < 1.0 || cursor_paint.glide.is_some());
     let PaintSnapshot { bgs, batches, rows, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
-        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit);
+        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit, census);
     let origin = bounds.origin;
     let cell_origin = |col: usize, row: usize| point(origin.x + px(col as f32 * cell_w), origin.y + px(row as f32 * line_h));
 

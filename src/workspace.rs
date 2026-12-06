@@ -1843,6 +1843,7 @@ impl Workspace {
         let button = |id, title| div().id(id).px_2().py_1().rounded_sm()
             .bg(rgb(ui::BODY_BG())).cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG()))).child(title);
         let result = self.terminals.get(&find.pane).map(|term| term.read(cx).find_label()).unwrap_or("");
+        let count = self.terminals.get(&find.pane).and_then(|term| term.read(cx).find_count());
         div().id("terminal-find").track_focus(&focus).occlude().absolute().right_3().top_3()
             .w(relative(0.92)).max_w(px(565.)).flex().flex_col().gap_2().p_2()
             .bg(rgb(ui::TAB_BAR_BG())).border_1().border_color(rgb(ui::DIVIDER())).rounded_md()
@@ -1854,6 +1855,9 @@ impl Workspace {
                         cx.notify();
                     }))
                     .child(hint))
+                .when_some(count, |row, count| row.child(div().id("find-count").flex_shrink_0().px_2().py_1()
+                    .text_xs().text_color(rgb(ui::ACCENT())).bg(rgb(workspace_interaction::ix::ACCENT_WASH()))
+                    .child(count)))
                 .child(button("find-prev", self.tr("Previous")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Left), cx))))
                 .child(button("find-next", self.tr("Next")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Right), cx))))
                 .child(button("find-close", self.tr("Close")).on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx)))))
