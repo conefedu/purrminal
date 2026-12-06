@@ -135,14 +135,11 @@ click_word() {
     local label="$1" name="$2" x y
     shot "$name"
     if [[ "$label" == Save ]]; then
+        # Save changes is the last control in the Settings rail footer:
+        # 12 px margin + 12 px padding + half of the 28 px button above the bottom.
         local height
         height="$(identify -format '%h' "$out/$name.png")"
-        y="$(convert "$out/$name.png" -crop "1x${height}+12+0" +repage txt:- |
-            awk -F '[,:]' -v min="$((height/2))" '
-                toupper($0) ~ /#4FA3FF/ && $2>min {if(!start) start=$2; end=$2}
-                END {if(start) print int((start+end)/2)}')"
-        [[ -n "$y" ]] || { echo "Save changes button not found in $name" >&2; exit 1; }
-        xdotool mousemove --window "$window" 94 "$y" click 1; sleep .55
+        xdotool mousemove --window "$window" 118 "$((height - 38))" click 1; sleep .55
         return
     fi
     if [[ "$label" == Apply ]]; then
@@ -154,7 +151,7 @@ click_word() {
         return
     fi
     read -r x y < <(tesseract "$out/$name.png" stdout --psm 11 tsv 2>/dev/null |
-        awk -F '\t' -v word="$label" 'tolower($12)==tolower(word) && $8>45 &&
+        awk -F '\t' -v word="$label" '{w=$12; gsub(/[^A-Za-z0-9]/, "", w)} tolower(w)==tolower(word) && $8>45 &&
           (word=="connections" ? $7<208 : $7>210) {print $7+int($9/2),$8+int($10/2); exit}') || {
         # Dark small buttons can be skipped by whole-window OCR.
         local width height offset yoff crop

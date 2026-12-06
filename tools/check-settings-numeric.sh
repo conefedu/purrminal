@@ -66,8 +66,9 @@ def snapshot(window, path):
 
 def ocr(path, font=False):
     if font:
-        pixels = run(["convert", str(path), "-crop", "53x38+1154+106", "+repage",
-                       "-resize", "400%", "-colorspace", "Gray", "-negate", "png:-"])
+        pixels = run(["convert", str(path), "-crop", "53x30+803+482", "+repage",
+                       "-resize", "400%", "-colorspace", "Gray", "-negate",
+                       "-bordercolor", "white", "-border", "10", "png:-"])
         return "".join(c for c in run(["tesseract", "stdin", "stdout", "--psm", "7",
                          "-c", "tessedit_char_whitelist=0123456789"], input=pixels).decode()
                        if c.isdigit())
@@ -80,7 +81,7 @@ def click(window, x, y):
 def font_label(window, out, filename, expected):
     def current():
         img = snapshot(window, out / filename)
-        return True if ocr(img, font=True) == str(expected) and "Font size" in ocr(img) else None
+        return True if ocr(img, font=True) == str(expected) and "Fontsize" in ocr(img).replace(" ", "") else None
     eventually(current, f"Settings did not contain font size {expected}: {out / filename}")
 
 def open_settings(app_window, out, filename, expected):
@@ -116,12 +117,12 @@ def zoom_and_history(window, state, raw, cfg, out, saved, restart):
     click(window, tx, ty)
     _, sy = eventually(lambda: locate_word(snapshot(window, out / "06-history-before.png"),
                              "Scrollback", 210, 600), "Scrollback control not rendered")
-    # Same fixed right-side plus as Appearance; center is slightly below the
-    # upper label since the row includes a secondary hint text.
-    click(window, 1235, sy + 6)
+    # Same right-side stepper column as Appearance (x=875 at 1280 px); the row
+    # centre is slightly below the label since the row has a hint line.
+    click(window, 875, sy + 9)
     eventually(lambda: "Save changes" in ocr(snapshot(window, out / "07-history-edited.png")),
                "Scrollback change did not make Settings dirty")
-    click(window, 90, 712)
+    click(window, 116, 701)
 
     def saved_cap():
         now = tomllib.loads(cfg.read_text())
@@ -274,11 +275,11 @@ def main():
             require(cfg.read_bytes() == CONFIG, "Starting app rewrote config")
             open_settings(win, out, "01-font-before.png", 48)
             for _ in range(steps):
-                click(win, 1235, 125)
+                click(win, 875, 497)
                 time.sleep(.16)
             font_label(win, out, "02-font-edited.png", 48 + steps)
             require(cfg.read_bytes() == CONFIG, "Editing before Save rewrote config")
-            click(win, 90, 712)
+            click(win, 116, 701)
             wanted = float(48 + steps)
             saved = eventually(lambda: (c if (c := tomllib.loads(cfg.read_text()))["appearance"]["font_size"]
                                         == wanted else None), "Font change was not saved")

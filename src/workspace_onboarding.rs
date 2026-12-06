@@ -81,12 +81,13 @@ impl Workspace {
         if self.onboarding.take().is_none() {
             return;
         }
+        let locale = Locale::for_config(&self.config);
         if save && self.config_file.save_blocker().is_none() && let Err(e) = self.config_file.save(&self.config) {
             log::warn!("could not save first-run setup: {e:?}");
-            self.toast("Setup applied for this session", Some("The settings file could not be written.".into()),
+            self.toast(locale.text("Setup applied for this session"), Some(locale.text("The settings file could not be written.").into()),
                 ToastTone::Warning, cx);
         } else if save {
-            self.toast("Setup saved", Some("Open Settings any time with Ctrl+,".into()), ToastTone::Success, cx);
+            self.toast(locale.text("Setup saved"), Some(locale.text("Open Settings any time with Ctrl+,").into()), ToastTone::Success, cx);
         }
         self.focus_active(window, cx);
         cx.notify();

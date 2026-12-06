@@ -120,15 +120,12 @@ click_label() {
  local label="$1" image="$2" side="$3" x y
  shot "$image"
  if [[ "$label" == Save ]]; then
-    # The dirty Save button has an accent border; avoid near-bottom OCR misses.
+    # Save changes is the last control in the Settings rail footer:
+    # 12 px margin + 12 px padding + half of the 28 px button above the bottom.
     local height
     height="$(identify -format '%h' "$out/$image.png")"
-    y="$(convert "$out/$image.png" -crop "1x${height}+12+0" +repage txt:- |
-        awk -F '[,:]' -v min="$((height/2))" '
-            toupper($0) ~ /#4FA3FF/ && $2>min {if(!first) first=$2; last=$2}
-            END {if(first) print int((first+last)/2)}')"
-    [[ -n "$y" ]] || { echo "Save changes button not found in $image" >&2; exit 1; }
-    xdotool mousemove --window "$window" 94 "$y"
+    y=$((height - 38))
+    xdotool mousemove --window "$window" 118 "$y"
     sleep .18
     xdotool click 1
     sleep .45
@@ -136,7 +133,7 @@ click_label() {
  fi
  read -r x y < <(tesseract "$out/$image.png" stdout --psm 11 tsv 2>/dev/null |
     awk -F '\t' -v word="$label" -v side="$side" '
-        tolower($12)==tolower(word) && (($7<210)==(side=="nav")) {
+        {w=$12; gsub(/[^A-Za-z0-9]/, "", w)} tolower(w)==tolower(word) && (($7<236)==(side=="nav")) {
             print $7+int($9/2), $8+int($10/2); exit
         }') || {
     # Small buttons on the dark panel are sometimes omitted by whole-window OCR.
@@ -304,5 +301,6 @@ bytes 1 ''
 key ctrl+Return; no_prompt remap_accepted
 bytes 1 $'remap-one\rremap-two'; unchanged
 echo 'PASS warning preference disabled path and remapped Paste cannot approve itself on key repeat'
+stop  # One app at a time: the next phase finds its window by title.
 
 check_settings_preference

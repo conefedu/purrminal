@@ -1274,6 +1274,9 @@ impl Workspace {
                     self.finish_paste(false, window, cx);
                 } else if key == "enter" && m.control {
                     self.overlay_transition_keys.insert(key);
+                    // X11 autorepeat may arrive as KeyUp/KeyDown pairs; keep
+                    // swallowing Ctrl+Enter until Control is released.
+                    self.deck_enter_guard = true;
                     self.finish_paste(true, window, cx);
                 }
             }

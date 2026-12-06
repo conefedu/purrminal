@@ -1239,7 +1239,7 @@ impl SettingsView {
         let locale = Locale::for_config(&self.config);
         let mut actions: Vec<AnyElement> = Vec::new();
         if writable {
-            actions.push(self.row("add-local-profile", "Add local profile",
+            actions.push(self.row("add-local-profile", "Local profiles",
                 "A local terminal only. Nothing runs until you open the profile.",
                 self.action_button("add-local-profile", "Add local profile", false, cx,
                     |view, window, cx| view.open_local_draft(None, window, cx))).into_any_element());
@@ -1621,8 +1621,11 @@ impl SettingsView {
                         status.child(div().mt_1().whitespace_normal().child(self.tr(reason.message()).to_owned()))
                     }));
             }
+            let dirty = matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_));
+            // The label itself says whether anything is pending, so a clean
+            // state never advertises a save it does not need.
             foot = foot.child(self.button(
-                "save", "Save changes", matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)),
+                "save", if dirty { "Save changes" } else { "Up to date" }, dirty,
                 cx, |t, cx| t.save(cx),
             ));
         }
