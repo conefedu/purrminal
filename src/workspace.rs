@@ -1575,6 +1575,16 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "settings-ui")]
+        if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).recording_hotkey()).cloned() {
+            // The keybinding recorder captures every chord, shortcuts included.
+            self.matcher.reset();
+            if !ev.is_held && key == "escape" {
+                self.overlay_transition_keys.insert(key);
+            }
+            view.update(cx, |editor, cx| editor.on_record_key(ev, cx));
+            return;
+        }
+        #[cfg(feature = "settings-ui")]
         if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).editing_local_profile()).cloned() {
             // An editor owns its keystrokes; terminal shortcuts and the
             // workspace Escape handler must not consume draft input.

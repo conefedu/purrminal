@@ -10,6 +10,7 @@ mod i18n;
 #[cfg(feature = "settings-ui")]
 mod import_preview;
 mod input;
+mod keybind_edit;
 mod line_edit;
 mod links;
 mod motion;
@@ -22,6 +23,7 @@ mod profile_picker;
 mod profile_preview_model;
 mod recent;
 mod session_restore;
+mod smooth_scroll;
 #[cfg(target_os = "linux")]
 mod pty_admission;
 mod remote;

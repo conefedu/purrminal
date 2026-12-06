@@ -107,6 +107,20 @@ pub struct SettingsView {
     settings_focus: FocusHandle,
     name_focus: FocusHandle,
     program_focus: FocusHandle,
+    /// Keybinding editor: the action being recorded, if any.
+    recording: Option<Recording>,
+    /// The action whose binding just changed (row flash).
+    rebound: Option<String>,
+    /// Keybinding editor: list only actions in conflict.
+    conflicts_only: bool,
+}
+
+/// A keybinding being recorded. `captured` waits for a decision only when
+/// it clashes with another action; a clean chord is applied at once.
+struct Recording {
+    action: String,
+    captured: Option<purrminal_keymap::KeySequence>,
+    clashes: Vec<crate::keybind_edit::Clash>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -181,6 +195,9 @@ impl SettingsView {
             settings_focus,
             name_focus: cx.focus_handle(),
             program_focus: cx.focus_handle(),
+            recording: None,
+            rebound: None,
+            conflicts_only: false,
         }
     }
 
@@ -193,6 +210,66 @@ impl SettingsView {
     }
 
     pub fn editing_local_profile(&self) -> bool { self.local_draft.is_some() }
+
+    /// The keybinding editor is capturing keys; route raw key presses here.
+    pub fn recording_hotkey(&self) -> bool {
+        self.recording.as_ref().is_some_and(|r| r.captured.is_none()) && self.section == Section::Hotkeys
+    }
+
+    pub(crate) fn on_record_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if ev.is_held {
+            return;
+        }
+        let Some(rec) = self.recording.as_mut() else { return };
+        let m = ev.keystroke.modifiers;
+        let key = normalize_key(&ev.keystroke.key);
+        match crate::keybind_edit::capture(m.control, m.alt, m.shift, m.platform, &key) {
+            crate::keybind_edit::Capture::Wait => {}
+            crate::keybind_edit::Capture::Cancel => {
+                self.recording = None;
+                cx.notify();
+            }
+            crate::keybind_edit::Capture::Chord(text) => {
+                let Ok(seq) = purrminal_keymap::KeySequence::parse(&text) else { return };
+                let km = self.config.keymap(purrminal_keymap::Platform::current());
+                let clashes = crate::keybind_edit::clashes(&km, &rec.action, &seq);
+                if clashes.is_empty() {
+                    let action = rec.action.clone();
+                    self.recording = None;
+                    self.bind_hotkey(&action, &seq, false, cx);
+                } else {
+                    rec.captured = Some(seq);
+                    rec.clashes = clashes;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Assign `seq` to `action`; `take` also removes it from clashing actions.
+    fn bind_hotkey(&mut self, action: &str, seq: &purrminal_keymap::KeySequence, take: bool, cx: &mut Context<Self>) {
+        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let losers: Vec<String> = if take {
+            crate::keybind_edit::clashes(&km, action, seq).into_iter().map(|c| c.action).collect()
+        } else {
+            Vec::new()
+        };
+        let (action, seq) = (action.to_string(), seq.clone());
+        self.rebound = Some(action.clone());
+        self.edit(cx, move |c| {
+            for other in &losers {
+                crate::keybind_edit::unbind(&mut c.hotkeys, &km, other, &seq);
+            }
+            crate::keybind_edit::assign(&mut c.hotkeys, &action, &seq);
+        });
+    }
+
+    fn start_recording(&mut self, action: &str, cx: &mut Context<Self>) {
+        self.recording = Some(Recording { action: action.to_string(), captured: None, clashes: Vec::new() });
+        self.rebound = None;
+        cx.notify();
+    }
 
     pub fn set_section(&mut self, s: Section, cx: &mut Context<Self>) {
         if self.local_draft.is_some() { return; }
@@ -1012,52 +1089,155 @@ impl SettingsView {
         out
     }
 
-    fn hotkeys(&self) -> Stateful<Div> {
+    fn hotkeys(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::design::components::{self as dc, ButtonKind, ButtonSize, Tone};
+        use crate::design::tokens::{typ, Cuts, cut, elevation};
+        let c = crate::design::tk().c;
         let km = self.config.keymap(purrminal_keymap::Platform::current());
-        let conflicts = km.conflicts();
-        let mut out = div().id("hotkeys").flex().flex_col().gap_1().size_full().overflow_y_scroll();
-        for (id, desc) in purrminal_keymap::ACTIONS.iter() {
+        let conflicted = crate::keybind_edit::conflicted_actions(&km);
+        let describe = |id: &str| -> String {
+            purrminal_keymap::ACTIONS.iter().find(|(a, _)| *a == id)
+                .map(|(_, d)| self.tr(d).to_string()).unwrap_or_else(|| id.to_string())
+        };
+        let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll();
+
+        // Header: what to do, and the keymap's health at a glance.
+        let health = if conflicted.is_empty() {
+            dc::badge(self.tr("No conflicts"), Tone::Success)
+        } else {
+            dc::badge(format!("{} {}", conflicted.len(), self.tr("in conflict")), Tone::Warning)
+        };
+        out = out.child(
+            dc::panel(Cuts::diagonal(cut::MD), c.raised, c.surface, elevation::RAISED)
+                .flex().flex_col().gap(px(6.)).px(px(14.)).py(px(10.))
+                .child(dc::section_header("K/01", self.tr("Keybindings"), format!("{} {}", purrminal_keymap::ACTIONS.len(), self.tr("actions"))))
+                .child(div().flex().flex_row().items_center().justify_between().gap(px(12.))
+                    .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                        .child(self.tr("Record a shortcut, then press the keys. Esc cancels. Conflicts are checked before saving.")))
+                    .child(div().flex().flex_row().items_center().gap(px(8.))
+                        .when(!conflicted.is_empty() || self.conflicts_only, |d| d.child(
+                            dc::button("hk-filter", self.tr(if self.conflicts_only { "Show all" } else { "Show conflicts" }), ButtonKind::Ghost)
+                                .size(ButtonSize::Small).on(c.raised).build()
+                                .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.conflicts_only = !t.conflicts_only; cx.notify(); }))))
+                        .child(health))),
+        );
+
+        for (idx, (id, desc)) in purrminal_keymap::ACTIONS.iter().enumerate() {
+            let id: &'static str = id;
             let seqs = km.get(id);
-            let overridden = self.config.hotkeys.contains_key(*id);
-            let conflicted = conflicts.iter().any(|c| match c {
-                purrminal_keymap::Conflict::Duplicate { actions, .. } => actions.iter().any(|a| a == id),
-                purrminal_keymap::Conflict::Prefix { prefix_action, longer_action, .. } => prefix_action == id || longer_action == id,
-            });
-            let mut keys = div().flex().gap_1();
-            if seqs.is_empty() {
-                keys = keys.child(div().text_xs().text_color(rgb(DIM())).child("—"));
+            let overridden = self.config.hotkeys.contains_key(id);
+            let in_conflict = conflicted.contains(id);
+            let rec = self.recording.as_ref().filter(|r| r.action == id);
+            let flash = self.rebound.as_deref() == Some(id);
+            if self.conflicts_only && !in_conflict && rec.is_none() && !flash {
+                continue;
             }
-            for s in seqs {
-                keys = keys.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(if conflicted { ERR() } else { crate::design::tk().c.line_strong }))
-                        .bg(rgb(ROW()))
-                        .text_xs()
-                        .text_color(rgb(TEXT()))
-                        .child(s.to_string()),
+
+            let mut keys = div().flex().flex_row().items_center().gap(px(8.));
+            match rec {
+                Some(Recording { captured: None, .. }) => {
+                    keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent))
+                        .child(self.tr("Press a shortcut…")));
+                }
+                Some(Recording { captured: Some(seq), .. }) => {
+                    keys = keys.child(sequence_caps(seq, Some(c.warning)));
+                }
+                None if seqs.is_empty() => {
+                    keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(self.tr("Unbound")));
+                }
+                None => {
+                    for s in seqs {
+                        keys = keys.child(sequence_caps(s, in_conflict.then_some(c.danger)));
+                    }
+                }
+            }
+
+            let mut actions = div().flex().flex_row().items_center().gap(px(6.));
+            if rec.is_some() {
+                actions = actions.child(dc::button(("hk-cancel", idx), self.tr("Cancel"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                    .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.recording = None; cx.notify(); })));
+            } else {
+                actions = actions.child(dc::button(("hk-record", idx), self.tr("Record"), ButtonKind::Secondary).size(ButtonSize::Small).leading("●").on(c.raised).build()
+                    .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.start_recording(id, cx))));
+                if overridden {
+                    actions = actions.child(dc::button(("hk-reset", idx), self.tr("Reset"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                        .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                            t.rebound = Some(id.to_string());
+                            t.edit(cx, |c| crate::keybind_edit::reset(&mut c.hotkeys, id));
+                        })));
+                }
+                if !seqs.is_empty() {
+                    actions = actions.child(dc::button(("hk-clear", idx), self.tr("Clear"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                        .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                            t.rebound = Some(id.to_string());
+                            t.edit(cx, |c| crate::keybind_edit::clear(&mut c.hotkeys, id));
+                        })));
+                }
+            }
+
+            let stroke = if rec.is_some() { c.accent } else if in_conflict { c.warning } else if flash { c.success } else { c.line };
+            let mut title = div().flex().flex_row().items_center().gap(px(8.))
+                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(self.tr(desc)));
+            if overridden {
+                title = title.child(dc::badge_on(self.tr("custom"), Tone::Accent, c.raised));
+            }
+            if in_conflict && rec.is_none() {
+                title = title.child(dc::badge_on(self.tr("conflict"), Tone::Warning, c.raised));
+            }
+            if flash && rec.is_none() {
+                title = title.child(dc::badge_on(self.tr("saved"), Tone::Success, c.raised));
+            }
+            let row = div().id(("hk-row", idx)).relative().flex().flex_col()
+                .child(div().flex().flex_row().items_center().justify_between().gap(px(12.))
+                    .px(px(12.)).py(px(7.)).bg(rgb(if rec.is_some() { c.accent_wash } else { c.raised }))
+                    .child(div().flex().flex_col().gap(px(2.)).min_w_0().child(title)
+                        .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(id)))
+                    .child(div().flex().flex_row().items_center().gap(px(12.)).child(keys).child(actions)))
+                .child(dc::chamfer(Cuts::diagonal(cut::SM), Some(c.surface), Some(stroke), Some(c.accent)))
+                .when(rec.is_some(), |d| d.child(dc::focus_ring(("hk-focus", idx))));
+            out = out.child(row);
+
+            // Conflict resolution: name every clash and offer the choices.
+            if let Some(Recording { captured: Some(seq), clashes, .. }) = rec {
+                let mut list = div().flex().flex_col().gap(px(4.));
+                for clash in clashes {
+                    let why = match clash.kind {
+                        crate::keybind_edit::ClashKind::Same => self.tr("Already used by"),
+                        crate::keybind_edit::ClashKind::ShadowedBy => self.tr("Blocked by the shorter"),
+                        crate::keybind_edit::ClashKind::Shadows => self.tr("Would block the longer"),
+                    };
+                    list = list.child(div().flex().flex_row().items_center().gap(px(8.))
+                        .child(div().w(px(6.)).h(px(6.)).bg(rgb(c.warning)))
+                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted)).child(why.to_string()))
+                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text)).child(describe(&clash.action)))
+                        .child(sequence_caps(&clash.sequence, None)));
+                }
+                let take_seq = seq.clone();
+                let keep_seq = seq.clone();
+                out = out.child(
+                    dc::panel(Cuts::diagonal(cut::SM), dc::Tone::Warning.wash(c.surface), c.surface, elevation::FLAT)
+                        .flex().flex_col().gap(px(8.)).ml(px(18.)).px(px(12.)).py(px(9.))
+                        .child(div().flex().flex_row().items_center().gap(px(8.))
+                            .child(dc::badge(self.tr("Conflict"), Tone::Warning))
+                            .child(sequence_caps(seq, Some(c.warning)))
+                            .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                                .child(format!("→ {}", self.tr(desc)))))
+                        .child(list)
+                        .child(div().flex().flex_row().gap(px(6.))
+                            .child(dc::button(("hk-take", idx), self.tr("Reassign here"), ButtonKind::Primary).size(ButtonSize::Small).on(c.surface).build()
+                                .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                                    t.recording = None;
+                                    t.bind_hotkey(id, &take_seq, true, cx);
+                                })))
+                            .child(dc::button(("hk-keep", idx), self.tr("Keep both"), ButtonKind::Secondary).size(ButtonSize::Small).on(c.surface).build()
+                                .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                                    t.recording = None;
+                                    t.bind_hotkey(id, &keep_seq, false, cx);
+                                })))
+                            .child(dc::button(("hk-again", idx), self.tr("Try another"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.surface).build()
+                                .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.start_recording(id, cx))))),
                 );
             }
-            out = out.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(PANEL()))
-                    .rounded_sm()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().text_color(rgb(TEXT())).child(self.tr(desc)))
-                            .when(overridden, |d| d.child(div().text_xs().text_color(rgb(ACCENT())).child(self.tr("custom")))),
-                    )
-                    .child(keys),
-            );
         }
         out
     }
@@ -1215,7 +1395,7 @@ impl Render for SettingsView {
                 Some(draft) => self.local_editor(draft, cx).into_any_element(),
                 None => self.profiles(cx).into_any_element(),
             },
-            Section::Hotkeys => self.hotkeys().into_any_element(),
+            Section::Hotkeys => self.hotkeys(cx).into_any_element(),
             Section::Problems => self.problems().into_any_element(),
             Section::Terminal => self.terminal(cx).into_any_element(),
             Section::Language => self.language(window.viewport_size().width < px(840.), cx).into_any_element(),
@@ -1347,4 +1527,27 @@ mod tests {
         assert!(!rows.conflicting("SAME"));
     }
 
+}
+
+/// Keycaps for a key sequence: each stroke's parts, strokes spaced apart.
+fn sequence_caps(seq: &purrminal_keymap::KeySequence, stroke: Option<u32>) -> Div {
+    let c = crate::design::tk().c;
+    let mut out = div().flex().flex_row().items_center().gap(px(6.));
+    for (i, k) in seq.0.iter().enumerate() {
+        if i > 0 {
+            out = out.child(div().text_xs().text_color(rgb(c.text_faint)).child("›"));
+        }
+        let text = k.to_string();
+        let parts: Vec<String> = match text.strip_suffix("--") {
+            Some(head) if !head.is_empty() => head.split('-').map(String::from).chain(["-".to_string()]).collect(),
+            _ => text.split('-').map(String::from).collect(),
+        };
+        let mut caps = div().flex().flex_row().items_center().gap(px(3.));
+        for p in parts {
+            let cap = crate::design::components::kbd(p);
+            caps = caps.child(match stroke { Some(col) => cap.border_color(rgb(col)).text_color(rgb(col)), None => cap });
+        }
+        out = out.child(caps);
+    }
+    out
 }
