@@ -42,6 +42,8 @@ use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
+#[path = "workspace_probe.rs"]
+mod workspace_probe;
 use workspace_interaction::{Interaction, ToastTone};
 #[path = "workspace_windows.rs"]
 pub(crate) mod workspace_windows;
@@ -2676,6 +2678,7 @@ fn is_side_location(location: TabsLocation) -> bool {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.write_probe(window, cx);
         let location = self.effective_tab_location();
         let side = is_side_location(location);
         if !side {

@@ -211,6 +211,13 @@ impl SettingsView {
 
     pub fn editing_local_profile(&self) -> bool { self.local_draft.is_some() }
 
+    pub fn section_label(&self) -> &'static str { self.section.label() }
+
+    /// Actions the captured (undecided) binding clashes with.
+    pub fn pending_clashes(&self) -> Vec<String> {
+        self.recording.as_ref().map(|r| r.clashes.iter().map(|c| c.action.clone()).collect()).unwrap_or_default()
+    }
+
     /// The keybinding editor is capturing keys; route raw key presses here.
     pub fn recording_hotkey(&self) -> bool {
         self.recording.as_ref().is_some_and(|r| r.captured.is_none()) && self.section == Section::Hotkeys

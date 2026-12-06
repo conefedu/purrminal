@@ -84,7 +84,7 @@ impl ToastTone {
 pub(super) struct Toast {
     hold_ms: u64,
     id: u64,
-    title: String,
+    pub(super) title: String,
     detail: Option<String>,
     tone: ToastTone,
     presence: Presence,
@@ -192,6 +192,8 @@ pub(super) struct Interaction {
     pub subs: HashMap<u64, Subscription>,
     /// Tab being dragged, for tear-off on release.
     pub dragging: Option<u64>,
+    /// Last UI probe written (scripted checks).
+    pub probe_last: String,
     /// Union of tab cell bounds seen during a drag (window coordinates).
     pub strip_hint: Option<Bounds<Pixels>>,
     /// Shared with the drag ghost: the release would tear the tab off.
@@ -230,6 +232,7 @@ impl Interaction {
             drag_over: None,
             subs: HashMap::new(),
             dragging: None,
+            probe_last: String::new(),
             strip_hint: None,
             tear_hint: Default::default(),
             restoring: false,

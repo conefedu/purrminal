@@ -35,6 +35,7 @@ mod settings_view;
 mod settings_local_profile;
 mod tabs;
 mod tearoff;
+mod ui_probe;
 mod terminal_copy;
 mod terminal_find;
 mod terminal_ime;
