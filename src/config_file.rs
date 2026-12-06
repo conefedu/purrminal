@@ -47,7 +47,7 @@ impl SaveFailure {
         match self {
             Self::Blocked => "Save unavailable",
             Self::Changed => "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file.",
-            Self::Busy => "Another Tabby process is saving settings. Try again.",
+            Self::Busy => "Another Purrminal process is saving settings. Try again.",
             Self::Other => "Check that the settings folder is writable, then try again.",
         }
     }
@@ -79,6 +79,11 @@ impl ConfigFile {
                 (Config::default(), Self::LoadFailed(reason))
             }
         }
+    }
+
+    /// Writable with no file on disk yet: the first launch for this config path.
+    pub(crate) fn is_first_run(&self) -> bool {
+        matches!(self, Self::Writable { snapshot, .. } if snapshot.borrow().is_none())
     }
 
     pub(crate) fn save_blocker(&self) -> Option<LoadBlocker> {

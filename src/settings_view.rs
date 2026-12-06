@@ -4,62 +4,38 @@
 //! let view = cx.new(|cx| SettingsView::new(config, file, focus, save_state, cx));
 //! cx.subscribe(&view, |app, _, ev: &SettingsEvent, cx| match ev {
 //!     SettingsEvent::Changed(cfg) => app.apply_config(cfg.clone(), cx),
-//!     SettingsEvent::Saved(_) | SettingsEvent::SaveFailed(_) => {}
+//!     _ => {}
 //! }).detach();
 //! ```
 //!
-//! Sections include Appearance, Terminal, Color scheme, Profiles & connections,
-//! Hotkeys, plus a Problems list from
-//! `Config::validate()`. Local profile editing keeps a draft separate from
-//! live settings and from the config file.
+//! Layout (design system "VECTOR"): a nav rail with section plates, a search
+//! field that matches every row (see `settings_index`), grouped chamfered
+//! panels in the middle, and a live window preview on wide windows. Sections:
+//! Appearance, Terminal, Color scheme, Profiles & connections, Hotkeys,
+//! Language, Problems (from `Config::validate()`) and About. Local profile
+//! editing keeps a draft separate from live settings and from the config file.
 
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
+use crate::design::{self, components as dc, tk, tokens::{Cuts, UiTheme, cut, elevation, typ}};
 use crate::i18n::Locale;
 use crate::input::normalize_key;
-use crate::line_edit::entry_run;
+use crate::line_edit::{Entry, entry_run};
+use crate::settings_index;
 use crate::settings_local_profile::{Draft, DraftProblem, Field};
 use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc};
-use purrminal_config::{CursorMotion, 
+use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc, time::Duration};
+use purrminal_config::{CursorMotion,
     Bell, ColorSchemeMode, Config, CursorShape, Issue, Profile, ProfileKind, Severity, TabsLocation,
     step_font_size, step_scrollback_lines,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    Appearance,
-    Terminal,
-    ColorScheme,
-    Profiles,
-    Hotkeys,
-    Problems,
-    Language,
-}
+pub use crate::settings_index::Section;
 
-impl Section {
-    const ALL: [Section; 7] = [
-        Section::Appearance,
-        Section::Terminal,
-        Section::ColorScheme,
-        Section::Profiles,
-        Section::Hotkeys,
-        Section::Problems,
-        Section::Language,
-    ];
-    fn label(self) -> &'static str {
-        match self {
-            Section::Appearance => "Appearance",
-            Section::ColorScheme => "Color scheme",
-            Section::Profiles => "Profiles & connections",
-            Section::Hotkeys => "Hotkeys",
-            Section::Problems => "Problems",
-            Section::Terminal => "Terminal",
-            Section::Language => "Language",
-        }
-    }
-}
+/// Width at which the live preview column appears beside the section body.
+const PREVIEW_MIN_WIDTH: f32 = 1180.;
+const RAIL_WIDTH: f32 = 236.;
 
 #[derive(Clone, Debug)]
 pub enum SettingsEvent {
@@ -67,6 +43,8 @@ pub enum SettingsEvent {
     Changed(Config),
     Saved(PathBuf),
     SaveFailed(SaveFailure),
+    /// About → "Run first-run setup".
+    RunOnboarding,
 }
 
 /// Outcome of the last settings action in this workspace, not a disk freshness check.
@@ -107,13 +85,18 @@ pub struct SettingsView {
     settings_focus: FocusHandle,
     name_focus: FocusHandle,
     program_focus: FocusHandle,
+    search: Entry,
+    search_focus: FocusHandle,
+    search_selected: usize,
+    /// Row key jumped to from search, with a generation so the flash restarts.
+    highlight: Option<(String, u64)>,
+    highlight_gen: u64,
+    fonts: Option<Vec<String>>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 // Tabby-like dark chrome.
-#[allow(non_snake_case)]
-fn BG() -> u32 { crate::design::tk().c.surface }
 #[allow(non_snake_case)]
 fn PANEL() -> u32 { crate::design::tk().c.raised }
 #[allow(non_snake_case)]
@@ -156,8 +139,6 @@ impl<'a> ProfileRows<'a> {
 #[allow(non_snake_case)]
 fn DIM() -> u32 { crate::design::tk().c.text_muted }
 #[allow(non_snake_case)]
-fn WARN() -> u32 { crate::design::tk().c.warning }
-#[allow(non_snake_case)]
 fn ERR() -> u32 { crate::design::tk().c.danger }
 
 impl SettingsView {
@@ -181,6 +162,12 @@ impl SettingsView {
             settings_focus,
             name_focus: cx.focus_handle(),
             program_focus: cx.focus_handle(),
+            search: Entry::default(),
+            search_focus: cx.focus_handle(),
+            search_selected: 0,
+            highlight: None,
+            highlight_gen: 0,
+            fonts: None,
         }
     }
 
@@ -421,6 +408,111 @@ impl SettingsView {
         cx.notify();
     }
 
+    // ---------- search ----------
+
+    /// Settings owns the keyboard while a draft is open or the search field is focused.
+    pub(crate) fn owns_keys(&self, window: &Window) -> bool {
+        self.local_draft.is_some() || self.search_focus.is_focused(window)
+    }
+
+    pub(crate) fn on_owned_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_draft.is_some() {
+            self.on_local_key(ev, window, cx);
+        } else {
+            self.on_search_key(ev, window, cx);
+        }
+    }
+
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_draft.is_some() { return; }
+        self.search.select_all();
+        window.focus(&self.search_focus);
+        cx.notify();
+    }
+
+    fn query_active(&self) -> bool {
+        !self.search.presented().trim().is_empty()
+    }
+
+    fn hits(&self) -> Vec<settings_index::Hit> {
+        settings_index::search(&self.search.presented(), Locale::for_config(&self.config), purrminal_keymap::ACTIONS)
+    }
+
+    fn is_highlighted(&self, key: &str) -> bool {
+        self.highlight.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    fn jump_to(&mut self, section: Section, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(section, cx);
+        self.highlight_gen = self.highlight_gen.wrapping_add(1);
+        self.highlight = Some((key, self.highlight_gen));
+        self.search = Entry::default();
+        self.search_selected = 0;
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    fn on_search_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = normalize_key(&ev.keystroke.key);
+        let m = ev.keystroke.modifiers;
+        let plain = !m.control && !m.platform && !m.alt;
+        if self.search.composition.active() && plain {
+            return; // The platform owns the pending IME candidate.
+        }
+        if plain && defer_key_to_platform(
+            cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref(),
+        ) { return; }
+        cx.stop_propagation();
+        let before = self.search.text().to_owned();
+        if (m.control || m.platform) && !m.alt {
+            match key.as_str() {
+                "a" | "f" => self.search.select_all(),
+                "v" => if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    self.search.insert(&line);
+                },
+                "c" => if let Some(text) = self.search.copyable_selection() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                },
+                _ => {}
+            }
+        } else if !m.alt {
+            let hits = self.hits();
+            match key.as_str() {
+                "escape" => {
+                    if self.search.text().is_empty() {
+                        window.focus(&self.settings_focus);
+                    } else {
+                        self.search = Entry::default();
+                    }
+                }
+                "enter" => if let Some(hit) = hits.get(self.search_selected.min(hits.len().saturating_sub(1))).cloned() {
+                    return self.jump_to(hit.section, hit.key, window, cx);
+                },
+                "up" => self.search_selected = self.search_selected.saturating_sub(1),
+                "down" => self.search_selected = (self.search_selected + 1).min(hits.len().saturating_sub(1)),
+                "left" | "right" | "home" | "end" => self.search.move_to(&key, m.shift),
+                "backspace" | "delete" => { self.search.delete(key == "delete"); }
+                "tab" => {}
+                _ => if let Some(text) = ev.keystroke.key_char.as_deref() && !text.is_empty() {
+                    self.search.insert(text);
+                }
+            }
+        }
+        if self.search.text() != before {
+            self.search_selected = 0;
+        }
+        cx.notify();
+    }
+
+    /// Detected monospace families, read once per Settings view.
+    fn mono_fonts(&mut self, window: &Window) -> Vec<String> {
+        if self.fonts.is_none() {
+            self.fonts = Some(design::preview::mono_font_names(window.text_system().all_font_names()));
+        }
+        self.fonts.clone().unwrap_or_default()
+    }
+
     // ---------- small widgets ----------
 
     fn button(
@@ -442,39 +534,124 @@ impl SettingsView {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        let c = tk().c;
         div()
             .id(id.into())
-            .px_2()
-            .py_1()
-            .rounded_sm()
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .px(px(12.))
+            .bg(rgb(if active { c.accent_wash } else { c.sunken }))
             .border_1()
-            .border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
-            .bg(rgb(if active { crate::design::tk().c.accent_wash } else { ROW() }))
-            .text_color(rgb(TEXT()))
+            .border_color(rgb(if active { c.accent } else { c.line_strong }))
+            .text_color(rgb(c.text))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(crate::design::tk().c.pressed)))
-            .child(self.tr(label))
+            .hover(move |s| s.bg(rgb(c.hover)).border_color(rgb(c.accent)))
+            .active(move |s| s.bg(rgb(c.pressed)))
+            .child(dc::text_style(div(), typ::SMALL).child(self.tr(label).to_owned()))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
     }
 
-    fn row(&self, label: &'static str, hint: &'static str, control: impl IntoElement) -> Div {
+    /// A settings row: label and hint on the left, a control on the right.
+    /// Rows jumped to from search carry an accent bar that fades in.
+    fn row(&self, key: &str, label: &str, hint: &str, control: impl IntoElement) -> Stateful<Div> {
+        let c = tk().c;
+        let highlight = self.highlight.as_ref().filter(|(k, _)| k == key).map(|(_, g)| *g);
         div()
+            .id(SharedString::from(format!("row-{key}")))
+            .relative()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .px_4()
-            .py_2()
-            .bg(rgb(PANEL()))
-            .rounded_md()
+            .px(px(16.))
+            .py(px(10.))
+            .min_h(px(54.))
+            .when(highlight.is_some(), |d| d.bg(rgb(c.accent_wash)))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_color(rgb(TEXT())).child(self.tr(label)))
-                    .child(div().text_xs().text_color(rgb(DIM())).child(self.tr(hint))),
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(self.tr(label).to_owned()))
+                    .when(!hint.is_empty(), |d| d.child(dc::text_style(div(), typ::SMALL)
+                        .whitespace_normal().text_color(rgb(c.text_muted)).child(self.tr(hint).to_owned()))),
             )
-            .child(control)
+            .child(div().flex_shrink_0().child(control))
+            .when_some(highlight, |d, generation| d.child(dc::animated(
+                div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(rgb(c.accent)),
+                ElementId::NamedInteger("row-flash".into(), generation),
+                Animation::new(Duration::from_millis(900)),
+                1.,
+                |el, t| el.opacity(0.25 + 0.75 * design::tokens::easing::enter(t)),
+            )))
+    }
+
+    /// A row whose control sits below the label (pickers, previews).
+    fn row_block(&self, key: &str, label: &str, hint: &str, content: impl IntoElement) -> Stateful<Div> {
+        let mut row = self.row(key, label, hint, div());
+        row.style().align_items = Some(AlignItems::Stretch);
+        row.flex_col().gap(px(10.)).child(content)
+    }
+
+    /// A titled group of rows inside one chamfered panel.
+    fn group(&self, index: &str, title: &str, meta: impl Into<SharedString>, rows: Vec<AnyElement>) -> Div {
+        let c = tk().c;
+        let mut body = dc::panel(Cuts::diagonal(cut::MD), c.raised, c.surface, elevation::FLAT)
+            .flex()
+            .flex_col()
+            .min_w_0();
+        for (i, r) in rows.into_iter().enumerate() {
+            body = body.child(div().min_w_0().when(i > 0, |d| d.border_t_1().border_color(rgb(c.line))).child(r));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .min_w_0()
+            .child(dc::section_header(index.to_owned(), self.tr(title), meta))
+            .child(body)
+    }
+
+    fn segmented<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &str,
+        current: T,
+        options: &[(T, &'static str)],
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Config, T) + Clone + 'static,
+    ) -> Div {
+        let c = tk().c;
+        let mut d = div().flex().flex_row().flex_wrap().p(px(2.)).gap(px(2.)).bg(rgb(c.sunken))
+            .border_1().border_color(rgb(c.line));
+        for (i, (v, label)) in options.iter().enumerate() {
+            let v = *v;
+            let set = set.clone();
+            let on = v == current;
+            d = d.child(
+                div()
+                    .id(SharedString::from(format!("{id}-{i}")))
+                    .relative()
+                    .h(px(24.))
+                    .px(px(11.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(on, |s| s.bg(rgb(c.raised)).text_color(rgb(c.text)))
+                    .when(!on, |s| s.text_color(rgb(c.text_muted)).hover(move |s| s.bg(rgb(c.hover)).text_color(rgb(c.text))))
+                    .child(dc::text_style(div(), typ::SMALL).child(self.tr(label).to_owned()))
+                    .when(on, |s| s.child(div().absolute().left(px(6.)).right(px(6.)).bottom_0().h(px(2.)).bg(rgb(c.accent))))
+                    .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                        if v != current { t.edit(cx, |c| set(c, v)); }
+                    })),
+            );
+        }
+        d
     }
 
     fn stepper_row(
@@ -485,15 +662,32 @@ impl SettingsView {
         cx: &mut Context<Self>,
         dec: impl Fn(&mut Config) + 'static,
         inc: impl Fn(&mut Config) + 'static,
-    ) -> Div {
-        let buttons = div()
+    ) -> Stateful<Div> {
+        let c = tk().c;
+        let step = move |sid: String, glyph: &'static str| div()
+            .id(SharedString::from(sid))
+            .w(px(28.))
+            .h(px(26.))
             .flex()
             .items_center()
-            .gap_2()
-            .child(self.button(SharedString::from(format!("{id}-dec")), "−", false, cx, move |t, cx| t.edit(cx, &dec)))
-            .child(div().min_w(px(64.)).text_color(rgb(TEXT())).flex().justify_center().child(value))
-            .child(self.button(SharedString::from(format!("{id}-inc")), "+", false, cx, move |t, cx| t.edit(cx, &inc)));
-        self.row(label, hint, buttons)
+            .justify_center()
+            .text_color(rgb(c.text_muted))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(c.hover)).text_color(rgb(c.accent)))
+            .active(move |s| s.bg(rgb(c.pressed)))
+            .child(glyph);
+        let control = div()
+            .flex()
+            .items_center()
+            .bg(rgb(c.sunken))
+            .border_1()
+            .border_color(rgb(c.line))
+            .child(step(format!("{id}-dec"), "−").on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.edit(cx, &dec))))
+            .child(div().w(px(64.)).h(px(26.)).flex().items_center().justify_center()
+                .border_l_1().border_r_1().border_color(rgb(c.line))
+                .font_family(typ::MONO_FONT).text_color(rgb(c.text)).child(value))
+            .child(step(format!("{id}-inc"), "+").on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.edit(cx, &inc))));
+        self.row(id, label, hint, control)
     }
 
     fn choice_row<T: Copy + PartialEq + 'static>(
@@ -504,92 +698,199 @@ impl SettingsView {
         options: &[(T, &'static str)],
         cx: &mut Context<Self>,
         set: impl Fn(&mut Config, T) + Clone + 'static,
-    ) -> Div {
-        let mut d = div().flex().gap_1();
-        for (i, (v, label)) in options.iter().enumerate() {
-            let v = *v;
-            let set = set.clone();
-            d = d.child(self.button(
-                SharedString::from(format!("{id}-{i}")),
-                *label,
-                v == current,
-                cx,
-                move |t, cx| { if v != current { t.edit(cx, |c| set(c, v)); } },
-            ));
-        }
-        self.row(label, hint, d)
+    ) -> Stateful<Div> {
+        let control = self.segmented(id, current, options, cx, set);
+        self.row(id, label, hint, control)
     }
 
     fn swatches(scheme: &purrminal_themes::ColorScheme, size: f32) -> Div {
         let mut d = div().flex().gap(px(2.));
         for c in scheme.colors.iter() {
-            d = d.child(div().w(px(size)).h(px(size)).rounded_sm().bg(rgb(c.to_u32())));
+            d = d.child(div().w(px(size)).h(px(size)).bg(rgb(c.to_u32())));
         }
         d
     }
 
+    fn theme_picker(&self, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        let current = design::theme();
+        let mut row = div().flex().flex_row().flex_wrap().gap(px(10.));
+        for t in UiTheme::ALL {
+            let tc = t.tokens().c;
+            let on = t == current;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("ui-theme-{}", t.name().to_lowercase())))
+                    .relative()
+                    .w(px(132.))
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if on { c.accent } else { c.line }))
+                    .hover(move |s| s.border_color(rgb(if on { c.accent } else { c.line_strong })))
+                    .child(
+                        div().h(px(58.)).bg(rgb(tc.canvas)).p(px(6.)).flex().flex_col().gap(px(4.))
+                            .child(div().h(px(9.)).w_full().bg(rgb(tc.chrome)).flex()
+                                .child(div().w(px(24.)).h_full().bg(rgb(tc.accent))))
+                            .child(div().flex().flex_1().gap(px(4.))
+                                .child(div().w(px(34.)).h_full().bg(rgb(tc.surface)).border_1().border_color(rgb(tc.line)))
+                                .child(div().flex_1().h_full().bg(rgb(tc.raised)).border_1().border_color(rgb(tc.line))
+                                    .p(px(4.)).flex().flex_col().gap(px(3.))
+                                    .child(div().w(px(30.)).h(px(3.)).bg(rgb(tc.text)))
+                                    .child(div().w(px(18.)).h(px(3.)).bg(rgb(tc.signal)))
+                                    .child(div().w(px(24.)).h(px(3.)).bg(rgb(tc.text_faint))))),
+                    )
+                    .child(
+                        div().px(px(8.)).py(px(5.)).bg(rgb(if on { c.accent_wash } else { c.sunken }))
+                            .flex().items_center().justify_between()
+                            .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text)).child(t.name()))
+                            .child(dc::text_style(div(), typ::MICRO)
+                                .text_color(rgb(if on { c.accent } else { c.text_faint })).child(t.code())),
+                    )
+                    .when(on, |d| d.child(div().absolute().top(px(4.)).right(px(4.)).child(dc::badge("ON", dc::Tone::Accent))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let name = t.name().to_lowercase();
+                        if this.config.appearance.ui_theme.as_deref() != Some(name.as_str()) || design::theme() != t {
+                            this.edit(cx, move |c| c.appearance.ui_theme = Some(name));
+                        }
+                    })),
+            );
+        }
+        row
+    }
+
+    fn font_picker(&self, fonts: &[String], cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        let current = self.config.appearance.font.clone();
+        let mut list: Vec<String> = Vec::new();
+        if !fonts.iter().any(|f| f.eq_ignore_ascii_case(&current)) {
+            list.push(current.clone());
+        }
+        list.extend(fonts.iter().cloned());
+        let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
+        for (i, name) in list.into_iter().enumerate() {
+            let on = name.eq_ignore_ascii_case(&current);
+            let pick = name.clone();
+            row = row.child(
+                div()
+                    .id(("font-choice", i))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .bg(rgb(if on { c.accent_wash } else { c.sunken }))
+                    .border_1()
+                    .border_color(rgb(if on { c.accent } else { c.line }))
+                    .hover(move |s| s.border_color(rgb(c.accent)))
+                    .child(div().font_family(SharedString::from(name.clone())).text_size(px(13.))
+                        .text_color(rgb(c.text)).child(name.clone()))
+                    .child(div().font_family(SharedString::from(name.clone())).text_size(px(11.))
+                        .text_color(rgb(if on { c.accent } else { c.text_faint })).child("0O1l{}"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.config.appearance.font.eq_ignore_ascii_case(&pick) {
+                            let pick = pick.clone();
+                            this.edit(cx, move |c| c.appearance.font = pick);
+                        }
+                    })),
+            );
+        }
+        row
+    }
+
+    fn inline_preview(&self) -> Div {
+        let a = &self.config.appearance;
+        let scheme = self.config.color_scheme_for(None, a.terminal_palette_uses_dark_slot());
+        div().flex().flex_col().gap(px(10.))
+            .child(design::preview::window_mock(a, &scheme, 150.))
+            .child(design::preview::mock_caption(a, &scheme))
+    }
+
     // ---------- sections ----------
 
-    fn appearance(&self, cx: &mut Context<Self>) -> Div {
-        let a = &self.config.appearance;
+    fn appearance(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let fonts = self.mono_fonts(window);
+        let a = self.config.appearance.clone();
+        let theme = design::theme();
+        let motion_hint = if !a.reduced_motion && !design::motion_enabled() {
+            "Off here, but the desktop or PURRMINAL_REDUCE_MOTION already reduces motion."
+        } else {
+            "Make every animation an instant change"
+        };
+        let narrow_preview = window.viewport_size().width < px(PREVIEW_MIN_WIDTH);
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(self.stepper_row(
-                ("Font size", "Terminal font size in points"),
-                "font-size",
-                a.effective_font_size().to_string(),
-                cx,
-                |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
-                |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
-            ))
-            .child(self.row("Font", "Set in config.toml (free text)", div().text_color(rgb(TEXT())).child(a.font.clone())))
-            .child(self.stepper_row(
-                ("Window opacity", "Background opacity, 0.3 – 1.0"),
-                "opacity",
-                format!("{:.0}%", a.opacity * 100.0),
-                cx,
-                |c| c.appearance.opacity = ((c.appearance.opacity - 0.05).max(0.3) * 100.0).round() / 100.0,
-                |c| c.appearance.opacity = ((c.appearance.opacity + 0.05).min(1.0) * 100.0).round() / 100.0,
-            ))
-            .child(self.choice_row(
-                ("Cursor", "Cursor shape"),
-                "cursor",
-                a.cursor,
-                &[(CursorShape::Block, "Block"), (CursorShape::Beam, "Beam"), (CursorShape::Underline, "Underline")],
-                cx,
-                |c, v| c.appearance.cursor = v,
-            ))
-            .child(self.choice_row(
-                ("Blinking cursor", ""),
-                "blink", a.cursor_blink, &[(true, "On"), (false, "Off")], cx,
-                |c, v| c.appearance.cursor_blink = v,
-            ))
-            .child(self.choice_row(
-                ("Cursor motion", "Fade the blink, or glide between cells"),
-                "cursor-motion", a.cursor_motion,
-                &[(CursorMotion::Off, "Off"), (CursorMotion::Smooth, "Smooth"), (CursorMotion::Glide, "Glide")], cx,
-                |c, v| c.appearance.cursor_motion = v,
-            ))
-            .child(self.choice_row(
-                ("Reduce motion", "Make every animation an instant change"),
-                "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
-                |c, v| c.appearance.reduced_motion = v,
-            ))
-            .child(self.choice_row(
-                ("Tabs location", "Where the tab bar is shown"),
-                "tabs",
-                a.tabs_location,
-                &[
-                    (TabsLocation::Top, "Top"),
-                    (TabsLocation::Bottom, "Bottom"),
-                    (TabsLocation::Left, "Left"),
-                    (TabsLocation::Right, "Right"),
-                ],
-                cx,
-                |c, v| c.appearance.tabs_location = v,
-            ))
+            .gap(px(22.))
+            .when(narrow_preview, |d| d.child(self.group("LV", "Live preview", "AUTO", vec![
+                div().p(px(14.)).child(self.inline_preview()).into_any_element(),
+            ])))
+            .child(self.group("A", "Interface", format!("{} · {}", theme.code(), theme.name().to_uppercase()), vec![
+                self.row_block("ui-theme", "Interface theme", "Chrome colors for panels, tabs and the status bar",
+                    self.theme_picker(cx)).into_any_element(),
+                self.choice_row(
+                    ("Tabs location", "Where the tab bar is shown"),
+                    "tabs",
+                    a.tabs_location,
+                    &[
+                        (TabsLocation::Top, "Top"),
+                        (TabsLocation::Bottom, "Bottom"),
+                        (TabsLocation::Left, "Left"),
+                        (TabsLocation::Right, "Right"),
+                    ],
+                    cx,
+                    |c, v| c.appearance.tabs_location = v,
+                ).into_any_element(),
+            ]))
+            .child(self.group("B", "Typography", format!("{} · {}PT", a.font.to_uppercase(), a.effective_font_size()), vec![
+                self.row_block("font", "Font", "Monospace family used by terminals", self.font_picker(&fonts, cx)).into_any_element(),
+                self.stepper_row(
+                    ("Font size", "Terminal font size in points"),
+                    "font-size",
+                    a.effective_font_size().to_string(),
+                    cx,
+                    |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
+                    |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
+                ).into_any_element(),
+            ]))
+            .child(self.group("C", "Window & cursor", format!("{:.0}% · {:?}", a.opacity * 100.0, a.cursor).to_uppercase(), vec![
+                self.stepper_row(
+                    ("Window opacity", "Background opacity, 0.3 – 1.0"),
+                    "opacity",
+                    format!("{:.0}%", a.opacity * 100.0),
+                    cx,
+                    |c| c.appearance.opacity = ((c.appearance.opacity - 0.05).max(0.3) * 100.0).round() / 100.0,
+                    |c| c.appearance.opacity = ((c.appearance.opacity + 0.05).min(1.0) * 100.0).round() / 100.0,
+                ).into_any_element(),
+                self.choice_row(
+                    ("Cursor", "Cursor shape"),
+                    "cursor",
+                    a.cursor,
+                    &[(CursorShape::Block, "Block"), (CursorShape::Beam, "Beam"), (CursorShape::Underline, "Underline")],
+                    cx,
+                    |c, v| c.appearance.cursor = v,
+                ).into_any_element(),
+                self.choice_row(
+                    ("Blinking cursor", "Blink the cursor while focused"),
+                    "blink", a.cursor_blink, &[(true, "On"), (false, "Off")], cx,
+                    |c, v| c.appearance.cursor_blink = v,
+                ).into_any_element(),
+            ]))
+            .child(self.group("D", "Motion", if design::motion_enabled() { "LIVE" } else { "REDUCED" }, vec![
+                self.choice_row(
+                    ("Cursor motion", "Fade the blink, or glide between cells"),
+                    "cursor-motion", a.cursor_motion,
+                    &[(CursorMotion::Off, "Off"), (CursorMotion::Smooth, "Smooth"), (CursorMotion::Glide, "Glide")], cx,
+                    |c, v| c.appearance.cursor_motion = v,
+                ).into_any_element(),
+                self.choice_row(
+                    ("Reduce motion", motion_hint),
+                    "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
+                    |c, v| c.appearance.reduced_motion = v,
+                ).into_any_element(),
+            ]))
     }
 
     fn language(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
@@ -598,9 +899,10 @@ impl SettingsView {
         } else {
             "Applies immediately. Save changes to keep this language after restart."
         };
-        self.choice_row(
+        let locale = Locale::for_config(&self.config);
+        let row = self.choice_row(
             ("Interface language", hint),
-            "interface-language", Locale::for_config(&self.config),
+            "interface-language", locale,
             &[(Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文")], cx,
             |config, locale| config.appearance.language = Some(locale.tag().into()),
         ).when(narrow, |mut row| {
@@ -608,51 +910,59 @@ impl SettingsView {
             // language buttons past the right edge of Settings.
             row.style().align_items = Some(AlignItems::Stretch);
             row.flex_col().gap_2().whitespace_normal()
-        })
+        });
+        div().flex().flex_col().gap(px(22.))
+            .child(self.group("A", "Interface", locale.tag().to_uppercase(), vec![row.into_any_element()]))
     }
 
     fn terminal(&self, cx: &mut Context<Self>) -> Div {
-        let t = &self.config.terminal;
+        let c = tk().c;
+        let t = self.config.terminal.clone();
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(self.choice_row(
-                ("Multiline paste", "Pasting multiple lines may run commands in the focused pane."),
-                "multiline-paste",
-                t.warn_on_multiline_paste,
-                &[(true, "Ask first"), (false, "Paste directly")],
-                cx,
-                |c, v| c.terminal.warn_on_multiline_paste = v,
-            ))
-            .child(
-                div().px_4().pb_2().text_xs().text_color(rgb(DIM()))
-                    .child(self.tr("Takes effect now. Choose Save changes to keep it after restart.")),
-            )
-            .child(self.choice_row(
-                ("Bell", "Terminal bell"),
-                "bell",
-                t.bell,
-                &[(Bell::Off, "Off"), (Bell::Visual, "Visual"), (Bell::Audible, "Audible")],
-                cx,
-                |c, v| c.terminal.bell = v,
-            ))
-            .child(self.choice_row(
-                ("Copy on select", ""),
-                "cos", t.copy_on_select, &[(true, "On"), (false, "Off")], cx,
-                |c, v| c.terminal.copy_on_select = v,
-            ))
-            .child(self.stepper_row(
-                ("Scrollback", "Lines kept per new terminal"),
-                "scrollback",
-                t.effective_scrollback_lines().to_string(),
-                cx,
-                |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, -5_000),
-                |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, 5_000),
-            ))
+            .gap(px(22.))
+            .child(self.group("A", "Input", if t.warn_on_multiline_paste { "GUARDED" } else { "DIRECT" }, vec![
+                self.choice_row(
+                    ("Multiline paste", "Pasting multiple lines may run commands in the focused pane."),
+                    "multiline-paste",
+                    t.warn_on_multiline_paste,
+                    &[(true, "Ask first"), (false, "Paste directly")],
+                    cx,
+                    |c, v| c.terminal.warn_on_multiline_paste = v,
+                ).into_any_element(),
+                self.choice_row(
+                    ("Copy on select", "Copy the selection to the clipboard on release"),
+                    "cos", t.copy_on_select, &[(true, "On"), (false, "Off")], cx,
+                    |c, v| c.terminal.copy_on_select = v,
+                ).into_any_element(),
+                div().px(px(16.)).py(px(8.)).bg(rgb(c.sunken)).child(dc::text_style(div(), typ::SMALL)
+                    .text_color(rgb(c.text_muted))
+                    .child(self.tr("Takes effect now. Choose Save changes to keep it after restart.").to_owned()))
+                    .into_any_element(),
+            ]))
+            .child(self.group("B", "Output", format!("{} LINES", t.effective_scrollback_lines()), vec![
+                self.choice_row(
+                    ("Bell", "Terminal bell"),
+                    "bell",
+                    t.bell,
+                    &[(Bell::Off, "Off"), (Bell::Visual, "Visual"), (Bell::Audible, "Audible")],
+                    cx,
+                    |c, v| c.terminal.bell = v,
+                ).into_any_element(),
+                self.stepper_row(
+                    ("Scrollback", "Lines kept per new terminal"),
+                    "scrollback",
+                    t.effective_scrollback_lines().to_string(),
+                    cx,
+                    |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, -5_000),
+                    |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, 5_000),
+                ).into_any_element(),
+            ]))
     }
 
-    fn color_schemes(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn color_schemes(&self, narrow: bool, wide: bool, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
         let a = &self.config.appearance;
         let hint = if a.color_scheme_mode == ColorSchemeMode::Auto {
             "Uses the Dark scheme. System appearance is not tracked."
@@ -661,7 +971,6 @@ impl SettingsView {
         };
         let dark = a.terminal_palette_uses_dark_slot();
         let current = if dark { a.color_scheme.clone() } else { a.light_color_scheme.clone() };
-        let preview = self.config.color_scheme_for(None, dark);
 
         let mut all: Vec<purrminal_themes::ColorScheme> = a
             .custom_color_schemes
@@ -669,35 +978,39 @@ impl SettingsView {
             .filter_map(|c| c.to_scheme().ok())
             .collect();
         all.extend(purrminal_themes::builtin_schemes().iter().cloned());
+        let total = all.len();
 
-        let mut list = div()
+        let mut grid = div()
             .id("scheme-list")
             .flex()
-            .flex_col()
-            .gap_1()
-            .flex_1()
-            .when(narrow, |list| list.min_h_0())
-            .overflow_y_scroll()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.))
+            .p(px(14.))
             .track_scroll(&self.scheme_scroll);
         for (i, s) in all.into_iter().enumerate() {
             let selected = s.name.eq_ignore_ascii_case(&current);
             let name = s.name.clone();
-            list = list.child(
+            grid = grid.child(
                 div()
                     .id(("scheme", i))
+                    .relative()
+                    .w(px(if narrow { 180. } else { 200. }))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
                     .bg(rgb(s.background.to_u32()))
                     .border_1()
-                    .border_color(rgb(if selected { ACCENT() } else { s.background.to_u32() }))
+                    .border_color(rgb(if selected { c.accent } else { c.line }))
                     .cursor_pointer()
-                    .when(narrow, |row| row.flex_wrap().gap_1())
-                    .child(div().text_color(rgb(s.foreground.to_u32())).child(s.name.clone()))
-                    .child(Self::swatches(&s, 10.0).when(narrow, |strip| strip.flex_shrink_0()))
+                    .hover(move |d| d.border_color(rgb(c.accent)))
+                    .child(div().flex().items_center().justify_between().gap_2()
+                        .child(div().truncate().text_color(rgb(s.foreground.to_u32())).child(s.name.clone()))
+                        .when(selected, |d| d.child(dc::badge_on("ON", dc::Tone::Accent, s.background.to_u32()))))
+                    .child(Self::swatches(&s, 9.0).flex_wrap())
+                    .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(rgb(c.accent))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let name = name.clone();
                         this.edit(cx, move |c| {
@@ -711,56 +1024,31 @@ impl SettingsView {
             );
         }
 
-        let sample = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(preview.background.to_u32()))
-            .text_color(rgb(preview.foreground.to_u32()))
-            .font_family("Liberation Mono")
-            .child(
-                div()
-                    .flex()
-                    .when(narrow, |line| line.flex_wrap())
-                    .child(div().text_color(rgb(preview.colors[2].to_u32())).child("user@host"))
-                    .child(":")
-                    .child(div().text_color(rgb(preview.colors[4].to_u32())).child("~/projects"))
-                    .child("$ ls --color")
-                    .child(div().w(px(8.)).h(px(16.)).ml_1().bg(rgb(preview.cursor.to_u32()))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .when(narrow, |line| line.flex_wrap().gap_1())
-                    .child(div().text_color(rgb(preview.colors[4].to_u32())).child("src/"))
-                    .child(div().text_color(rgb(preview.colors[2].to_u32())).child("build.sh*"))
-                    .child(div().text_color(rgb(preview.colors[6].to_u32())).child("link@"))
-                    .child(div().text_color(rgb(preview.colors[1].to_u32())).child("error.log"))
-                    .child(div().text_color(rgb(preview.colors[3].to_u32())).child("notes.md")),
-            )
-            .child(Self::swatches(&preview, 18.0).when(narrow, |strip| strip.flex_wrap()));
-
+        let mode = self.choice_row(
+            ("Mode", hint),
+            "mode",
+            a.color_scheme_mode,
+            &[(ColorSchemeMode::Dark, "Dark"), (ColorSchemeMode::Light, "Light"), (ColorSchemeMode::Auto, "Auto")],
+            cx,
+            |c, v| c.appearance.color_scheme_mode = v,
+        ).when(narrow, |mut row| {
+            row.style().align_items = Some(AlignItems::Stretch);
+            row.flex_col().gap_2().whitespace_normal()
+        });
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .size_full()
-            .child(self.choice_row(
-                ("Mode", hint),
-                "mode",
-                a.color_scheme_mode,
-                &[(ColorSchemeMode::Dark, "Dark"), (ColorSchemeMode::Light, "Light"), (ColorSchemeMode::Auto, "Auto")],
-                cx,
-                |c, v| c.appearance.color_scheme_mode = v,
-            ).when(narrow, |mut row| {
-                row.style().align_items = Some(AlignItems::Stretch);
-                row.flex_col().gap_2().whitespace_normal()
-            }))
-            .child(sample)
-            .child(list)
+            .gap(px(22.))
+            .child(self.group("A", "Mode", if dark { "DARK SLOT" } else { "LIGHT SLOT" }, vec![mode.into_any_element()]))
+            .when(!wide, |d| d.child(self.group("LV", "Live preview", current.to_uppercase(), vec![
+                div().p(px(14.)).child(self.inline_preview()).into_any_element(),
+            ])))
+            .child(self.group("B", "Terminal scheme", format!("{total} SCHEMES"), vec![
+                self.row("scheme", "Terminal scheme", "Pick the ANSI palette for terminals",
+                    dc::text_style(div(), typ::SMALL).font_family(typ::MONO_FONT).text_color(rgb(c.accent)).child(current.clone()))
+                    .into_any_element(),
+                grid.into_any_element(),
+            ]))
     }
 
     fn describe(p: &Profile, locale: Locale) -> String {
@@ -911,19 +1199,33 @@ impl SettingsView {
         groups
     }
 
-    fn profiles(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn kind_tone(kind: &ProfileKind) -> dc::Tone {
+        match kind {
+            ProfileKind::Local(_) => dc::Tone::Accent,
+            ProfileKind::Ssh(_) => dc::Tone::Success,
+            ProfileKind::Serial(_) => dc::Tone::Warning,
+            ProfileKind::Telnet(_) => dc::Tone::Info,
+        }
+    }
+
+    fn profiles(&self, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
         let writable = self.file.save_blocker().is_none();
         let locale = Locale::for_config(&self.config);
-        let mut out = div().id("profiles").flex().flex_col().gap_2().size_full().min_w_0().overflow_y_scroll()
-            .when(writable, |p| p.child(div().flex().child(self.action_button(
-                "add-local-profile", "Add local profile", false, cx,
-                |view, window, cx| view.open_local_draft(None, window, cx),
-            ))))
-            .child(self.import_preview_panel(cx));
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if writable {
+            actions.push(self.row("add-local-profile", "Add local profile",
+                "A local terminal only. Nothing runs until you open the profile.",
+                self.action_button("add-local-profile", "Add local profile", false, cx,
+                    |view, window, cx| view.open_local_draft(None, window, cx))).into_any_element());
+        }
+        actions.push(div().p(px(14.)).child(self.import_preview_panel(cx)).into_any_element());
+        let mut out = div().flex().flex_col().gap(px(22.)).min_w_0()
+            .child(self.group("A", "Actions", format!("{} PROFILES", self.config.profiles.len()), actions));
         let default_id = self.config.default_profile().id;
         let mut idx = 0usize;
         let mut rows = ProfileRows::new(&self.config.profiles);
-        for (gid, heading, missing) in Self::profile_groups(&self.config, locale) {
+        for (n, (gid, heading, missing)) in Self::profile_groups(&self.config, locale).into_iter().enumerate() {
             let ps = rows.take_group(gid);
             if ps.is_empty() {
                 continue;
@@ -933,8 +1235,8 @@ impl SettingsView {
             } else {
                 heading
             };
-            out = out.child(div().mt_2().text_xs()
-                .text_color(rgb(if missing { WARN() } else { DIM() })).child(heading));
+            let meta = if missing { "MISSING".to_owned() } else { format!("{} ×", ps.len()) };
+            let mut items: Vec<AnyElement> = Vec::new();
             for p in ps {
                 idx += 1;
                 let conflicting_id = rows.conflicting(&p.id);
@@ -943,56 +1245,41 @@ impl SettingsView {
                 let id = p.id.clone();
                 let rename_id = id.clone();
                 let can_rename = writable && !conflicting_id && matches!(p.kind, ProfileKind::Local(_));
+                let tone = Self::kind_tone(&p.kind);
                 let badge = p.type_name().to_uppercase();
-                out = out.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_2()
-                        .bg(rgb(PANEL()))
-                        .rounded_md()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .bg(rgb(match p.kind {
-                                            ProfileKind::Ssh(_) => 0x2d5d3a,
-                                            ProfileKind::Serial(_) => 0x5d4a2d,
-                                            ProfileKind::Telnet(_) => 0x4a2d5d,
-                                            ProfileKind::Local(_) => 0x2d3f5d,
-                                        }))
-                                        .text_color(rgb(TEXT()))
-                                        .child(badge),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(div().text_color(rgb(TEXT())).child(p.name.clone()))
-                                        .child(div().text_xs().text_color(rgb(DIM())).child(Self::describe(p, locale)))
-                                        .when(is_fallback, |detail| detail.child(div().text_xs()
-                                            .text_color(rgb(WARN())).child(self.tr("Current fallback")))),
-                                ),
-                        )
-                        .child(div().flex().gap_2().flex_shrink_0()
-                            .when(can_rename, |controls| controls.child(self.action_button(
-                                ("rename-local", idx), "Rename", false, cx,
-                                move |view, window, cx| view.open_local_draft(Some(&rename_id), window, cx),
-                            )))
-                            .child(if conflicting_id {
-                            div().id(("duplicate", idx)).px_2().py_1().text_color(rgb(WARN()))
-                                .child(self.tr("Duplicate ID"))
+                let item = div()
+                    .id(("profile-row", idx))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .hover(move |d| d.bg(rgb(c.hover)))
+                    .child(
+                        div().flex().flex_1().items_center().gap_3().min_w_0()
+                            .child(div().w(px(60.)).flex_shrink_0().flex().child(dc::badge_on(badge, tone, c.raised)))
+                            .child(div().flex().flex_col().flex_1().min_w_0()
+                                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(p.name.clone()))
+                                .child(dc::text_style(div(), typ::SMALL).overflow_hidden().whitespace_nowrap().font_family(typ::MONO_FONT)
+                                    .text_color(rgb(c.text_muted)).child(Self::describe(p, locale)))
+                                .when(is_fallback, |detail| detail.child(dc::text_style(div(), typ::SMALL)
+                                    .text_color(rgb(c.warning)).child(self.tr("Current fallback").to_owned())))),
+                    )
+                    .child(div().flex().items_center().gap_2().flex_shrink_0()
+                        .when(can_rename, |controls| controls.child(self.action_button(
+                            ("rename-local", idx), "Rename", false, cx,
+                            move |view, window, cx| view.open_local_draft(Some(&rename_id), window, cx),
+                        )))
+                        .child(if conflicting_id {
+                            div().id(("duplicate", idx)).px_2().py_1().text_color(rgb(c.danger))
+                                .child(self.tr("Duplicate ID").to_owned())
                         } else if is_default {
-                            div().id(("default-status", idx)).px_2().py_1().text_color(rgb(DIM()))
-                                .child(self.tr("Default profile"))
+                            div().id(("default-status", idx)).flex().items_center().gap(px(6.)).px_2().py_1()
+                                .text_color(rgb(c.accent))
+                                .child(div().w(px(6.)).h(px(6.)).bg(rgb(c.accent)))
+                                .child(self.tr("Default profile").to_owned())
                         } else {
                             self.button(
                                 ("default", idx), "Set default", false, cx,
@@ -1005,17 +1292,28 @@ impl SettingsView {
                                     }
                                 },
                             )
-                        })),
-                );
+                        }))
+                    .when(is_default, |d| d.child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(2.)).bg(rgb(c.accent))));
+                items.push(item.into_any_element());
             }
+            let index = format!("G{}", n + 1);
+            let group = self.group(&index, &heading, meta, items);
+            out = out.child(if missing {
+                group.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.warning))
+                    .child(self.tr("This group is not declared in the configuration.").to_owned()))
+            } else {
+                group
+            });
         }
         out
     }
 
-    fn hotkeys(&self) -> Stateful<Div> {
+    fn hotkeys(&self) -> Div {
+        let c = tk().c;
         let km = self.config.keymap(purrminal_keymap::Platform::current());
         let conflicts = km.conflicts();
-        let mut out = div().id("hotkeys").flex().flex_col().gap_1().size_full().overflow_y_scroll();
+        let custom = purrminal_keymap::ACTIONS.iter().filter(|(id, _)| self.config.hotkeys.contains_key(*id)).count();
+        let mut rows: Vec<AnyElement> = Vec::new();
         for (id, desc) in purrminal_keymap::ACTIONS.iter() {
             let seqs = km.get(id);
             let overridden = self.config.hotkeys.contains_key(*id);
@@ -1023,78 +1321,404 @@ impl SettingsView {
                 purrminal_keymap::Conflict::Duplicate { actions, .. } => actions.iter().any(|a| a == id),
                 purrminal_keymap::Conflict::Prefix { prefix_action, longer_action, .. } => prefix_action == id || longer_action == id,
             });
-            let mut keys = div().flex().gap_1();
+            let mut keys = div().flex().flex_wrap().justify_end().gap_1();
             if seqs.is_empty() {
-                keys = keys.child(div().text_xs().text_color(rgb(DIM())).child("—"));
+                keys = keys.child(div().text_xs().text_color(rgb(c.text_faint)).child("—"));
             }
             for s in seqs {
-                keys = keys.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(if conflicted { ERR() } else { crate::design::tk().c.line_strong }))
-                        .bg(rgb(ROW()))
-                        .text_xs()
-                        .text_color(rgb(TEXT()))
-                        .child(s.to_string()),
-                );
+                keys = keys.child(dc::kbd(s.to_string()).when(conflicted, |k| k.border_color(rgb(c.danger)).text_color(rgb(c.danger))));
             }
-            out = out.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(PANEL()))
-                    .rounded_sm()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().text_color(rgb(TEXT())).child(self.tr(desc)))
-                            .when(overridden, |d| d.child(div().text_xs().text_color(rgb(ACCENT())).child(self.tr("custom")))),
-                    )
-                    .child(keys),
-            );
+            let label = div().flex().items_center().gap_2()
+                .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(id.to_uppercase()))
+                .when(overridden, |d| d.child(dc::badge(self.tr("custom"), dc::Tone::Accent)))
+                .when(conflicted, |d| d.child(dc::badge("CONFLICT", dc::Tone::Danger)));
+            let row = div()
+                .id(SharedString::from(format!("row-{id}")))
+                .flex().items_center().justify_between().gap_4().px(px(16.)).py(px(8.))
+                .when(self.is_highlighted(id), |d| d.bg(rgb(c.accent_wash)))
+                .child(div().flex().flex_col().gap(px(2.)).min_w_0()
+                    .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(self.tr(desc).to_owned()))
+                    .child(label))
+                .child(keys);
+            rows.push(row.into_any_element());
         }
-        out
+        div().flex().flex_col().gap(px(22.)).child(self.group(
+            "A", "Bindings",
+            format!("{} ACTIONS · {custom} CUSTOM · {} CONFLICTS", purrminal_keymap::ACTIONS.len(), conflicts.len()),
+            rows,
+        ))
     }
 
-    fn problems(&self) -> Stateful<Div> {
-        let mut list = div().id("problems-list").flex().flex_col().flex_1().min_h_0()
-            .min_w_0().overflow_y_scroll().gap_1();
+    fn problems(&self) -> Div {
+        let c = tk().c;
         let issues = self.issues();
         if issues.is_empty() {
-            return list.child(div().text_color(rgb(DIM()))
-                .child(self.tr("No problems found in the configuration.")));
+            return div().flex().flex_col().gap(px(22.)).child(self.group("A", "Validation", "CLEAR", vec![
+                div().flex().items_center().gap_3().px(px(16.)).py(px(14.))
+                    .child(dc::badge("OK", dc::Tone::Success))
+                    .child(div().text_color(rgb(c.text_muted)).child(self.tr("No problems found in the configuration.").to_owned()))
+                    .into_any_element(),
+            ]));
         }
+        let mut rows: Vec<AnyElement> = Vec::new();
         for issue in issues {
-            let (label, color) = match issue.severity {
-                Severity::Error => ("Error", ERR()),
-                Severity::Warning => ("Warning", WARN()),
+            let (label, tone) = match issue.severity {
+                Severity::Error => ("Error", dc::Tone::Danger),
+                Severity::Warning => ("Warning", dc::Tone::Warning),
             };
-            list = list.child(
+            rows.push(
                 div().w_full().min_w_0().flex().flex_col().flex_shrink_0()
-                    .gap_1().px_3().py_2().bg(rgb(PANEL())).rounded_sm()
+                    .gap_1().px(px(16.)).py(px(10.))
                     .child(div().flex().items_start().gap_2()
-                        .child(div().flex_shrink_0().text_color(rgb(color)).child(self.tr(label)))
-                        .child(div().flex_1().min_w_0().whitespace_normal()
-                            .text_color(rgb(DIM())).child(issue.path.clone())))
+                        .child(div().flex_shrink_0().child(dc::badge(self.tr(label), tone)))
+                        .child(div().flex_1().min_w_0().whitespace_normal().font_family(typ::MONO_FONT)
+                            .text_color(rgb(c.text_muted)).child(issue.path.clone())))
                     .child(div().w_full().min_w_0().whitespace_normal()
-                        .text_color(rgb(TEXT())).child(issue.message.clone())),
+                        .text_color(rgb(c.text)).child(issue.message.clone()))
+                    .into_any_element(),
             );
         }
-        list
+        let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+        div().flex().flex_col().gap(px(22.)).min_w_0().child(self.group(
+            "A", "Validation", format!("{errors} ERR · {} WARN", issues.len() - errors), rows,
+        ))
     }
+
+    fn about(&self, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        let theme = design::theme();
+        let hero = dc::panel(Cuts::diagonal(cut::LG), c.raised, c.surface, elevation::RAISED)
+            .flex()
+            .items_center()
+            .gap(px(22.))
+            .p(px(22.))
+            .child(design::mark::hero("about-hero", 84.))
+            .child(div().flex().flex_col().gap(px(6.)).min_w_0()
+                .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.accent)).child("PRM · TERMINAL"))
+                .child(dc::text_style(div(), typ::HEADING).text_color(rgb(c.text)).child("Purrminal"))
+                .child(dc::text_style(div(), typ::SMALL).whitespace_normal().text_color(rgb(c.text_muted))
+                    .child(self.tr("A precise terminal for long sessions.").to_owned()))
+                .child(div().flex().flex_wrap().gap_x(px(18.)).gap_y(px(6.)).pt(px(6.))
+                    .child(dc::readout("Version", env!("CARGO_PKG_VERSION")))
+                    .child(dc::readout("Build", if cfg!(debug_assertions) { "debug" } else { "release" }))
+                    .child(dc::readout("UI", format!("{} {}", theme.code(), theme.name())))
+                    .child(dc::readout("Motion", if design::motion_enabled() { "live" } else { "reduced" }))
+                    .child(dc::readout("Renderer", "GPUI"))));
+        let mono = |s: &'static str| dc::text_style(div(), typ::SMALL).font_family(typ::MONO_FONT).text_color(rgb(c.text)).child(s);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .child(hero)
+            .child(self.group("A", "Build", format!("V{}", env!("CARGO_PKG_VERSION")), vec![
+                self.row("about-version", "Version", "Build and license information", mono(env!("CARGO_PKG_VERSION"))).into_any_element(),
+                self.row("about-license", "License", "Dual licensed; see LICENSE files", mono("MIT OR Apache-2.0")).into_any_element(),
+                self.row("about-source", "Source", "Repository", mono("github.com/conefedu/purrminal")).into_any_element(),
+            ]))
+            .child(self.group("B", "Credits", "THIRD PARTY", vec![
+                div().px(px(16.)).py(px(12.)).flex().flex_col().gap(px(6.))
+                    .child(dc::text_style(div(), typ::SMALL).whitespace_normal().text_color(rgb(c.text_muted)).child(self.tr(
+                        "Reads Tabby configurations (MIT, © the Tabby Developers). Purrminal is an independent project.").to_owned()))
+                    .child(dc::text_style(div(), typ::SMALL).whitespace_normal().text_color(rgb(c.text_muted)).child(self.tr(
+                        "Rendered with GPUI. Full notices: THIRD_PARTY_LICENSES.").to_owned()))
+                    .into_any_element(),
+            ]))
+            .child(self.group("C", "Setup", "ONBOARDING", vec![
+                self.row("run-onboarding", "Run first-run setup", "Pick a theme and font, import Tabby",
+                    self.button("run-onboarding", "Start setup", true, cx, |_, cx| cx.emit(SettingsEvent::RunOnboarding)))
+                    .into_any_element(),
+            ]))
+    }
+}
+
+impl SettingsView {
+    /// The text entry the platform IME edits: the focused draft field or the search box.
+    fn ime_entry(&self, window: &Window) -> Option<&Entry> {
+        if let Some(d) = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window)) {
+            return Some(d.entry());
+        }
+        self.search_focus.is_focused(window).then_some(&self.search)
+    }
+
+    fn ime_entry_mut(&mut self, window: &Window) -> Option<&mut Entry> {
+        let draft_focused = self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window));
+        if draft_focused {
+            return self.local_draft.as_mut().map(|d| { d.problem = None; d.entry_mut() });
+        }
+        if self.search_focus.is_focused(window) {
+            self.search_selected = 0;
+            Some(&mut self.search)
+        } else {
+            None
+        }
+    }
+
+    fn search_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        let focused = self.search_focus.is_focused(window);
+        let focus = self.search_focus.clone();
+        let ime_focus = focus.clone();
+        let ime_entity = cx.entity().downgrade();
+        let text = self.search.text();
+        let content = if text.is_empty() && !self.search.composition.active() {
+            div().text_color(rgb(c.text_faint)).child(self.tr("Search settings").to_owned())
+        } else if focused {
+            entry_run(&self.search, c.accent, c.accent_wash, 14.)
+        } else {
+            div().truncate().text_color(rgb(c.text)).child(text.to_owned())
+        };
+        let trailing = if self.query_active() {
+            dc::badge(self.hits().len().to_string(), dc::Tone::Accent).into_any_element()
+        } else {
+            dc::kbd("Ctrl F").into_any_element()
+        };
+        div().px(px(12.)).child(
+            div()
+                .id("settings-search")
+                .relative()
+                .track_focus(&focus)
+                .h(px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .overflow_hidden()
+                .bg(rgb(c.sunken))
+                .border_1()
+                .border_color(rgb(if focused { c.accent } else { c.line_strong }))
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    if this.local_draft.is_none() {
+                        window.focus(&this.search_focus);
+                        cx.notify();
+                    }
+                }))
+                .child(search_glyph(if focused { c.accent } else { c.text_faint }))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(13.)).child(content))
+                .child(trailing)
+                .when(focused, |d| d.child(div().absolute().left_0().bottom_0().right_0().h(px(1.)).bg(rgb(c.accent))))
+                .child(canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
+                    if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
+                        bounds.origin.x += px(30.);
+                        bounds.size.width = px(1.);
+                        window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
+                    }
+                }).absolute().top_0().left_0().size_full()),
+        )
+    }
+
+    fn rail(&self, counts: Option<[usize; 8]>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        let problem_count = self.issues().len();
+        let mut rail = div()
+            .w(px(RAIL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.chrome))
+            .border_r_1()
+            .border_color(rgb(c.line))
+            .child(
+                div().flex().items_center().gap(px(10.)).px(px(16.)).pt(px(16.)).pb(px(14.))
+                    .child(design::mark::glyph(24.))
+                    .child(div().flex().flex_col()
+                        .child(dc::text_style(div(), typ::TITLE).text_color(rgb(c.text)).child(self.tr("Settings").to_owned()))
+                        .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child("CFG · PURRMINAL.TOML"))),
+            )
+            .child(self.search_field(window, cx))
+            .child(div().px(px(16.)).pt(px(16.)).pb(px(6.)).flex().items_center().gap(px(8.))
+                .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint))
+                    .child(if counts.is_some() { "MATCHES" } else { "SECTIONS" }))
+                .child(div().flex_1().h(px(1.)).bg(rgb(c.line))));
+        for s in Section::ALL {
+            let i = s.index() - 1;
+            let active = s == self.section && counts.is_none();
+            let count = counts.map(|k| k[i]).unwrap_or(if s == Section::Problems { problem_count } else { 0 });
+            let dim = counts.is_some_and(|k| k[i] == 0);
+            let tone = if counts.is_some() { dc::Tone::Accent } else { dc::Tone::Warning };
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!("nav-{:?}", s)))
+                    .relative()
+                    .mx(px(8.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(c.accent_wash)))
+                    .hover(move |d| d.bg(rgb(c.hover)))
+                    .child(dc::text_style(div(), typ::MICRO).w(px(18.))
+                        .text_color(rgb(if active { c.accent } else { c.text_faint })).child(format!("{:02}", s.index())))
+                    .child(div().flex_1().min_w_0().truncate()
+                        .text_color(rgb(if active { c.text } else if dim { c.text_faint } else { c.text_muted }))
+                        .child(self.tr(s.label()).to_owned()))
+                    .when(count > 0, |d| d.child(dc::badge(count.to_string(), tone)))
+                    .when(active, |d| d.child(div().absolute().left_0().top(px(7.)).bottom(px(7.)).w(px(2.)).bg(rgb(c.accent))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if this.query_active() {
+                            this.search = Entry::default();
+                            window.focus(&this.settings_focus);
+                        }
+                        this.highlight = None;
+                        this.set_section(s, cx);
+                    })),
+            );
+        }
+        rail = rail.child(div().flex_1());
+        let mut foot = div().mx(px(12.)).mb(px(12.)).p(px(12.)).flex().flex_col().gap(px(8.))
+            .bg(rgb(c.surface)).border_1().border_color(rgb(c.line));
+        if let Some(reason) = self.file.save_blocker() {
+            let (reason, recovery) = Locale::for_config(&self.config).settings_load_blocker(reason);
+            foot = foot
+                .child(div().text_color(rgb(c.warning)).child(self.tr("Save unavailable").to_owned()))
+                .child(div().text_xs().text_color(rgb(c.text_muted)).whitespace_normal()
+                    .child(format!("{reason} {recovery}")));
+        } else if self.local_draft.is_some() {
+            foot = foot.child(div().text_xs().text_color(rgb(c.text_muted)).child(self.tr("Apply or cancel the draft first.").to_owned()));
+        } else {
+            let phase = self.save_state.get();
+            let (hint, color, plate) = match phase {
+                SaveIndicator::Neutral => (None, c.text_muted, ("SYNCED", dc::Tone::Neutral)),
+                SaveIndicator::Edited => (Some("Applied for this session. Save changes to keep them."), c.warning, ("EDITED", dc::Tone::Warning)),
+                SaveIndicator::Succeeded => (Some("Last save succeeded."), c.text_muted, ("SAVED", dc::Tone::Success)),
+                SaveIndicator::Failed(_) => (Some("Last save failed."), c.danger, ("FAILED", dc::Tone::Danger)),
+            };
+            foot = foot.child(div().flex().items_center().justify_between()
+                .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child("STATE"))
+                .child(dc::badge(plate.0, plate.1)));
+            if let Some(message) = self.status.as_deref().or(hint.map(|message| self.tr(message))) {
+                foot = foot.child(div().text_xs().whitespace_normal().text_color(rgb(color)).child(message.to_owned())
+                    .when_some(match phase { SaveIndicator::Failed(reason) => Some(reason), _ => None }, |status, reason| {
+                        status.child(div().mt_1().whitespace_normal().child(self.tr(reason.message()).to_owned()))
+                    }));
+            }
+            foot = foot.child(self.button(
+                "save", "Save changes", matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)),
+                cx, |t, cx| t.save(cx),
+            ));
+        }
+        rail.child(foot)
+    }
+
+    fn header_bar(&self, results: Option<usize>) -> Div {
+        let c = tk().c;
+        let (code, title, summary) = match results {
+            Some(n) => ("FND".to_owned(), self.tr("Search results").to_owned(),
+                format!("{n} · {}", self.tr("Enter opens the selected row. Escape clears the search."))),
+            None => (self.section.code().to_owned(), self.tr(self.section.label()).to_owned(),
+                self.tr(self.section.summary()).to_owned()),
+        };
+        let index = results.map_or(self.section.index(), |_| 0);
+        div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap_4()
+            .px(px(28.))
+            .pt(px(18.))
+            .pb(px(14.))
+            .border_b_1()
+            .border_color(rgb(c.line))
+            .child(div().flex().flex_col().gap(px(4.)).min_w_0()
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.accent)).child(format!("SET / {index:02}")))
+                    .child(dc::slash(c.line_strong, 10.))
+                    .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(code)))
+                .child(dc::text_style(div(), typ::HEADING).text_color(rgb(c.text)).child(title))
+                .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted)).child(summary)))
+            .child(div().flex().flex_shrink_0().gap(px(18.))
+                .child(dc::readout("Theme", design::theme().code()))
+                .child(dc::readout("Motion", if design::motion_enabled() { "LIVE" } else { "REDUCED" }))
+                .child(dc::readout("Issues", self.issues().len().to_string())))
+    }
+
+    fn results(&self, hits: &[settings_index::Hit], cx: &mut Context<Self>) -> Div {
+        let c = tk().c;
+        if hits.is_empty() {
+            return div().flex().flex_col().gap(px(22.)).child(self.group("⌕", "Results", "0 MATCHES", vec![
+                div().px(px(16.)).py(px(14.)).text_color(rgb(c.text_muted))
+                    .child(format!("{} “{}”", self.tr("No settings match"), self.search.presented().trim()))
+                    .into_any_element(),
+            ]));
+        }
+        let selected = self.search_selected.min(hits.len() - 1);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (i, hit) in hits.iter().enumerate() {
+            let on = i == selected;
+            let (section, key) = (hit.section, hit.key.clone());
+            rows.push(div()
+                .id(("search-hit", i))
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .px(px(16.))
+                .py(px(9.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(rgb(c.accent_wash)))
+                .hover(move |d| d.bg(rgb(c.hover)))
+                .child(dc::text_style(div(), typ::MICRO).w(px(58.)).flex_shrink_0()
+                    .text_color(rgb(if on { c.accent } else { c.text_faint }))
+                    .child(format!("{:02} {}", section.index(), section.code())))
+                .child(div().flex().flex_col().flex_1().min_w_0()
+                    .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(hit.label.clone()))
+                    .child(dc::text_style(div(), typ::SMALL).truncate().text_color(rgb(c.text_muted)).child(hit.hint.clone())))
+                .child(dc::text_style(div(), typ::LABEL).flex_shrink_0().text_color(rgb(c.text_faint))
+                    .child(dc::caps(self.tr(section.label()))))
+                .when(on, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(rgb(c.accent))))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.jump_to(section, key.clone(), window, cx)))
+                .into_any_element());
+        }
+        div().flex().flex_col().gap(px(12.))
+            .child(self.group("⌕", "Results", format!("{} MATCHES", hits.len()), rows))
+            .child(div().flex().items_center().gap(px(8.)).text_color(rgb(c.text_faint))
+                .child(dc::kbd("↑↓")).child(dc::text_style(div(), typ::SMALL).child(self.tr("select").to_owned()))
+                .child(dc::kbd("Enter")).child(dc::text_style(div(), typ::SMALL).child(self.tr("open").to_owned()))
+                .child(dc::kbd("Esc")).child(dc::text_style(div(), typ::SMALL).child(self.tr("clear").to_owned())))
+    }
+
+    fn preview_column(&self) -> Div {
+        let c = tk().c;
+        let a = &self.config.appearance;
+        let scheme = self.config.color_scheme_for(None, a.terminal_palette_uses_dark_slot());
+        div()
+            .w(px(344.))
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(c.line))
+            .bg(rgb(c.canvas))
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(dc::section_header("LV", self.tr("Live preview"), "AUTO"))
+            .child(design::preview::window_mock(a, &scheme, 220.))
+            .child(design::preview::mock_caption(a, &scheme))
+            .child(dc::text_style(div(), typ::SMALL).whitespace_normal().text_color(rgb(c.text_faint))
+                .child(self.tr("Changes apply instantly. Save to keep them after restart.").to_owned()))
+    }
+}
+
+/// A drawn magnifier (no icon font dependency).
+fn search_glyph(color: u32) -> impl IntoElement {
+    div().w(px(12.)).h(px(12.)).flex_shrink_0().child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let pts: Vec<(f32, f32)> = (0..=16).map(|i| {
+            let a = i as f32 / 16. * std::f32::consts::TAU;
+            (4.8 + 3.8 * a.cos(), 4.8 + 3.8 * a.sin())
+        }).collect();
+        dc::stroke_local(window, bounds, &pts, 1.3, dc::hx(color), true);
+        dc::stroke_local(window, bounds, &[(7.6, 7.6), (11.2, 11.2)], 1.6, dc::hx(color), false);
+    }).size_full())
 }
 
 impl EntityInputHandler for SettingsView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
         window: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        let display = draft.entry().presented();
+        let display = self.ime_entry(window)?.presented();
         let range = valid_range(&display, range);
         let start = byte_at_utf16(&display, range.start).0;
         let end = byte_at_utf16(&display, range.end).0;
@@ -1103,20 +1727,18 @@ impl EntityInputHandler for SettingsView {
     }
 
     fn selected_text_range(&mut self, _: bool, window: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        let (range, reversed) = draft.entry().selected_utf16();
+        let (range, reversed) = self.ime_entry(window)?.selected_utf16();
         Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        draft.entry().marked_utf16()
+        self.ime_entry(window)?.marked_utf16()
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
-            && draft.entry_mut().composition.clear()
+        if self.ime_entry(window).is_some_and(|e| e.composition.active())
+            && let Some(entry) = self.ime_entry_mut(window)
+            && entry.composition.clear()
         {
             cx.notify();
         }
@@ -1124,28 +1746,25 @@ impl EntityInputHandler for SettingsView {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
         window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
-        {
-            draft.entry_mut().commit(range, text);
-            draft.problem = None;
+        if let Some(entry) = self.ime_entry_mut(window) {
+            entry.commit(range, text);
             cx.notify();
         }
     }
 
     fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str,
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
+        if self.ime_entry(window).is_some()
+            && let Some(entry) = self.ime_entry_mut(window)
         {
-            draft.entry_mut().composition.mark(text, selection);
+            entry.composition.mark(text, selection);
             cx.notify();
         }
     }
 
     fn bounds_for_range(&mut self, _: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window,
         _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)).then_some(bounds)
+        self.ime_entry(window).is_some().then_some(bounds)
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -1155,89 +1774,59 @@ impl EntityInputHandler for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem_count = self.issues().len();
-        let mut nav = div().flex().flex_col().gap_1().w(px(210.)).p_3().bg(rgb(PANEL()));
-        nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
-        for s in Section::ALL {
-            let active = s == self.section;
-            let label = if s == Section::Problems && problem_count > 0 {
-                format!("{} ({problem_count})", self.tr(s.label()))
-            } else {
-                self.tr(s.label()).to_string()
-            };
-            nav = nav.child(
-                div()
-                    .id(SharedString::from(format!("nav-{:?}", s)))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
-                    .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
-                    .hover(|d| d.bg(rgb(ROW())))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(s, cx))),
-            );
-        }
-        nav = nav.child(div().flex_1());
-        if let Some(reason) = self.file.save_blocker() {
-            let (reason, recovery) = Locale::for_config(&self.config).settings_load_blocker(reason);
-            nav = nav
-                .child(div().text_color(rgb(WARN())).child(self.tr("Save unavailable")))
-                .child(div().mt_2().text_xs().text_color(rgb(DIM())).whitespace_normal()
-                    .child(format!("{reason} {recovery}")));
-        } else if self.local_draft.is_some() {
-            nav = nav.child(div().text_xs().text_color(rgb(DIM())).child(self.tr("Apply or cancel the draft first.")));
+        let c = tk().c;
+        let width = window.viewport_size().width;
+        let narrow = width < px(840.);
+        let wide = width >= px(PREVIEW_MIN_WIDTH);
+        let hits = if self.query_active() && self.local_draft.is_none() { Some(self.hits()) } else { None };
+        let counts = hits.as_ref().map(|h| settings_index::counts(h));
+        let rail = self.rail(counts, window, cx);
+        let header = self.header_bar(hits.as_ref().map(|h| h.len()));
+        let body: AnyElement = if let Some(hits) = &hits {
+            self.results(hits, cx).into_any_element()
         } else {
-            let phase = self.save_state.get();
-            let (hint, color) = match phase {
-                SaveIndicator::Neutral => (None, DIM()),
-                SaveIndicator::Edited => (Some("Applied for this session. Save changes to keep them."), WARN()),
-                SaveIndicator::Succeeded => (Some("Last save succeeded."), DIM()),
-                SaveIndicator::Failed(_) => (Some("Last save failed."), ERR()),
-            };
-            if let Some(message) = self.status.as_deref().or(hint.map(|message| self.tr(message))) {
-                nav = nav.child(div().mb_2().text_xs().text_color(rgb(color)).child(message.to_owned())
-                    .when_some(match phase { SaveIndicator::Failed(reason) => Some(reason), _ => None }, |status, reason| {
-                        status.child(div().mt_1().whitespace_normal().child(self.tr(reason.message())))
-                    }));
+            match self.section {
+                Section::Appearance => self.appearance(window, cx).into_any_element(),
+                Section::ColorScheme => self.color_schemes(narrow, wide, cx).into_any_element(),
+                Section::Profiles => match &self.local_draft {
+                    Some(draft) => self.local_editor(draft, cx).into_any_element(),
+                    None => self.profiles(cx).into_any_element(),
+                },
+                Section::Hotkeys => self.hotkeys().into_any_element(),
+                Section::Problems => self.problems().into_any_element(),
+                Section::Terminal => self.terminal(cx).into_any_element(),
+                Section::Language => self.language(narrow, cx).into_any_element(),
+                Section::About => self.about(cx).into_any_element(),
             }
-            nav = nav.child(self.button(
-                "save", "Save changes", matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)),
-                cx, |t, cx| t.save(cx),
-            ));
-        }
-
-        let body: AnyElement = match self.section {
-            Section::Appearance => self.appearance(cx).into_any_element(),
-            Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
-            Section::Profiles => match &self.local_draft {
-                Some(draft) => self.local_editor(draft, cx).into_any_element(),
-                None => self.profiles(cx).into_any_element(),
-            },
-            Section::Hotkeys => self.hotkeys().into_any_element(),
-            Section::Problems => self.problems().into_any_element(),
-            Section::Terminal => self.terminal(cx).into_any_element(),
-            Section::Language => self.language(window.viewport_size().width < px(840.), cx).into_any_element(),
         };
+        let show_preview = wide && hits.is_none()
+            && matches!(self.section, Section::Appearance | Section::ColorScheme | Section::Terminal | Section::Language);
 
         div()
             .flex()
             .size_full()
-            .bg(rgb(BG()))
-            .text_sm()
-            .font_family("Noto Sans CJK SC")
-            .child(nav)
+            .bg(rgb(c.surface))
+            .text_size(px(typ::BODY.size))
+            .font_family(typ::UI_FONT)
+            .child(rail)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .when(matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
-                    .p_4()
-                    .gap_3()
-                    .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
-                    .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
+                    .min_w_0()
+                    .child(header)
+                    .child(div().flex().flex_row().flex_1().min_h_0()
+                        .child(div()
+                            .id(SharedString::from(format!("settings-body-{:?}-{}", self.section, hits.is_some())))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .px(px(28.))
+                            .pt(px(20.))
+                            .pb(px(28.))
+                            .child(body))
+                        .when(show_preview, |d| d.child(self.preview_column()))),
             )
     }
 }

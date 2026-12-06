@@ -247,7 +247,7 @@ impl Locale {
             "Saved to" => "已保存至",
             "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file." =>
                 "设置文件已被外部修改。更改仅在本次运行中生效。请重启 Purrminal 以加载最新设置。",
-            "Another Tabby process is saving settings. Try again." =>
+            "Another Purrminal process is saving settings. Try again." =>
                 "另一个 Purrminal 进程正在保存设置，请稍后重试。",
             "Check that the settings folder is writable, then try again." =>
                 "请检查设置文件所在的文件夹是否可写，然后重试。",

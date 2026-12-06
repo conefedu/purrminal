@@ -149,14 +149,38 @@ pub fn mock_caption(a: &Appearance, scheme: &ColorScheme) -> Div {
         .child(readout("UI", format!("{} {}", theme().code(), theme().name())))
 }
 
+/// Heuristic list of monospace families among installed fonts, sorted, de-duplicated.
+pub fn mono_font_names(all: Vec<String>) -> Vec<String> {
+    const WORDS: [&str; 11] = ["mono", "code", "courier", "consolas", "terminal", "hack", "iosevka",
+        "menlo", "monaco", "inconsolata", "fixed"];
+    let mut out: Vec<String> = all.into_iter()
+        .filter(|n| {
+            !n.starts_with('.') && n.to_lowercase().split(|c: char| !c.is_alphanumeric())
+                .any(|w| WORDS.contains(&w) || w.starts_with("mono"))
+        })
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out.dedup();
+    out.truncate(12);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mock_font_size;
+    use super::{mock_font_size, mono_font_names};
 
     #[test]
     fn mock_font_size_is_clamped() {
         assert_eq!(mock_font_size(4.), 9.);
         assert_eq!(mock_font_size(14.), 14.);
         assert_eq!(mock_font_size(40.), 18.);
+    }
+
+    #[test]
+    fn mono_font_names_filters_sorts_and_dedups() {
+        let all = ["Noto Sans", "DejaVu Sans Mono", "Fira Code", "dejavu sans mono", "Liberation Mono", ".Hidden Mono", "Encode Sans", "Fira Sans", "Arial"]
+            .map(String::from).to_vec();
+        let got = mono_font_names(all);
+        assert_eq!(got, vec!["DejaVu Sans Mono", "dejavu sans mono", "Fira Code", "Liberation Mono"]);
     }
 }

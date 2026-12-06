@@ -35,6 +35,8 @@ mod workspace_workbench;
 mod workspace_profile_preview;
 #[path = "workspace_welcome.rs"]
 mod workspace_welcome;
+#[path = "workspace_onboarding.rs"]
+mod workspace_onboarding;
 use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 #[path = "workspace_side_tabs.rs"]
 mod workspace_side_tabs;
@@ -96,6 +98,9 @@ pub struct Workspace {
     /// Component gallery replaces the body while open.
     gallery: Option<Entity<crate::design::gallery::Gallery>>,
     gallery_subscription: Option<Subscription>,
+    /// First-run setup overlay.
+    onboarding: Option<workspace_onboarding::Onboarding>,
+    onboarding_generation: u64,
     config: Config,
     config_file: ConfigFile,
     vault: SharedVault,
@@ -207,6 +212,8 @@ impl Workspace {
             home: false,
             gallery: None,
             gallery_subscription: None,
+            onboarding: None,
+            onboarding_generation: 0,
             matcher: Matcher::new(Self::keymap_for(&config)),
             font_size: config.appearance.effective_font_size(),
             config,
@@ -279,6 +286,10 @@ impl Workspace {
         }
         if std::env::var_os(crate::design::gallery::GALLERY_ENV).is_some_and(|v| v == "1") {
             ws.open_gallery(window, cx);
+        }
+        let env = std::env::var(workspace_onboarding::ONBOARDING_ENV).ok();
+        if workspace_onboarding::wanted(env.as_deref(), ws.config_file.is_first_run()) {
+            ws.open_onboarding(window, cx);
         }
         ws
     }
@@ -372,8 +383,10 @@ impl Workspace {
         let save_state = self.settings_save_state.clone();
         let view = cx.new(|cx| SettingsView::new(config, file, parent_focus, save_state, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, _window, cx| {
-            if let SettingsEvent::Changed(cfg) = ev {
-                this.apply_config(cfg.clone(), cx);
+            match ev {
+                SettingsEvent::Changed(cfg) => this.apply_config(cfg.clone(), cx),
+                SettingsEvent::RunOnboarding => this.open_onboarding(_window, cx),
+                _ => {}
             }
         });
         self.settings_subscription = Some(sub);
@@ -1217,6 +1230,10 @@ impl Workspace {
         self.copy_drag.cancel();
         let m = ev.keystroke.modifiers;
         let key = normalize_key(&ev.keystroke.key);
+        if self.on_onboarding_key(&key, m, ev.is_held, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.on_design_key(&key, m, ev.is_held, window, cx) {
             cx.stop_propagation();
             return;
@@ -1414,7 +1431,7 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "settings-ui")]
-        if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).editing_local_profile()).cloned() {
+        if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).owns_keys(window)).cloned() {
             // An editor owns its keystrokes; terminal shortcuts and the
             // workspace Escape handler must not consume draft input.
             self.matcher.reset();
@@ -1423,13 +1440,22 @@ impl Workspace {
             if !ev.is_held && draft_key && !m.alt {
                 self.overlay_transition_keys.insert(key);
             }
-            view.update(cx, |editor, cx| editor.on_local_key(ev, window, cx));
+            view.update(cx, |editor, cx| editor.on_owned_key(ev, window, cx));
             return;
         }
         #[cfg(feature = "settings-ui")]
         let settings_open = self.settings.is_some();
         #[cfg(not(feature = "settings-ui"))]
         let settings_open = false;
+        #[cfg(feature = "settings-ui")]
+        if settings_open && key == "f" && (m.control || m.platform) && !m.alt && !m.shift
+            && let Some(view) = self.settings.clone()
+        {
+            cx.stop_propagation();
+            self.matcher.reset();
+            view.update(cx, |settings, cx| settings.focus_search(window, cx));
+            return;
+        }
         if settings_open && key == "escape" && !m.control && !m.alt && !m.platform && !m.shift {
             cx.stop_propagation();
             if !ev.is_held {
@@ -2589,6 +2615,8 @@ impl Render for Workspace {
                 body.child(self.render_deck(deck, deck_wide, reveal_deck, window, cx))
             })
             .when(self.home, |body| body.child(self.render_welcome(window, cx)));
+        let onboarding = self.render_onboarding(window, cx);
+        let body = body.when_some(onboarding, |b, el| b.child(el));
         let badges = if self.profile_picker.is_none() && self.paste_confirmation.is_none() { self.render_pane_badges(window) } else { None };
         let palette = self.render_palette(window, cx);
         let menu = self.render_menu(window, cx);

@@ -35,7 +35,7 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error("The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file.")]
     Changed,
-    #[error("Another Tabby process is saving settings. Try again.")]
+    #[error("Another Purrminal process is saving settings. Try again.")]
     SaveBusy,
     #[error("config version {0} is newer than this build supports ({CURRENT_VERSION})")]
     TooNew(i64),

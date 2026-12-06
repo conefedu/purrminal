@@ -27,6 +27,8 @@ mod startup_args;
 #[cfg(feature = "settings-ui")]
 mod settings_view;
 #[cfg(feature = "settings-ui")]
+mod settings_index;
+#[cfg(feature = "settings-ui")]
 mod settings_local_profile;
 mod tabs;
 mod terminal_copy;
