@@ -322,3 +322,45 @@ fn connection_refused_and_async_api() {
         Err(SshError::Connect { .. })
     ));
 }
+
+/// What the status bar reads: negotiated algorithms, SSH ping RTT and
+/// shell-channel byte counters.
+#[test]
+fn negotiated_algorithms_ping_and_traffic_counters() {
+    require_sshd!();
+    let s = TestSshd::start();
+    let mut sess = connect_blocking(base(&s)).expect("connect");
+    let ctl = sess.control();
+    let n = ctl.negotiated().expect("kex_done recorded the algorithms");
+    assert!(!n.kex.is_empty() && !n.cipher.is_empty(), "{n:?}");
+    assert_eq!(n.host_key, "ssh-ed25519");
+    let mut r = sess.take_reader().unwrap();
+    let mut w = sess.writer();
+    let (rx0, tx0) = ctl.traffic();
+    w.write_all(b"echo traffic-$((40+2))\n").unwrap();
+    read_until(&mut r, "traffic-42", 20);
+    let (rx1, tx1) = ctl.traffic();
+    assert!(tx1 >= tx0 + 23, "sent {tx0} -> {tx1}");
+    assert!(rx1 > rx0, "received {rx0} -> {rx1}");
+    for _ in 0..3 {
+        let c = ctl.clone();
+        let rtt = block_on(async move { c.ping_async().await }).expect("ping");
+        assert!(rtt < Duration::from_secs(5), "{rtt:?}");
+    }
+    ctl.close();
+}
+
+/// The manager's agent chip: identities listed from a throwaway ssh-agent.
+#[test]
+fn agent_keys_are_listed() {
+    require_sshd!();
+    let s = TestSshd::start();
+    let agent = TestAgent::start(s.dir.path(), &s.user_key);
+    let keys = agent_keys_blocking(Some(&agent.socket)).expect("list agent keys");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].algorithm, "ssh-ed25519");
+    assert!(keys[0].fingerprint.starts_with("SHA256:"), "{:?}", keys[0]);
+    assert!(keys[0].comment.contains("purrminal-ssh-test"), "{:?}", keys[0]);
+    assert!(!keys[0].certificate);
+    assert!(agent_keys_blocking(Some(&s.path("missing.sock"))).is_err());
+}
