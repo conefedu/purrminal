@@ -15,6 +15,7 @@ mod profile_picker;
 mod profile_preview_model;
 #[cfg(target_os = "linux")]
 mod pty_admission;
+mod remote;
 mod session;
 mod startup_args;
 #[cfg(feature = "settings-ui")]

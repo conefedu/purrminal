@@ -38,6 +38,12 @@ pub enum Action {
     ClosePane,
     ToggleFullscreen,
     Settings,
+    /// Connection manager (Purrminal-only id).
+    Connections,
+    /// Tabby's "Show Serial connections": the manager filtered to serial.
+    SerialConnections,
+    /// SFTP side panel for the focused SSH pane.
+    OpenSftp,
 }
 
 impl Action {
@@ -78,6 +84,9 @@ impl Action {
             Action::ClosePane => "close-pane".into(),
             Action::ToggleFullscreen => "toggle-fullscreen".into(),
             Action::Settings => "settings".into(),
+            Action::Connections => CONNECTIONS_ID.into(),
+            Action::SerialConnections => "serial".into(),
+            Action::OpenSftp => "open-sftp".into(),
         }
     }
 
@@ -89,6 +98,9 @@ impl Action {
         ALL.iter().copied().find(|a| a.id() == id)
     }
 }
+
+/// Purrminal's own action id for the connection manager (Tabby has none).
+pub const CONNECTIONS_ID: &str = "purrminal-connections";
 
 /// All actions except `SelectTab(n)`.
 pub const ALL: &[Action] = &[
@@ -125,6 +137,9 @@ pub const ALL: &[Action] = &[
     Action::ClosePane,
     Action::ToggleFullscreen,
     Action::Settings,
+    Action::Connections,
+    Action::SerialConnections,
+    Action::OpenSftp,
 ];
 
 #[cfg(test)]
@@ -145,6 +160,9 @@ mod tests {
     fn every_action_has_a_tabby_id() {
         let ids: Vec<&str> = purrminal_keymap::ACTIONS.iter().map(|(id, _)| *id).collect();
         for a in ALL {
+            if a.id().starts_with("purrminal-") {
+                continue;
+            }
             assert!(ids.contains(&a.id().as_str()), "{} not a Tabby action", a.id());
         }
     }

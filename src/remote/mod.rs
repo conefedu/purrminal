@@ -1,0 +1,731 @@
+//! Remote workflows: connection manager, connect flow, reconnect watch and
+//! the SFTP side panel.
+//!
+//! [`RemoteHub`] is one entity owned by the workspace. While open it is a
+//! full-body overlay (manager / profile editor / connect card); while
+//! closed it only renders link alerts (auto-reconnect) in a corner.
+
+pub mod connect;
+pub mod sftp_panel;
+pub mod style;
+pub mod text_field;
+mod view;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::*;
+use purrminal_config::{Config, Profile, ProfileKind};
+use purrminal_remote::catalog::{step_selection, Catalog, CatalogRow};
+use purrminal_remote::editor::{jump_candidates, Draft, DraftKind, Field, FieldError};
+use purrminal_remote::flow::{classify, Command, ConnectFlow, FlowEvent, FlowState, ReconnectPolicy, Secret};
+use purrminal_remote::recents::{now as unix_now, Outcome, Recents};
+use purrminal_session::SessionParts;
+use purrminal_ssh::{HostKeyDecision, SshControl};
+
+use crate::config_file::ConfigFile;
+use crate::session::SharedVault;
+use connect::{AttemptHandle, Msg, Secrets};
+use text_field::TextField;
+
+/// A connected SSH session waiting to become a pane.
+pub struct PreparedLink {
+    pub parts: SessionParts,
+    pub description: String,
+}
+
+pub type LinkSlot = Rc<RefCell<Option<PreparedLink>>>;
+
+pub enum RemoteEvent {
+    /// Open a tab. With a filled slot the session is already connected.
+    Open { profile: Profile, link: LinkSlot },
+    /// Replace a pane's dead session with a reconnected one.
+    Respawn { pane: u64, profile: Profile, link: LinkSlot },
+    ConfigChanged(Config),
+    /// The overlay closed; restore terminal focus.
+    Dismissed,
+}
+
+impl EventEmitter<RemoteEvent> for RemoteHub {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Search,
+    Quick,
+}
+
+pub struct EditState {
+    pub draft: Draft,
+    pub field: usize,
+    pub errors: Vec<FieldError>,
+    pub save_error: Option<String>,
+    /// Text fields mirror the draft while editing.
+    pub buffer: TextField,
+}
+
+pub struct ConnectCard {
+    pub profile: Profile,
+    pub flow: ConnectFlow,
+    pub attempt: Option<AttemptHandle>,
+    pub hostkey_reply: Option<std::sync::mpsc::Sender<HostKeyDecision>>,
+    pub secret: TextField,
+    pub secrets: Secrets,
+    pub remember: bool,
+    /// Wall-clock start for the elapsed readout.
+    pub started: Instant,
+    pub banner: Option<String>,
+}
+
+pub enum Mode {
+    Browse,
+    Edit(Box<EditState>),
+    Connect(Box<ConnectCard>),
+}
+
+/// A live SSH pane opened from the hub (watched for reconnects, SFTP).
+pub struct LiveLink {
+    pub profile: Profile,
+    pub control: SshControl,
+    pub flow: ConnectFlow,
+    pub attempt: Option<AttemptHandle>,
+    pub secrets: Secrets,
+}
+
+pub struct RemoteHub {
+    pub config: Config,
+    file: ConfigFile,
+    vault: SharedVault,
+    pub catalog: Catalog,
+    pub recents: Recents,
+    recents_path: Option<PathBuf>,
+    pub focus: FocusHandle,
+    pub open: bool,
+    pub mode: Mode,
+    pub pane: Pane,
+    pub query: TextField,
+    pub quick: TextField,
+    pub quick_error: Option<String>,
+    pub rows: Vec<CatalogRow>,
+    pub selected: Option<usize>,
+    pub collapsed: HashSet<String>,
+    pub scroll: ScrollHandle,
+    pub links: HashMap<u64, LiveLink>,
+    /// Profile waiting for its pane id after `Open`.
+    pending_bind: Option<(Profile, SshControl, Secrets)>,
+    epoch: Instant,
+    _ticker: Task<()>,
+    pub toast: Option<(String, Instant)>,
+    /// Profile id armed for deletion (press Delete twice).
+    pub delete_armed: Option<String>,
+}
+
+const TICK: Duration = Duration::from_millis(120);
+
+impl RemoteHub {
+    pub fn new(config: Config, file: ConfigFile, vault: SharedVault, cx: &mut Context<Self>) -> Self {
+        let recents_path = match &file {
+            ConfigFile::Writable { path, .. } => Some(path.with_file_name("recents.toml")),
+            _ => None,
+        };
+        let recents = recents_path.as_deref().map(Recents::load).unwrap_or_default();
+        let ticker = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(TICK).await;
+            if this.update(cx, |hub, cx| hub.tick(cx)).is_err() {
+                break;
+            }
+        });
+        let mut hub = Self {
+            catalog: Catalog::new(&config),
+            config,
+            file,
+            vault,
+            recents,
+            recents_path,
+            focus: cx.focus_handle(),
+            open: false,
+            mode: Mode::Browse,
+            pane: Pane::Search,
+            query: TextField::default(),
+            quick: TextField::default(),
+            quick_error: None,
+            rows: vec![],
+            selected: None,
+            collapsed: HashSet::new(),
+            scroll: ScrollHandle::new(),
+            links: HashMap::new(),
+            pending_bind: None,
+            epoch: Instant::now(),
+            _ticker: ticker,
+            toast: None,
+            delete_armed: None,
+        };
+        hub.refresh_rows();
+        hub
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        self.config = config;
+        self.catalog = Catalog::new(&self.config);
+        self.refresh_rows();
+        cx.notify();
+    }
+
+    pub fn refresh_rows(&mut self) {
+        let keep = self.selected_id();
+        self.rows = self.catalog.rows(&self.query.text, &self.recents, &self.collapsed);
+        self.selected = keep
+            .and_then(|id| self.rows.iter().position(|r| r.profile_id() == Some(id.as_str())))
+            .or_else(|| step_selection(&self.rows, None, 1));
+    }
+
+    pub fn selected_id(&self) -> Option<String> {
+        self.selected.and_then(|i| self.rows.get(i)).and_then(|r| r.profile_id()).map(String::from)
+    }
+
+    pub fn show(&mut self, query: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = true;
+        if !matches!(self.mode, Mode::Connect(_)) {
+            self.mode = Mode::Browse;
+        }
+        if let Some(q) = query {
+            self.query = TextField::new(q);
+        }
+        self.pane = Pane::Search;
+        self.catalog = Catalog::new(&self.config);
+        self.refresh_rows();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        if let Mode::Connect(card) = &mut self.mode {
+            if !matches!(card.flow.state, FlowState::Connected { .. }) {
+                card.flow.handle(FlowEvent::Cancel);
+                if let Some(tx) = card.hostkey_reply.take() {
+                    let _ = tx.send(HostKeyDecision::Reject);
+                }
+            }
+        }
+        self.mode = Mode::Browse;
+        cx.emit(RemoteEvent::Dismissed);
+        cx.notify();
+    }
+
+    fn save_recents(&self) {
+        if let Some(p) = &self.recents_path {
+            if let Err(e) = self.recents.save(p) {
+                log::warn!("recents: {e}");
+            }
+        }
+    }
+
+    fn flash(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    // ---- browsing -------------------------------------------------------
+
+    pub fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_string());
+        }
+        self.refresh_rows();
+        cx.notify();
+    }
+
+    pub fn toggle_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        let Some(p) = config.profiles.iter_mut().find(|p| p.id == id) else { return };
+        p.favorite = !p.favorite;
+        let fav = p.favorite;
+        let name = p.name.clone();
+        if self.persist(config, cx).is_ok() {
+            self.flash(if fav { format!("★ {name} pinned") } else { format!("{name} unpinned") });
+        }
+    }
+
+    /// Saves to disk (when possible) and tells the workspace.
+    fn persist(&mut self, config: Config, cx: &mut Context<Self>) -> Result<(), String> {
+        let saved = self.file.save(&config);
+        self.set_config(config.clone(), cx);
+        cx.emit(RemoteEvent::ConfigChanged(config));
+        match saved {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = match e {
+                    crate::config_file::SaveFailure::Blocked => "Saved for this session only (settings file is read-only)",
+                    crate::config_file::SaveFailure::Changed => "Settings file changed on disk; change kept for this session",
+                    crate::config_file::SaveFailure::Busy => "Settings are being saved elsewhere; try again",
+                    crate::config_file::SaveFailure::Other => "Could not write the settings file",
+                };
+                self.flash(msg);
+                Err(msg.into())
+            }
+        }
+    }
+
+    pub fn quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match purrminal_remote::parse_quick(&self.quick.text) {
+            Ok(target) => {
+                self.quick_error = None;
+                self.recents.record_quick(&self.quick.text);
+                let profile = target.to_profile(&purrminal_remote::quick::local_user());
+                self.connect(profile, window, cx);
+            }
+            Err(e) => {
+                self.quick_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn connect_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_id() else { return };
+        let Some(p) = self.config.profile(&id).cloned() else { return };
+        self.connect(p, window, cx);
+    }
+
+    /// SSH goes through the connect card; serial and telnet open directly.
+    pub fn connect(&mut self, profile: Profile, _window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(profile.kind, ProfileKind::Ssh(_)) {
+            self.recents.record(&profile.id, unix_now(), Outcome::Connected, None);
+            self.save_recents();
+            self.hide(cx);
+            cx.emit(RemoteEvent::Open { profile, link: Rc::default() });
+            return;
+        }
+        let ProfileKind::Ssh(o) = &profile.kind else { unreachable!() };
+        let mut flow = ConnectFlow::new(&o.user, &o.host, connect::can_prompt_password(&profile), ReconnectPolicy::default());
+        let now = self.now_ms();
+        let mut card = ConnectCard {
+            flow: ConnectFlow::new("", "", false, ReconnectPolicy::default()),
+            profile,
+            attempt: None,
+            hostkey_reply: None,
+            secret: TextField::default(),
+            secrets: Secrets::default(),
+            remember: true,
+            started: Instant::now(),
+            banner: None,
+        };
+        for c in flow.handle(FlowEvent::Start { now }) {
+            if c == Command::Attempt {
+                card.attempt = Some(connect::start(card.profile.clone(), self.config.clone(), self.vault.clone(), card.secrets.clone()));
+            }
+        }
+        card.flow = flow;
+        self.mode = Mode::Connect(Box::new(card));
+        cx.notify();
+    }
+
+    // ---- connect card ---------------------------------------------------
+
+    pub fn answer_host_key(&mut self, accept: bool, save: bool, cx: &mut Context<Self>) {
+        let Mode::Connect(card) = &mut self.mode else { return };
+        for c in card.flow.handle(FlowEvent::HostKeyDecision { accept, save }) {
+            if let Command::AnswerHostKey { accept, save } = c {
+                let d = match (accept, save) {
+                    (false, _) => HostKeyDecision::Reject,
+                    (true, false) => HostKeyDecision::AcceptOnce,
+                    (true, true) => HostKeyDecision::AcceptAndSave,
+                };
+                if let Some(tx) = card.hostkey_reply.take() {
+                    let _ = tx.send(d);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_secret(&mut self, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        let config = self.config.clone();
+        let vault = self.vault.clone();
+        let Mode::Connect(card) = &mut self.mode else { return };
+        let FlowState::NeedSecret { secret, .. } = card.flow.state.clone() else { return };
+        if card.secret.text.is_empty() {
+            return;
+        }
+        match secret {
+            Secret::Password { .. } => card.secrets.password = Some(card.secret.text.clone()),
+            Secret::Passphrase { key_path } => {
+                card.secrets.passphrases.insert(key_path, card.secret.text.clone());
+            }
+        }
+        card.secret.clear();
+        for c in card.flow.handle(FlowEvent::SecretSubmitted { now }) {
+            if c == Command::Attempt {
+                card.attempt = Some(connect::start(card.profile.clone(), config.clone(), vault.clone(), card.secrets.clone()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        let (config, vault) = (self.config.clone(), self.vault.clone());
+        let Mode::Connect(card) = &mut self.mode else { return };
+        let ev = if matches!(card.flow.state, FlowState::Cancelled) { FlowEvent::Start { now } } else { FlowEvent::Retry { now } };
+        for c in card.flow.handle(ev) {
+            if c == Command::Attempt {
+                card.started = Instant::now();
+                card.attempt = Some(connect::start(card.profile.clone(), config.clone(), vault.clone(), card.secrets.clone()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        if let Mode::Connect(card) = &mut self.mode {
+            card.flow.handle(FlowEvent::Cancel);
+            if let Some(tx) = card.hostkey_reply.take() {
+                let _ = tx.send(HostKeyDecision::Reject);
+            }
+            card.attempt = None;
+        }
+        self.mode = Mode::Browse;
+        cx.notify();
+    }
+
+    fn on_connected(&mut self, session: purrminal_ssh::SshSession, cx: &mut Context<Self>) {
+        let Mode::Connect(card) = &mut self.mode else { return };
+        let latency = card.started.elapsed().as_millis() as u32;
+        // Store a typed password in the vault when it's unlocked and asked to.
+        if card.remember {
+            if let (Some(pw), ProfileKind::Ssh(o)) = (&card.secrets.password, &card.profile.kind) {
+                let mut guard = self.vault.lock().unwrap();
+                if let Some(v) = guard.as_mut() {
+                    if let Err(e) = purrminal_vault::SecretStore::set_ssh_password(v, &o.user, &o.host, o.port, pw) {
+                        log::warn!("vault: {e}");
+                    }
+                }
+            }
+        }
+        let profile = card.profile.clone();
+        let secrets = card.secrets.clone();
+        for e in &session.forward_errors {
+            self.toast = Some((format!("forward failed: {e}"), Instant::now()));
+        }
+        let control = session.control();
+        let description = match &profile.kind {
+            ProfileKind::Ssh(o) => format!("{}@{}:{}", o.user, o.host, o.port),
+            _ => profile.name.clone(),
+        };
+        let link = PreparedLink { parts: session.into_session_parts(), description };
+        self.recents.record(&profile.id, unix_now(), Outcome::Connected, Some(latency));
+        self.save_recents();
+        self.pending_bind = Some((profile.clone(), control, secrets));
+        self.open = false;
+        self.mode = Mode::Browse;
+        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))) });
+        cx.notify();
+    }
+
+    /// Called by the workspace once the pane for the last `Open` exists.
+    pub fn bind_pane(&mut self, pane: u64) {
+        if let Some((profile, control, secrets)) = self.pending_bind.take() {
+            let mut flow = ConnectFlow::new("", "", false, ReconnectPolicy::default());
+            let now = self.now_ms();
+            flow.handle(FlowEvent::Start { now });
+            flow.handle(FlowEvent::Connected { now });
+            self.links.insert(pane, LiveLink { profile, control, flow, attempt: None, secrets });
+        }
+    }
+
+    pub fn unbind_pane(&mut self, pane: u64) {
+        self.links.remove(&pane);
+    }
+
+    pub fn link(&self, pane: u64) -> Option<&LiveLink> {
+        self.links.get(&pane)
+    }
+
+    /// The pane's session ended: keep the pane for a reconnect if the
+    /// connection dropped (no remote exit status) rather than the user
+    /// exiting the shell.
+    pub fn should_hold(&mut self, pane: u64, cx: &mut Context<Self>) -> bool {
+        let now = self.now_ms();
+        let Some(link) = self.links.get_mut(&pane) else { return false };
+        if link.control.exit_status().is_some() {
+            self.links.remove(&pane);
+            return false;
+        }
+        if matches!(link.flow.state, FlowState::Connected { .. }) {
+            link.flow.handle(FlowEvent::Disconnected { now, reason: "connection lost".into() });
+            cx.notify();
+        }
+        link.flow.policy.enabled
+    }
+
+    pub fn reconnect_now(&mut self, pane: u64, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        self.drive_link(pane, FlowEvent::Retry { now }, cx);
+    }
+
+    pub fn stop_reconnect(&mut self, pane: u64, cx: &mut Context<Self>) {
+        if let Some(l) = self.links.get_mut(&pane) {
+            l.flow.handle(FlowEvent::Cancel);
+            l.attempt = None;
+        }
+        cx.notify();
+    }
+
+    fn drive_link(&mut self, pane: u64, ev: FlowEvent, cx: &mut Context<Self>) {
+        let (config, vault) = (self.config.clone(), self.vault.clone());
+        let Some(l) = self.links.get_mut(&pane) else { return };
+        for c in l.flow.handle(ev) {
+            if c == Command::Attempt {
+                l.attempt = Some(connect::start(l.profile.clone(), config.clone(), vault.clone(), l.secrets.clone()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        let mut dirty = false;
+        if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4)) {
+            self.toast = None;
+            dirty = true;
+        }
+        // Connect card: drain the attempt.
+        let mut connected = None;
+        if let Mode::Connect(card) = &mut self.mode {
+            if card.flow.busy() {
+                dirty = true; // elapsed readout
+            }
+            let msgs: Vec<Msg> = card.attempt.as_ref().map(|a| a.rx.try_iter().collect()).unwrap_or_default();
+            for m in msgs {
+                dirty = true;
+                match m {
+                    Msg::Step(s) => {
+                        card.flow.handle(FlowEvent::Step(s));
+                    }
+                    Msg::HostKey(view, reply) => {
+                        card.hostkey_reply = Some(reply);
+                        card.flow.handle(FlowEvent::HostKeyPrompt(view));
+                    }
+                    Msg::Done(Ok(sess)) => {
+                        card.banner = sess.banner.clone();
+                        card.attempt = None;
+                        connected = Some(sess);
+                    }
+                    Msg::Done(Err(e)) => {
+                        card.attempt = None;
+                        let fe = classify(&e);
+                        self.recents.record(&card.profile.id, unix_now(), Outcome::Failed(fe.title.clone()), None);
+                        card.flow.handle(FlowEvent::Failed(fe));
+                    }
+                }
+            }
+        }
+        if let Some(sess) = connected {
+            self.on_connected(sess, cx);
+        }
+        // Links: reconnect loop.
+        let panes: Vec<u64> = self.links.keys().copied().collect();
+        let mut respawn = vec![];
+        for pane in panes {
+            let (config, vault) = (self.config.clone(), self.vault.clone());
+            let Some(l) = self.links.get_mut(&pane) else { continue };
+            if l.flow.busy() {
+                dirty = true;
+            }
+            if matches!(l.flow.state, FlowState::Reconnecting { .. }) {
+                for c in l.flow.handle(FlowEvent::Tick { now }) {
+                    if c == Command::Attempt {
+                        l.attempt = Some(connect::start(l.profile.clone(), config.clone(), vault.clone(), l.secrets.clone()));
+                    }
+                }
+            }
+            let msgs: Vec<Msg> = l.attempt.as_ref().map(|a| a.rx.try_iter().collect()).unwrap_or_default();
+            for m in msgs {
+                match m {
+                    Msg::Step(s) => {
+                        l.flow.handle(FlowEvent::Step(s));
+                    }
+                    // Unattended reconnects never trust a new key.
+                    Msg::HostKey(_, reply) => {
+                        let _ = reply.send(HostKeyDecision::Reject);
+                    }
+                    Msg::Done(Ok(sess)) => {
+                        l.attempt = None;
+                        l.flow.handle(FlowEvent::Connected { now });
+                        l.control = sess.control();
+                        let description = l.profile.name.clone();
+                        let link = PreparedLink { parts: sess.into_session_parts(), description };
+                        respawn.push((pane, l.profile.clone(), link));
+                    }
+                    Msg::Done(Err(e)) => {
+                        l.attempt = None;
+                        l.flow.handle(FlowEvent::Failed(classify(&e)));
+                    }
+                }
+            }
+        }
+        for (pane, profile, link) in respawn {
+            self.flash(format!("{} reconnected", profile.name));
+            cx.emit(RemoteEvent::Respawn { pane, profile, link: Rc::new(RefCell::new(Some(link))) });
+            dirty = true;
+        }
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    // ---- editor ---------------------------------------------------------
+
+    pub fn edit(&mut self, id: Option<&str>, kind: DraftKind, cx: &mut Context<Self>) {
+        let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
+        let buffer = TextField::new(draft.text(Field::Name).unwrap_or(""));
+        self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer }));
+        self.open = true;
+        cx.notify();
+    }
+
+    /// Writes the edit buffer back into the draft.
+    fn sync_buffer(edit: &mut EditState) {
+        let fields = edit.draft.fields();
+        if let Some(f) = fields.get(edit.field) {
+            if let Some(t) = edit.draft.text_mut(*f) {
+                *t = edit.buffer.text.clone();
+            }
+        }
+    }
+
+    pub fn focus_field(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Mode::Edit(edit) = &mut self.mode else { return };
+        Self::sync_buffer(edit);
+        let n = edit.draft.fields().len();
+        edit.field = index.min(n - 1);
+        let f = edit.draft.fields()[edit.field];
+        edit.buffer = TextField::new(edit.draft.text(f).unwrap_or(""));
+        cx.notify();
+    }
+
+    pub fn set_draft_kind(&mut self, kind: DraftKind, cx: &mut Context<Self>) {
+        let Mode::Edit(edit) = &mut self.mode else { return };
+        if edit.draft.id.is_some() || edit.draft.kind == kind {
+            return;
+        }
+        Self::sync_buffer(edit);
+        let name = edit.draft.name.clone();
+        let mut d = Draft::new(kind);
+        d.name = name;
+        d.group = edit.draft.group.clone();
+        d.tags = edit.draft.tags.clone();
+        edit.draft = d;
+        edit.field = 0;
+        edit.buffer = TextField::new(&edit.draft.name);
+        edit.errors.clear();
+        cx.notify();
+    }
+
+    /// Cycles enum-valued fields (group, auth, jump host, parity).
+    pub fn cycle_field(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        let Mode::Edit(edit) = &mut self.mode else { return };
+        let f = edit.draft.fields()[edit.field];
+        let step = |len: usize, cur: usize| ((cur as i32 + delta).rem_euclid(len as i32)) as usize;
+        match f {
+            Field::Group => {
+                let mut opts = vec![String::new()];
+                opts.extend(config.groups.iter().map(|g| g.id.clone()));
+                let cur = opts.iter().position(|g| *g == edit.draft.group).unwrap_or(0);
+                edit.draft.group = opts[step(opts.len(), cur)].clone();
+            }
+            Field::Auth => {
+                use purrminal_config::SshAuth::*;
+                let opts = [None, Some(PublicKey), Some(Agent), Some(Password), Some(KeyboardInteractive)];
+                let cur = opts.iter().position(|a| *a == edit.draft.auth).unwrap_or(0);
+                edit.draft.auth = opts[step(opts.len(), cur)];
+            }
+            Field::JumpHost => {
+                let mut opts = vec![String::new()];
+                opts.extend(jump_candidates(&config, edit.draft.id.as_deref()).into_iter().map(|(id, _)| id.to_string()));
+                let cur = opts.iter().position(|g| *g == edit.draft.jump_host).unwrap_or(0);
+                edit.draft.jump_host = opts[step(opts.len(), cur)].clone();
+            }
+            Field::Parity => {
+                use purrminal_config::Parity::*;
+                let opts = [None, Even, Odd, Mark, Space];
+                let cur = opts.iter().position(|a| *a == edit.draft.parity).unwrap_or(0);
+                edit.draft.parity = opts[step(opts.len(), cur)];
+            }
+            Field::Baud => {
+                let cur = edit.buffer.text.trim().parse::<u32>().ok();
+                let presets = purrminal_remote::editor::BAUD_PRESETS;
+                let i = cur.and_then(|c| presets.iter().position(|p| *p == c)).unwrap_or(7);
+                edit.buffer = TextField::new(&presets[step(presets.len(), i)].to_string());
+                edit.draft.baud = edit.buffer.text.clone();
+            }
+            _ => return,
+        }
+        edit.errors = edit.draft.validate(&config);
+        cx.notify();
+    }
+
+    pub fn save_draft(&mut self, connect_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        let Mode::Edit(edit) = &mut self.mode else { return };
+        Self::sync_buffer(edit);
+        edit.errors = edit.draft.validate(&config);
+        if !edit.errors.is_empty() {
+            let first = edit.errors[0].field;
+            if let Some(i) = edit.draft.fields().iter().position(|f| *f == first) {
+                edit.field = i;
+                edit.buffer = TextField::new(edit.draft.text(first).unwrap_or(""));
+            }
+            cx.notify();
+            return;
+        }
+        let profile = edit.draft.to_profile(&config);
+        let mut next = config;
+        match next.profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(slot) => *slot = profile.clone(),
+            None => next.profiles.push(profile.clone()),
+        }
+        let res = self.persist(next, cx);
+        if let (Err(e), Mode::Edit(edit)) = (&res, &mut self.mode) {
+            edit.save_error = Some(e.clone());
+        }
+        self.mode = Mode::Browse;
+        self.query.clear();
+        self.refresh_rows();
+        if let Some(i) = self.rows.iter().position(|r| r.profile_id() == Some(profile.id.as_str())) {
+            self.selected = Some(i);
+            self.scroll.scroll_to_item(i);
+        }
+        self.flash(format!("{} saved", profile.name));
+        if connect_after {
+            self.connect(profile, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_id() else { return };
+        let mut next = self.config.clone();
+        let Some(i) = next.profiles.iter().position(|p| p.id == id) else { return };
+        let gone = next.profiles.remove(i);
+        let _ = self.persist(next, cx);
+        self.flash(format!("{} deleted", gone.name));
+    }
+}
+
+impl Focusable for RemoteHub {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
