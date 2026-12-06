@@ -448,11 +448,11 @@ impl SettingsView {
             .py_1()
             .rounded_sm()
             .border_1()
-            .border_color(rgb(if active { ACCENT() } else { 0x3a3a44 }))
-            .bg(rgb(if active { 0x24364d } else { ROW() }))
+            .border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
+            .bg(rgb(if active { crate::design::tk().c.accent_wash } else { ROW() }))
             .text_color(rgb(TEXT()))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x34343e)))
+            .hover(|s| s.bg(rgb(crate::design::tk().c.pressed)))
             .child(self.tr(label))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
     }
@@ -787,7 +787,7 @@ impl SettingsView {
             });
         let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
             .flex().flex_col().gap_3().p_4().rounded_md()
-            .border_1().border_color(rgb(0x3a4c65)).bg(rgb(PANEL()))
+            .border_1().border_color(rgb(crate::design::tk().c.line_strong)).bg(rgb(PANEL()))
             .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.set_preview_paths(paths.paths(), cx)))
             .child(div().flex().justify_between().items_center().gap_3()
                 .child(div().flex().flex_1().min_w_0().flex_col().gap_1()
@@ -850,13 +850,13 @@ impl SettingsView {
         } else if !active {
             div().truncate().child(text.to_owned())
         } else {
-            entry_run(entry, ACCENT(), 0x324964, 15.)
+            entry_run(entry, ACCENT(), crate::design::tk().c.accent_wash, 15.)
         };
         div().flex().flex_col().gap_1()
             .child(div().text_color(rgb(DIM())).child(self.tr(label)))
             .child(div().id(match field { Field::Name => "local-name-field", Field::Program => "local-program-field" })
                 .relative().track_focus(&focus).overflow_hidden().min_h(px(38.)).px_3().py_2()
-                .rounded_md().border_1().border_color(rgb(if active { ACCENT() } else { 0x3a3a44 }))
+                .rounded_md().border_1().border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
                 .bg(rgb(ROW())).text_color(rgb(TEXT())).cursor_text()
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.focus_local_field(field, window, cx);
@@ -1033,7 +1033,7 @@ impl SettingsView {
                         .px_1()
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(if conflicted { ERR() } else { 0x44444f }))
+                        .border_color(rgb(if conflicted { ERR() } else { crate::design::tk().c.line_strong }))
                         .bg(rgb(ROW()))
                         .text_xs()
                         .text_color(rgb(TEXT()))
@@ -1172,8 +1172,8 @@ impl Render for SettingsView {
                     .py_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_color(rgb(if active { 0xffffff } else { DIM() }))
-                    .when(active, |d| d.bg(rgb(0x24364d)))
+                    .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
+                    .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
                     .hover(|d| d.bg(rgb(ROW())))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(s, cx))),

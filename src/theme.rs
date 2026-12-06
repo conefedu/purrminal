@@ -41,7 +41,6 @@ pub mod ui {
     pub fn BODY_BG() -> u32 { tk().c.surface }
     pub fn TAB_BAR_BG() -> u32 { tk().c.chrome }
     pub fn TAB_ACTIVE_BG() -> u32 { tk().c.hover }
-    pub fn TAB_HOVER_BG() -> u32 { tk().c.hover }
     pub fn TEXT() -> u32 { tk().c.text }
     pub fn TEXT_DIM() -> u32 { tk().c.text_muted }
     pub fn ACCENT() -> u32 { tk().c.accent }
