@@ -174,6 +174,8 @@ pub struct Workspace {
     remote: Entity<RemoteHub>,
     sftp: Option<Entity<SftpPanel>>,
     _remote_events: Subscription,
+    /// Repaint the status bar when link stats move.
+    _remote_observe: Subscription,
     _sftp_events: Option<Subscription>,
 }
 
@@ -218,6 +220,7 @@ impl Workspace {
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
         let remote = cx.new(|cx| RemoteHub::new(config.clone(), config_file.clone(), vault.clone(), cx));
         let remote_events = cx.subscribe_in(&remote, window, Self::on_remote_event);
+        let remote_observe = cx.observe(&remote, |_, _, cx| cx.notify());
         let ix = Interaction::new(&config, cx);
         let mut ws = Workspace {
             home: false,
@@ -290,6 +293,7 @@ impl Workspace {
             remote,
             sftp: None,
             _remote_events: remote_events,
+            _remote_observe: remote_observe,
             _sftp_events: None,
         };
         ws.apply_seed(seed, window, cx);
@@ -533,22 +537,33 @@ impl Workspace {
 
     fn on_remote_event(&mut self, _hub: &Entity<RemoteHub>, ev: &RemoteEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            RemoteEvent::Open { profile, link } => {
-                let id = match self.prepared_session(link) {
+            RemoteEvent::Open { profile, link, split } => {
+                match self.prepared_session(link) {
                     Some(session) => {
                         let id = workspace_windows::alloc_id();
                         self.install_session(id, session, profile, window, cx);
-                        self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+                        let placed = split.filter(|t| self.has_active_pane(*t)).is_some_and(|target| {
+                            let tab = self.tabs.active_mut().expect("active tab checked");
+                            let ok = tab.panes.split(target, Axis::Horizontal, id);
+                            if ok {
+                                tab.focused = id;
+                                tab.maximized = false;
+                            }
+                            ok
+                        });
+                        if !placed {
+                            self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+                        }
                         self.remote.update(cx, |hub, _| hub.bind_pane(id));
-                        Some(id)
                     }
                     None => {
-                        let ok = self.create_tab(profile, window, cx);
+                        let ok = match split.filter(|t| self.has_active_pane(*t)) {
+                            Some(target) => self.split_profile(profile, Axis::Horizontal, target, window, cx),
+                            None => self.create_tab(profile, window, cx),
+                        };
                         self.workspace_launch_failed = !ok;
-                        None
                     }
-                };
-                let _ = id;
+                }
                 self.focus_active(window, cx);
                 cx.notify();
             }
@@ -622,6 +637,11 @@ impl Workspace {
     }
 
     fn new_tab(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(profile.kind, purrminal_config::ProfileKind::Ssh(_)) && !self.tabs.is_empty() {
+            self.remote.update(cx, |hub, cx| hub.open_profile(profile, None, window, cx));
+            cx.notify();
+            return;
+        }
         self.workspace_launch_failed = !self.create_tab(&profile, window, cx);
         self.focus_active(window, cx);
     }
@@ -1190,6 +1210,18 @@ impl Workspace {
         let Some(intent) = self.picker_open_intent() else { return };
         if intent.row != row || intent.picker_generation != generation { return; }
         let Some(profile) = self.profile_picker.as_ref().and_then(|p| p.profile(row)).cloned() else { return };
+        if matches!(profile.kind, purrminal_config::ProfileKind::Ssh(_)) {
+            // SSH runs through the connect card (host key, secrets, retry).
+            let split = match intent.destination {
+                PickerDestination::NewTab => None,
+                PickerDestination::SplitRight => intent.split_target,
+            };
+            self.dismiss_profile_picker();
+            self.workspace_launch_failed = false;
+            self.remote.update(cx, |hub, cx| hub.open_profile(profile, split, window, cx));
+            cx.notify();
+            return;
+        }
         let started = match intent.destination {
             PickerDestination::NewTab => self.create_tab(&profile, window, cx),
             PickerDestination::SplitRight => {
@@ -1372,9 +1404,13 @@ impl Workspace {
         if self.remote.read(cx).open {
             return;
         }
-        if self.sftp.as_ref().is_some_and(|p| p.read(cx).focus.contains_focused(window, cx)) {
+        if let Some(p) = self.sftp.as_ref().filter(|p| p.read(cx).focus.contains_focused(window, cx)) {
+            // An open sheet (rename, mkdir, chmod, preview…) takes every key.
+            if p.read(cx).has_sheet() {
+                return;
+            }
             let k = ev.keystroke.key.as_str();
-            if matches!(k, "up" | "down" | "enter" | "backspace" | "escape") || ev.keystroke.modifiers.control {
+            if matches!(k, "up" | "down" | "pageup" | "pagedown" | "enter" | "backspace" | "escape" | "space" | "delete" | "f2" | "f7") || ev.keystroke.modifiers.control {
                 return;
             }
         }
@@ -1983,6 +2019,7 @@ impl Workspace {
             width < full
         });
         let bell = bell.filter(|_| warning.is_none());
+        let link_stats = self.tabs.active().and_then(|tab| self.remote.read(cx).link_stats(tab.focused));
         let c = crate::design::tk().c;
         let ui_theme = crate::design::theme();
         let micro = |d: Div| crate::design::components::text_style(d, crate::design::tokens::typ::MICRO);
@@ -2013,6 +2050,9 @@ impl Workspace {
             .when_some(warning, |row, label| row.child(chip("vector-input-notice", label).min_w_0()))
             .when_some(bell, |row, label| row.child(chip("vector-bell-cue", label)))
             .child(div().flex_1().min_w_0())
+            .when_some(link_stats.filter(|_| !compact_chrome), |row, stats| row
+                .children(crate::remote::status::segments(&stats, width))
+                .child(crate::design::components::slash(c.line_strong, 12.)))
             .when(!compact_chrome, |row| row.child(micro(div()).flex_shrink_0().child(layout)))
             .when(!compact_chrome && width >= px(720.), |row| row
                 .child(crate::design::components::slash(c.line_strong, 12.))

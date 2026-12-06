@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -31,6 +32,9 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    negotiated: Mutex<Option<crate::Negotiated>>,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
 }
 
 /// A live session. Split it with [`SshSession::into_parts`] or use the
@@ -183,6 +187,27 @@ impl SshControl {
         g.closed
     }
 
+    /// Algorithms agreed for this connection (kex, cipher, MAC, host key).
+    pub fn negotiated(&self) -> Option<crate::Negotiated> {
+        self.shared.negotiated.lock().unwrap().clone()
+    }
+
+    /// Shell-channel payload bytes `(received, sent)` so far.
+    pub fn traffic(&self) -> (u64, u64) {
+        (self.shared.bytes_in.load(Ordering::Relaxed), self.shared.bytes_out.load(Ordering::Relaxed))
+    }
+
+    /// Round trip of an SSH-level ping (a global request the server must answer).
+    pub async fn ping_async(&self) -> Result<Duration, SshError> {
+        let h = self.forwards.handle.clone();
+        on_runtime(async move {
+            let t = std::time::Instant::now();
+            h.send_ping().await?;
+            Ok(t.elapsed())
+        })
+        .await
+    }
+
     /// Opens a new session channel on the same connection and starts
     /// `subsystem` on it (e.g. `"sftp"`), returning the raw byte stream.
     /// Tasks driving the stream live on [`crate::runtime()`].
@@ -310,6 +335,7 @@ pub(crate) struct Connected {
     pub server_key: Option<(String, String)>,
     pub banner: Option<String>,
     pub remote_map: RemoteMap,
+    pub negotiated: Option<crate::Negotiated>,
 }
 
 /// Opens the transport (jump host / proxy / direct), does the handshake,
@@ -363,6 +389,7 @@ pub(crate) fn connect_authenticated(
         let server_key = Arc::new(Mutex::new(None));
         let banner = Arc::new(Mutex::new(None));
         let remote_map: RemoteMap = Default::default();
+        let negotiated = Arc::new(Mutex::new(None));
         let agent_sock = cfg
             .agent_socket
             .clone()
@@ -380,6 +407,7 @@ pub(crate) fn connect_authenticated(
                 None
             },
             remote_forwards: remote_map.clone(),
+            negotiated: negotiated.clone(),
         };
         let mut rc = client::Config::default();
         if !cfg.keepalive_interval.is_zero() {
@@ -410,12 +438,14 @@ pub(crate) fn connect_authenticated(
         auth::authenticate(&mut handle, &cfg.user, &cfg.auth, agent_sock.as_deref()).await?;
         let server_key = server_key.lock().unwrap().clone();
         let banner = banner.lock().unwrap().clone();
+        let negotiated = negotiated.lock().unwrap().clone();
         Ok(Connected {
             handle,
             jumps,
             server_key,
             banner,
             remote_map,
+            negotiated,
         })
     })
 }
@@ -446,6 +476,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
             server_key,
             banner,
             remote_map,
+            negotiated,
             ..
         } = connect_authenticated(cfg.clone()).await?;
         let handle = Arc::new(handle);
@@ -507,6 +538,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
         let (out_tx, out_rx) = std_mpsc::channel::<Vec<u8>>();
         let shared = Arc::new(Shared::default());
+        *shared.negotiated.lock().unwrap() = negotiated;
         let task_shared = shared.clone();
         let task_forwards = forwards.clone();
         tokio::spawn(async move {
@@ -516,7 +548,10 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
             loop {
                 tokio::select! {
                     cmd = cmd_rx.recv(), if input_open => match cmd {
-                        Some(Cmd::Input(b)) => { if write.data_bytes(b).await.is_err() { break } }
+                        Some(Cmd::Input(b)) => {
+                            task_shared.bytes_out.fetch_add(b.len() as u64, Ordering::Relaxed);
+                            if write.data_bytes(b).await.is_err() { break }
+                        }
                         Some(Cmd::Resize(c, r)) => { let _ = write.window_change(c as u32, r as u32, 0, 0).await; }
                         Some(Cmd::Eof) => { let _ = write.eof().await; }
                         Some(Cmd::Close) => { let _ = write.close().await; break }
@@ -525,6 +560,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
                     },
                     msg = read.wait() => match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            task_shared.bytes_in.fetch_add(data.len() as u64, Ordering::Relaxed);
                             let _ = out_tx.send(data.to_vec());
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {

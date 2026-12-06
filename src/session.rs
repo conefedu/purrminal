@@ -1030,6 +1030,167 @@ mod target_tests {
         let s = Session::spawn_target_owned(t, GridSize { cols: 80, rows: 5 }, test_options(10)).unwrap();
         wait_for(&s, "hello from telnet");
     }
+
+    /// A small telnet server in-process: negotiates ECHO/SGA/NAWS with IAC,
+    /// records what the client answered, prints a banner and echoes lines
+    /// back as `remote: <line>`. Reached through the quick-connect parser,
+    /// exactly as the connection manager does it.
+    #[test]
+    fn telnet_quick_connect_live_with_negotiation() {
+        const IAC: u8 = 255;
+        const DO: u8 = 253;
+        const WILL: u8 = 251;
+        const SB: u8 = 250;
+        const SE: u8 = 240;
+        const ECHO: u8 = 1;
+        const SGA: u8 = 3;
+        const NAWS: u8 = 31;
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(&[IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, NAWS]).unwrap();
+            c.write_all(b"purrminal test telnetd\r\nlogin: ").unwrap();
+            let mut all = vec![];
+            let mut line = vec![];
+            let mut buf = [0u8; 256];
+            let mut i_state = 0u8; // 0 data, 1 after IAC, 2 option byte, 3 in SB, 4 SB+IAC
+            while let Ok(n) = c.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                let _ = seen_tx.send(all.clone());
+                for &b in &buf[..n] {
+                    i_state = match (i_state, b) {
+                        (0, IAC) => 1,
+                        (0, b'\r') => {
+                            let text = String::from_utf8_lossy(&line).to_string();
+                            line.clear();
+                            c.write_all(format!("\r\nremote: {text}\r\n$ ").as_bytes()).unwrap();
+                            0
+                        }
+                        (0, 0) | (0, b'\n') => 0,
+                        (0, b) => {
+                            line.push(b);
+                            c.write_all(&[b]).unwrap(); // server-side echo (we said WILL ECHO)
+                            0
+                        }
+                        (1, SB) => 3,
+                        (1, 251..=254) => 2,
+                        (1, _) | (2, _) => 0,
+                        (3, IAC) => 4,
+                        (3, _) => 3,
+                        (4, SE) => 0,
+                        (4, _) => 3,
+                        _ => 0,
+                    };
+                }
+            }
+        });
+        let q = purrminal_remote::parse_quick(&format!("telnet://127.0.0.1:{port}")).unwrap();
+        let p = q.to_profile("tester");
+        assert!(matches!(p.kind, ProfileKind::Telnet(_)));
+        let t = Target::for_profile(&p, &Config::default(), &no_vault()).unwrap();
+        let mut s = Session::spawn_target_owned(t, GridSize { cols: 80, rows: 8 }, test_options(10)).unwrap();
+        wait_for(&s, "login:");
+        // Input is admitted once the transport is published; retry briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ = s.write(b"whoami\r");
+            if tests::screen_text_pub(&s.term).contains("remote: whoami") {
+                break;
+            }
+            let _ = s.events.recv_timeout(std::time::Duration::from_millis(300));
+            if tests::screen_text_pub(&s.term).contains("remote: whoami") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no echo: {}", tests::screen_text_pub(&s.term));
+        }
+        // The client answered our options: DO ECHO, DO SGA, WILL NAWS + an 80x8 NAWS report.
+        let mut answered = vec![];
+        while let Ok(v) = seen_rx.try_recv() {
+            answered = v;
+        }
+        let has = |pat: &[u8]| answered.windows(pat.len()).any(|w| w == pat);
+        assert!(has(&[IAC, DO, ECHO]), "{answered:?}");
+        assert!(has(&[IAC, DO, SGA]), "{answered:?}");
+        assert!(has(&[IAC, WILL, NAWS]), "{answered:?}");
+        assert!(has(&[IAC, SB, NAWS, 0, 80, 0, 8, IAC, SE]), "{answered:?}");
+    }
+
+    /// Serial end to end over a socat pty pair: quick-connect `path@baud`,
+    /// device → terminal and terminal → device.
+    #[test]
+    fn serial_quick_connect_live_over_socat() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let Ok(mut socat) = Command::new("socat")
+            .arg(format!("pty,raw,echo=0,link={}", a.display()))
+            .arg(format!("pty,raw,echo=0,link={}", b.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            eprintln!("socat not installed; skipping");
+            return;
+        };
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(a.exists() && b.exists()) {
+            assert!(std::time::Instant::now() < deadline, "socat did not create ptys");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _guard = Kill(std::mem::replace(&mut socat, Command::new("true").spawn().unwrap()));
+        let q = purrminal_remote::parse_quick(&format!("{}@115200", a.display())).unwrap();
+        let p = q.to_profile("tester");
+        assert!(matches!(p.kind, ProfileKind::Serial(_)), "{:?}", p.kind);
+        let t = Target::for_profile(&p, &Config::default(), &no_vault()).unwrap();
+        let mut s = Session::spawn_target_owned(t, GridSize { cols: 80, rows: 6 }, test_options(10)).unwrap();
+        let mut dev = std::fs::OpenOptions::new().read(true).write(true).open(&b).unwrap();
+        // Device → terminal (repeat until the session has opened its end).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !tests::screen_text_pub(&s.term).contains("U-Boot ready") {
+            dev.write_all(b"U-Boot ready\r\n").unwrap();
+            let _ = s.events.recv_timeout(std::time::Duration::from_millis(300));
+            assert!(std::time::Instant::now() < deadline, "device text not shown: {}", tests::screen_text_pub(&s.term));
+        }
+        // Terminal → device.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut reader = dev.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut got = vec![];
+            let mut buf = [0u8; 64];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(9).any(|w| w == b"printenv\r") {
+                    let _ = tx.send(got);
+                    return;
+                }
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let _ = s.write(b"printenv\r");
+            if rx.recv_timeout(std::time::Duration::from_millis(500)).is_ok() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "device never received input");
+        }
+    }
 }
 
 #[cfg(test)]

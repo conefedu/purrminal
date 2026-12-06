@@ -174,3 +174,66 @@ fn sftp_browse_upload_download_with_progress_rows() {
     assert_eq!(queue.lock().unwrap().get(cid).unwrap().state, TransferState::Cancelled);
     assert!(!local_dir.path().join("c.bin").exists());
 }
+
+/// The SFTP panel's file operations against a real server: mkdir, rename
+/// (with the panel's name validation), chmod through the permissions model,
+/// preview via a bounded read, and recursive delete.
+#[test]
+fn sftp_file_operations_for_the_panel() {
+    use purrminal_remote::fileops::{classify, validate_name, ModeBits, NameError, Preview, PREVIEW_BYTES};
+    require_sshd!();
+    let s = TestSshd::start();
+    let sess = connect_blocking(base(&s, UnknownHostAction::AcceptNew)).expect("connect");
+    let ctl = sess.control();
+    let sftp = block_on(async move { purrminal_sftp::Sftp::open(&ctl).await }).expect("sftp subsystem");
+    let root = s.path("ops");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.display().to_string();
+    // mkdir
+    let d = format!("{root}/logs");
+    let d2 = d.clone();
+    { let sf = sftp.clone(); block_on(async move { sf.mkdir(&d2).await }).unwrap(); }
+    assert!(std::path::Path::new(&d).is_dir());
+    // a text file and a binary file
+    std::fs::write(format!("{d}/app.log"), "boot ok\nlistening on :8080\n").unwrap();
+    std::fs::write(format!("{d}/core.bin"), [0u8, 159, 146, 150, 1, 2, 3]).unwrap();
+    // rename with validation
+    let (sf, dd) = (sftp.clone(), d.clone());
+    let names: Vec<String> = block_on(async move { sf.list(&dd).await }).unwrap().into_iter().map(|e| e.name).collect();
+    let siblings: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(validate_name("core.bin", &siblings, Some("app.log")), Err(NameError::Exists));
+    assert_eq!(validate_name("a/b", &siblings, Some("app.log")), Err(NameError::Slash));
+    assert_eq!(validate_name("server.log", &siblings, Some("app.log")), Ok("server.log".into()));
+    let (from, to) = (format!("{d}/app.log"), format!("{d}/server.log"));
+    { let sf = sftp.clone(); block_on(async move { sf.rename(&from, &to).await }).unwrap(); }
+    assert!(std::path::Path::new(&format!("{d}/server.log")).exists());
+    // chmod 640 via the grid model
+    let mut bits = ModeBits(0o644);
+    bits.toggle(1, 1); // group write on: 664
+    assert_eq!(bits.octal(), "664");
+    bits.toggle(1, 1); // and off again: 644
+    bits.toggle(2, 0); // others read off: 640
+    assert_eq!(bits.octal(), "640");
+    let (p, m) = (format!("{d}/server.log"), bits.0);
+    { let sf = sftp.clone(); block_on(async move { sf.chmod(&p, m).await }).unwrap(); }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(format!("{d}/server.log")).unwrap().permissions().mode() & 0o777, 0o640);
+    // preview: text and binary
+    let (sf, p) = (sftp.clone(), format!("{d}/server.log"));
+    let head = block_on(async move { sf.read_head(&p, PREVIEW_BYTES).await }).unwrap();
+    match classify(&head, head.len() as u64) {
+        Preview::Text { lines, truncated } => {
+            assert_eq!(lines, vec!["boot ok".to_string(), "listening on :8080".to_string()]);
+            assert!(!truncated);
+        }
+        other => panic!("{other:?}"),
+    }
+    let (sf, p) = (sftp.clone(), format!("{d}/core.bin"));
+    let head = block_on(async move { sf.read_head(&p, 4).await }).unwrap();
+    assert_eq!(head.len(), 4, "read_head honours the byte cap");
+    assert!(matches!(classify(&head, 7), Preview::Binary { .. }));
+    // recursive delete
+    let dd = d.clone();
+    { let sf = sftp.clone(); block_on(async move { sf.delete(&dd).await }).unwrap(); }
+    assert!(!std::path::Path::new(&d).exists());
+}

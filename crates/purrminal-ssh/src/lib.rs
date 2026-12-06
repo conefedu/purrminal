@@ -21,11 +21,26 @@ mod hostkeys;
 pub mod proxy;
 mod session;
 
-pub use auth::AuthMethod;
+pub use auth::{AgentKey, AuthMethod};
+
+/// Blocking [`auth::agent_keys`] on the crate runtime.
+pub fn agent_keys_blocking(socket: Option<&std::path::Path>) -> Result<Vec<AgentKey>, SshError> {
+    let socket = socket.map(|p| p.to_path_buf());
+    block_on(async move { auth::agent_keys(socket.as_deref()).await })
+}
 pub use forward::{ActiveForward, ForwardKind, PortForward};
 pub use hostkeys::{HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyPrompt, HostKeyStatus, UnknownHostAction};
 pub use proxy::Transport;
 pub use session::{SshControl, SshReader, SshSession, SshWriter};
+
+/// Algorithms agreed in the key exchange, for status displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Negotiated {
+    pub kex: String,
+    pub cipher: String,
+    pub mac: String,
+    pub host_key: String,
+}
 // ConnectStep and ProgressHook are defined below.
 
 use std::ffi::OsString;

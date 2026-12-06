@@ -6,12 +6,14 @@
 
 pub mod catalog;
 pub mod editor;
+pub mod fileops;
 pub mod flow;
 pub mod forwards;
 pub mod humanize;
 pub mod paths;
 pub mod quick;
 pub mod recents;
+pub mod sshconfig;
 pub mod transfers;
 
 pub use catalog::{Catalog, CatalogRow, Filter};
