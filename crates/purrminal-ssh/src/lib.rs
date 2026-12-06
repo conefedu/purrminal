@@ -299,6 +299,16 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Runs `fut` to completion on the crate runtime from synchronous code
+/// (e.g. a GPUI background thread). Don't call it from async code.
+pub fn block_on<T: Send + 'static>(fut: impl std::future::Future<Output = T> + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime().spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv().expect("task on the purrminal-ssh runtime panicked")
+}
+
 /// Connects, authenticates and opens the shell/command channel.
 pub async fn connect(cfg: SshConfig) -> Result<SshSession, SshError> {
     session::connect(cfg).await

@@ -527,7 +527,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-lite 2.6.1",
- "gloo-timers",
+ "gloo-timers 0.3.0",
  "kv-log-macro",
  "log",
  "memchr",
@@ -1650,6 +1650,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dashmap"
+version = "6.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
+dependencies = [
+ "cfg-if",
+ "crossbeam-utils",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2639,6 +2653,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "glow"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3529,10 +3555,12 @@ checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5060,6 +5088,124 @@ dependencies = [
 ]
 
 [[package]]
+name = "purrminal"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "dirs 6.0.0",
+ "env_logger",
+ "flume",
+ "gpui",
+ "libc",
+ "log",
+ "portable-pty",
+ "purrminal-config",
+ "purrminal-keymap",
+ "purrminal-serial",
+ "purrminal-session",
+ "purrminal-ssh",
+ "purrminal-telnet",
+ "purrminal-themes",
+ "purrminal-vault",
+ "serde",
+ "tempfile",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "purrminal-config"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "purrminal-keymap",
+ "purrminal-themes",
+ "serde",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "purrminal-keymap"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-serial"
+version = "0.1.0"
+dependencies = [
+ "purrminal-config",
+ "purrminal-session",
+ "serialport",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "purrminal-session"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-sftp"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "purrminal-ssh",
+ "russh-sftp",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "purrminal-ssh"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "log",
+ "purrminal-config",
+ "purrminal-session",
+ "russh",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "purrminal-telnet"
+version = "0.1.0"
+dependencies = [
+ "purrminal-config",
+ "purrminal-session",
+]
+
+[[package]]
+name = "purrminal-themes"
+version = "0.1.0"
+
+[[package]]
+name = "purrminal-vault"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "base64",
+ "cbc 0.1.2",
+ "getrandom 0.3.4",
+ "hex",
+ "keyring",
+ "pbkdf2 0.12.2",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5600,6 +5746,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "russh-sftp"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b8067d56cde438de09db20be974be92118b85d671c7f50ea3b37cf9011760f0"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "dashmap",
+ "gloo-timers 0.4.1",
+ "jiff",
+ "log",
+ "serde",
+ "serde_bytes",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "russh-util"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5985,6 +6151,16 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde_bytes"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -6765,112 +6941,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "purrminal-config"
-version = "0.1.0"
-dependencies = [
- "pretty_assertions",
- "serde",
- "serde_yaml",
- "purrminal-keymap",
- "purrminal-themes",
- "tempfile",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "purrminal"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "dirs 6.0.0",
- "env_logger",
- "flume",
- "gpui",
- "libc",
- "log",
- "portable-pty",
- "serde",
- "purrminal-config",
- "purrminal-keymap",
- "purrminal-serial",
- "purrminal-session",
- "purrminal-ssh",
- "purrminal-telnet",
- "purrminal-themes",
- "purrminal-vault",
- "tempfile",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "purrminal-keymap"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-serial"
-version = "0.1.0"
-dependencies = [
- "serialport",
- "purrminal-config",
- "purrminal-session",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "purrminal-session"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-ssh"
-version = "0.1.0"
-dependencies = [
- "dirs 6.0.0",
- "log",
- "russh",
- "purrminal-config",
- "purrminal-session",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "purrminal-telnet"
-version = "0.1.0"
-dependencies = [
- "purrminal-config",
- "purrminal-session",
-]
-
-[[package]]
-name = "purrminal-themes"
-version = "0.1.0"
-
-[[package]]
-name = "purrminal-vault"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
- "base64",
- "cbc 0.1.2",
- "getrandom 0.3.4",
- "hex",
- "keyring",
- "pbkdf2 0.12.2",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
 name = "taffy"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7103,6 +7173,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

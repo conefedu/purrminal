@@ -183,6 +183,53 @@ impl SshControl {
         g.closed
     }
 
+    /// Opens a new session channel on the same connection and starts
+    /// `subsystem` on it (e.g. `"sftp"`), returning the raw byte stream.
+    /// Tasks driving the stream live on [`crate::runtime()`].
+    pub async fn open_subsystem_async(&self, subsystem: &str) -> Result<BoxedIo, SshError> {
+        let h = self.forwards.handle.clone();
+        let name = subsystem.to_string();
+        on_runtime(async move {
+            let mut ch = h.channel_open_session().await?;
+            ch.request_subsystem(true, name.as_str()).await?;
+            loop {
+                match ch.wait().await {
+                    Some(ChannelMsg::Success) => break,
+                    Some(ChannelMsg::Failure) | Some(ChannelMsg::Close) | None => {
+                        return Err(SshError::Refused("subsystem"))
+                    }
+                    Some(_) => continue,
+                }
+            }
+            Ok(Box::new(ch.into_stream()) as BoxedIo)
+        })
+        .await
+    }
+
+    /// Runs `command` on the same connection without a PTY and returns its
+    /// stdout and exit status (for small helpers such as `realpath`).
+    pub async fn exec_async(&self, command: &str) -> Result<(Vec<u8>, Option<u32>), SshError> {
+        let h = self.forwards.handle.clone();
+        let cmd = command.to_string();
+        on_runtime(async move {
+            let mut ch = h.channel_open_session().await?;
+            ch.exec(true, cmd.as_bytes()).await?;
+            let mut out = vec![];
+            let mut status = None;
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                    ChannelMsg::Failure => return Err(SshError::Refused("exec")),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            Ok((out, status))
+        })
+        .await
+    }
+
     /// Active port forwards.
     pub fn forwards(&self) -> Vec<ActiveForward> {
         self.forwards.list()
