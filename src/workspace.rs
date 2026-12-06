@@ -1667,6 +1667,20 @@ impl Workspace {
             let tab_el = tab_el.when(group_edge && !side, |d| d.border_r_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())))
                 .when(group_edge && side, |d| d.border_b_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())));
             let tab_el = self.render_tab_drag_source(tab_el, i, tab_id, &title, side, cx);
+            // Compact pinned tabs hide their title: a design-system tooltip
+            // names them, with the jump shortcut and live state.
+            let tab_el = if compact_pin {
+                let shortcut = (i < 9).then(|| self.shortcut_label(&format!("tab-{}", i + 1))).flatten();
+                let mut detail = format!("{} · {panes} {}", self.tr("Pinned"), self.tr(if panes == 1 { "pane" } else { "panes" }));
+                if bell {
+                    detail.push_str(&format!(" · {}", self.tr("bell")));
+                } else if activity {
+                    detail.push_str(&format!(" · {}", self.tr("new output")));
+                }
+                tab_el.tooltip(crate::design::components::tooltip_detail(title.clone(), shortcut.as_deref(), detail))
+            } else {
+                tab_el
+            };
             let accent = div().flex_shrink_0()
                 .when(side, |d| d.w(px(2.)).h_full())
                 .when(!side, |d| d.h(px(2.)).mx(px(7.)).mr(px(if compact_pin { 7. } else { 17. })))

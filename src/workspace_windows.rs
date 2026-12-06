@@ -320,7 +320,7 @@ impl Workspace {
                     if n.skipped > 0 {
                         detail.push_str(&format!(" · {} {}", n.skipped, self.tr("remote panes not reconnected")));
                     }
-                    self.toast(self.tr("Session restored").to_string(), Some(detail), ToastTone::Success, cx);
+                    self.toast_for(self.tr("Session restored").to_string(), Some(detail), ToastTone::Success, 3600, cx);
                 }
             }
         }

@@ -82,6 +82,7 @@ impl ToastTone {
 }
 
 pub(super) struct Toast {
+    hold_ms: u64,
     id: u64,
     title: String,
     detail: Option<String>,
@@ -253,6 +254,10 @@ impl Workspace {
     // ───────────────────────────── toasts ─────────────────────────────
 
     pub(super) fn toast(&mut self, title: impl Into<String>, detail: Option<String>, tone: ToastTone, cx: &mut Context<Self>) {
+        self.toast_for(title, detail, tone, durations::TOAST_HOLD, cx);
+    }
+
+    pub(super) fn toast_for(&mut self, title: impl Into<String>, detail: Option<String>, tone: ToastTone, hold_ms: u64, cx: &mut Context<Self>) {
         let id = self.ix.next_toast;
         self.ix.next_toast += 1;
         let now = Instant::now();
@@ -260,9 +265,9 @@ impl Workspace {
         if self.ix.toasts.len() >= 3 {
             self.ix.toasts.remove(0);
         }
-        self.ix.toasts.push(Toast { id, title: title.into(), detail, tone, presence: Presence::enter(now) });
+        self.ix.toasts.push(Toast { id, title: title.into(), detail, tone, presence: Presence::enter(now), hold_ms });
         let motion = self.ix.motion;
-        let hold = Duration::from_millis(durations::TOAST_HOLD);
+        let hold = Duration::from_millis(hold_ms);
         let exit = motion.duration(durations::BASE);
         let hold_timer = cx.background_executor().timer(hold);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -302,7 +307,7 @@ impl Workspace {
             // this stack owns ordering and the exit fade.
             let exit = if t.presence.is_exiting() { v } else { 1. };
             let card = dc::toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(),
-                t.title.clone(), t.detail.clone().unwrap_or_default(), Duration::from_millis(durations::TOAST_HOLD));
+                t.title.clone(), t.detail.clone().unwrap_or_default(), Duration::from_millis(t.hold_ms));
             stack = stack.child(div().id(("toast", t.id)).relative().left(px(lerp(24., 0., exit))).opacity(exit).child(card));
         }
         if animating {
@@ -313,7 +318,7 @@ impl Workspace {
 
     // ───────────────────────────── palette ─────────────────────────────
 
-    fn shortcut_label(&self, id: &str) -> Option<String> {
+    pub(super) fn shortcut_label(&self, id: &str) -> Option<String> {
         let km = Self::keymap_for(&self.config);
         km.bindings.get(id).and_then(|seqs| seqs.first()).map(|s| s.to_string().replace('-', "+"))
     }
