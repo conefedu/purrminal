@@ -2,6 +2,7 @@
 
 mod actions;
 mod config_file;
+mod cursor_motion;
 mod fuzzy;
 mod i18n;
 #[cfg(feature = "settings-ui")]
