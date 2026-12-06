@@ -38,6 +38,9 @@ mod workspace_welcome;
 use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 #[path = "workspace_side_tabs.rs"]
 mod workspace_side_tabs;
+#[path = "workspace_interaction.rs"]
+mod workspace_interaction;
+use workspace_interaction::{Interaction, ToastTone};
 use workspace_side_tabs::SideTabReveal;
 
 pub struct Tab {
@@ -156,6 +159,8 @@ pub struct Workspace {
     bell_expiry: Option<Task<()>>,
     copy_drag: Rc<CopyDrag>,
     focus_sync_pending: bool,
+    /// Palette, toasts, context menu, tab gestures, broadcast (see workspace_interaction.rs).
+    ix: Interaction,
     _window_activation: Subscription,
 }
 
@@ -197,6 +202,7 @@ impl Workspace {
             ws.queue_protocol_focus_sync(window, cx);
         });
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
+        let ix = Interaction::new(&config, cx);
         let mut ws = Workspace {
             home: false,
             gallery: None,
@@ -263,6 +269,7 @@ impl Workspace {
             bell_expiry: None,
             copy_drag,
             focus_sync_pending: false,
+            ix,
             _window_activation: window_activation,
         };
         let profile = initial.unwrap_or_else(|| ws.config.default_profile());
@@ -287,6 +294,15 @@ impl Workspace {
                 }
             }
         }
+        for (action, keys) in crate::actions::EXTENSION_DEFAULTS {
+            if !config.hotkeys.contains_key(*action) {
+                for key in *keys {
+                    if let Ok(seq) = purrminal_keymap::KeySequence::parse(key) {
+                        km.bind(action, seq);
+                    }
+                }
+            }
+        }
         // Imported bindings stay in Config, but an action we cannot run must
         // not reserve a chord prefix or win a duplicate match over a live one.
         km.bindings.retain(|id, _| {
@@ -303,6 +319,7 @@ impl Workspace {
             self.bell_context_since = Instant::now();
         }
         self.copy_drag.set_preference(config.terminal.copy_on_select);
+        self.ix.motion = crate::motion::Motion::new(config.appearance.reduced_motion);
         self.matcher.set_keymap(Self::keymap_for(&config));
         let configured_font = config.appearance.effective_font_size();
         // Keep temporary keyboard zoom for an unrelated settings edit.
@@ -406,6 +423,22 @@ impl Workspace {
                 cx.notify();
             }
             TerminalEvent::Exited { keep: false } => this.close_pane(id, window, cx),
+            TerminalEvent::Output => {
+                let visible = this.tabs.active().is_some_and(|t| t.panes.contains(id));
+                if !visible && this.ix.activity.insert(id) { cx.notify(); }
+            }
+            TerminalEvent::BellRang => {
+                let visible = window.is_window_active() && this.tabs.active().is_some_and(|t| t.panes.contains(id));
+                if !visible && this.ix.bells.insert(id) { cx.notify(); }
+            }
+            TerminalEvent::Copied(n) => this.copied_toast(*n, cx),
+            TerminalEvent::ContextMenu { position, link, has_selection } => {
+                if this.is_terminal_pointer_target(id) {
+                    this.open_context_menu(id, *position, link.clone(), *has_selection, window, cx);
+                }
+            }
+            TerminalEvent::Broadcast(bytes) => this.mirror_input(id, bytes, cx),
+            TerminalEvent::LinkOpened { target, ok } => this.link_toast(target.clone(), *ok, cx),
             TerminalEvent::Focused => {
                 if !view.read(cx).focus_handle.is_focused(window) {
                     this.copy_drag.cancel_owner(id);
@@ -436,12 +469,16 @@ impl Workspace {
             }
         }).detach();
         self.terminals.insert(id, view);
+        self.remember_profile(id, profile);
         Some(id)
     }
 
     fn create_tab(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.spawn_terminal(profile, window, cx) else { return false };
         self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+        if self.tabs.len() > 1 {
+            self.ix.tab_born.insert(id, Instant::now());
+        }
         true
     }
 
@@ -483,6 +520,8 @@ impl Workspace {
         }
         tab.focused = id;
         tab.maximized = false;
+        self.flash_focus(id);
+        self.sync_broadcast(cx);
         true
     }
 
@@ -490,7 +529,17 @@ impl Workspace {
         self.copy_drag.cancel_owner(id);
         self.terminals.remove(&id);
         self.schemes.remove(&id);
+        if self.ix.menu.as_ref().is_some_and(|m| m.pane == id) { self.ix.menu = None; }
         let Some(i) = self.tabs.position(|t| t.panes.contains(id)) else { return };
+        if self.tabs.get(i).is_some_and(|t| t.panes.leaves().len() == 1) {
+            let tab = self.tabs.get(i).expect("tab exists");
+            let snapshot = Tab { id: tab.id, panes: tab.panes.clone(), focused: tab.focused, maximized: false, name: None };
+            self.remember_closed_tab(&snapshot);
+        } else {
+            self.ix.pane_profiles.remove(&id);
+            self.ix.activity.remove(&id);
+            self.ix.bells.remove(&id);
+        }
         let tab = self.tabs.get_mut(i).expect("position returned an existing tab");
         if let Some(rest) = tab.panes.clone().remove(id) {
             if tab.focused == id {
@@ -498,6 +547,7 @@ impl Workspace {
             }
             tab.panes = rest;
             tab.maximized = false;
+            self.sync_broadcast(cx);
         } else {
             self.tabs.close(i);
             if self.tabs.is_empty() {
@@ -509,7 +559,11 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ix.rename.as_ref().is_some_and(|r| self.tabs.get(i).is_some_and(|t| t.id == r.tab_id)) {
+            self.ix.rename = None;
+        }
         if let Some(tab) = self.tabs.close(i) {
+            self.remember_closed_tab(&tab);
             for id in tab.panes.leaves() {
                 self.copy_drag.cancel_owner(id);
                 self.terminals.remove(&id);
@@ -537,7 +591,7 @@ impl Workspace {
         #[cfg(feature = "settings-ui")]
         if self.settings.is_some() { return false; }
         self.profile_picker.is_none() && self.picker_preview.is_none()
-            && self.paste_confirmation.is_none()
+            && self.paste_confirmation.is_none() && !self.ix.palette_open()
             && self.tabs.active().is_some_and(|tab| {
                 if tab.maximized { tab.focused == id } else { tab.panes.contains(id) }
             })
@@ -613,6 +667,28 @@ impl Workspace {
         self.divider_drag = None;
         // Keep the active pane's native title even while an overlay owns focus.
         self.sync_window_title(window, cx);
+        self.clear_active_activity();
+        if self.ix.palette_open() {
+            window.focus(&self.ix.palette_focus);
+            cx.notify();
+            return;
+        }
+        if self.ix.menu_open() {
+            if self.ix.menu.as_ref().is_some_and(|m| self.has_active_pane(m.pane)) {
+                window.focus(&self.ix.menu_focus);
+                cx.notify();
+                return;
+            }
+            self.ix.menu = None;
+        }
+        if let Some(r) = &self.ix.rename {
+            if self.tabs.iter().any(|t| t.id == r.tab_id) {
+                window.focus(&self.ix.rename_focus);
+                cx.notify();
+                return;
+            }
+            self.ix.rename = None;
+        }
         if let Some(deck) = &self.deck {
             if self.tabs.active().is_some_and(|t| t.focused == deck.pane) && self.has_active_pane(deck.pane) {
                 window.focus(&self.deck_focus);
@@ -814,6 +890,14 @@ impl Workspace {
     }
 
     fn nav(&mut self, dir: Option<Direction>, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.tabs.active().map(|t| t.focused);
+        self.nav_inner(dir, forward, window, cx);
+        if let Some(after) = self.tabs.active().map(|t| t.focused) && Some(after) != before {
+            self.flash_focus(after);
+        }
+    }
+
+    fn nav_inner(&mut self, dir: Option<Direction>, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.active_mut() {
             let next = match dir {
                 Some(d) => t.panes.neighbor(t.focused, d),
@@ -993,6 +1077,15 @@ impl Workspace {
         if action != Action::Workbench && self.dismiss_deck(cx) {
             self.focus_active(window, cx);
         }
+        if action != Action::CommandPalette && self.ix.palette_open() {
+            self.close_palette(false, window, cx);
+        }
+        if self.ix.menu_open() {
+            self.close_menu(window, cx);
+        }
+        if action != Action::RenameTab && self.ix.rename.is_some() {
+            self.finish_rename(true, window, cx);
+        }
         // Toolbar actions leave the confirmation without sending its snapshot.
         if self.paste_confirmation.is_some() {
             self.finish_paste(false, window, cx);
@@ -1024,11 +1117,15 @@ impl Workspace {
                 self.focus_active(window, cx);
             }
             Action::MoveTabLeft => {
+                let before = self.tab_order();
                 self.tabs.move_active_left();
+                self.note_tab_moves(&before);
                 cx.notify();
             }
             Action::MoveTabRight => {
+                let before = self.tab_order();
                 self.tabs.move_active_right();
+                self.note_tab_moves(&before);
                 cx.notify();
             }
             Action::SelectTab(i) => {
@@ -1075,6 +1172,8 @@ impl Workspace {
             Action::PaneMaximize => {
                 if let Some(t) = self.tabs.active_mut() {
                     t.maximized = !t.maximized;
+                    let zoomed = t.maximized;
+                    self.ix.zoom_since = zoomed.then(Instant::now);
                 }
                 cx.notify();
             }
@@ -1087,6 +1186,29 @@ impl Workspace {
             Action::Settings => {
                 #[cfg(feature = "settings-ui")]
                 self.toggle_settings(window, cx);
+            }
+            Action::CommandPalette => self.toggle_palette(window, cx),
+            Action::PaneFocusAll => self.toggle_broadcast(cx),
+            Action::PinTab => {
+                if let Some(id) = self.tabs.active().map(|t| t.id) {
+                    self.toggle_pin(id, cx);
+                }
+            }
+            Action::RenameTab => {
+                if let Some(id) = self.tabs.active().map(|t| t.id) {
+                    if self.ix.rename.as_ref().is_some_and(|r| r.tab_id == id) {
+                        self.finish_rename(true, window, cx);
+                    } else {
+                        self.begin_rename(id, window, cx);
+                    }
+                }
+            }
+            Action::ReopenTab => self.reopen_tab(window, cx),
+            Action::Clear => {
+                if let Some(t) = term {
+                    t.update(cx, |t, cx| t.clear_scrollback(cx));
+                    self.toast(self.tr("Scrollback cleared").to_string(), None, ToastTone::Accent, cx);
+                }
             }
         }
     }
@@ -1140,6 +1262,15 @@ impl Workspace {
             meta: m.platform,
             key: key.clone(),
         }.to_tabby();
+        if self.ix.menu_open() {
+            return self.menu_key(ev, &key, window, cx);
+        }
+        if self.ix.rename.is_some() && self.ix.rename_focus.is_focused(window) {
+            return self.rename_key(ev, &key, window, cx);
+        }
+        if self.ix.palette_open() {
+            return self.palette_key(ev, &key, stroke, window, cx);
+        }
         if self.deck.is_some() {
             return self.deck_key(ev, &key, stroke, window, cx);
         }
@@ -1314,10 +1445,11 @@ impl Workspace {
             MatchResult::Action(id) => match Action::from_id(&id) {
                 Some(action) => {
                     cx.stop_propagation();
-                    let toggles_overlay = matches!(action, Action::Settings | Action::ProfileSelector | Action::Search | Action::Workbench);
+                    let toggles_overlay = matches!(action, Action::Settings | Action::ProfileSelector | Action::Search
+                        | Action::Workbench | Action::CommandPalette | Action::RenameTab);
                     // Settings holds focus while the PTY is hidden. Do not
                     // activate terminal shortcuts in a pane the user cannot see.
-                    if (!settings_open || matches!(action, Action::Settings | Action::ProfileSelector))
+                    if (!settings_open || matches!(action, Action::Settings | Action::ProfileSelector | Action::CommandPalette))
                         && (!toggles_overlay || !ev.is_held)
                     {
                         if toggles_overlay {
@@ -1404,23 +1536,47 @@ impl Workspace {
             div().id("tab-strip").flex().flex_row().flex_1().min_w_0().h_full()
                 .overflow_x_scroll().track_scroll(&self.tab_strip_scroll)
         };
+        let now = Instant::now();
+        let pinned_count = self.tabs.pinned_count();
+        let mut cells: Vec<AnyElement> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             // A tab to the left can exit between mouse-down and mouse-up.
             // Keep GPUI's click state and callback bound to the session, not its slot.
             let tab_id = tab.id;
             let is_active = Some(i) == active;
+            let pinned = self.tabs.is_pinned(i);
+            let renaming = self.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab_id);
             let title = tab.name.clone().or_else(|| {
                 let title = &self.terminals.get(&tab.focused)?.read(cx).title;
                 (!title.trim().is_empty()).then(|| title.clone())
             }).unwrap_or_else(|| self.tr("Untitled terminal").to_owned());
             let panes = tab.panes.leaves().len();
+            let (activity, bell) = if is_active { (false, false) } else { self.tab_marks(tab) };
+            let broadcasting = self.ix.broadcast.contains(&tab_id) && panes > 1;
+            let compact_pin = pinned && !side && !renaming;
+            let title_el = if renaming {
+                self.render_rename_field(cx)
+            } else if compact_pin {
+                div().into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .when(side, |title| title.min_w_0())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(if is_active { vector::TEXT() } else { vector::DIM() }))
+                    .child(title.clone())
+                    .into_any_element()
+            };
             let row = div()
                 .flex_1()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(if compact { 5. } else { 8. }))
-                .px(px(if compact { 6. } else { 9. }))
+                .gap(px(if compact || compact_pin { 5. } else { 8. }))
+                .px(px(if compact || compact_pin { 6. } else { 9. }))
+                .when(compact_pin, |row| row.justify_center())
                 .when(side, |row| row.min_w_0())
                 .child(
                     crate::design::components::text_style(div(), crate::design::tokens::typ::MICRO)
@@ -1430,21 +1586,20 @@ impl Workspace {
                         .text_color(rgb(if is_active { vector::ACCENT() } else { vector::DIM() }))
                         .child(format!("{:02}", i + 1)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .when(side, |title| title.min_w_0())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(rgb(if is_active { vector::TEXT() } else { vector::DIM() }))
-                        .child(title),
-                )
-                .when(panes > 1 && !compact, |d| {
+                .when(pinned, |d| d.child(div().flex_shrink_0().text_size(px(9.))
+                    .text_color(rgb(if is_active { vector::ACCENT() } else { vector::DIM() })).child("▲")))
+                .child(title_el)
+                .when(broadcasting, |d| d.child(div().flex_shrink_0().text_size(px(9.))
+                    .text_color(rgb(workspace_interaction::ix::WARNING())).child("BC")))
+                .when(bell, |d| d.child(div().flex_shrink_0().text_size(px(10.))
+                    .text_color(rgb(workspace_interaction::ix::WARNING())).child("◆")))
+                .when(activity && !bell, |d| d.child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full()
+                    .bg(rgb(vector::ACCENT()))))
+                .when(panes > 1 && !compact && !compact_pin, |d| {
                     d.child(crate::design::components::text_style(div(), crate::design::tokens::typ::MICRO)
                         .flex_shrink_0().text_color(rgb(vector::DIM())).child(format!("×{panes}")))
                 })
-                .child(
+                .when(!pinned && !self.config.appearance.hide_close_button, |d| d.child(
                     div()
                         .id(("close", tab_id))
                         .when(side, |close| close.flex_shrink_0())
@@ -1452,6 +1607,7 @@ impl Workspace {
                         .rounded(px(3.))
                         .text_color(rgb(vector::DIM()))
                         .hover(|s| s.bg(rgb(vector::TAG_ACTIVE())).text_color(rgb(vector::TEXT())))
+                        .active(|s| s.bg(rgb(workspace_interaction::ix::PRESSED())))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if let Some(index) = this.tabs.position(|tab| tab.id == tab_id) {
@@ -1459,18 +1615,23 @@ impl Workspace {
                             }
                         }))
                         .child("×"),
-                );
-            let tab = div()
+                ));
+            let target_w = if compact_pin { 52. } else if is_active { 184. } else { 152. };
+            let width = self.tab_width(tab_id, target_w, now, window);
+            let offset = if side { 0. } else { self.tab_offset(tab_id, now, window) };
+            let tab_el = div()
                     .id(("tab", tab_id))
+                    .relative()
                     .flex()
                     .when(side, |tab| tab.flex_row().w_full().h(px(36.)).border_b_1())
-                    .when(!side, |tab| tab.flex_col().h_full().w(px(if is_active { 184. } else { 152. })).border_r_1())
+                    .when(!side, |tab| tab.flex_col().h_full().w(px(width)).left(px(offset)).border_r_1())
                     .flex_shrink_0()
-                    .relative()
+                    .overflow_hidden()
                     .border_color(rgb(vector::LINE()))
                     .when(is_active, |d| d.bg(rgb(vector::ACTIVE())))
                     .when(!is_active, |d| d.hover(|s| s.bg(rgb(vector::HOVER()))))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .active(|s| s.bg(rgb(workspace_interaction::ix::PRESSED())))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         let Some(index) = this.tabs.position(|tab| tab.id == tab_id) else { return; };
                         #[cfg(feature = "settings-ui")]
                         {
@@ -1478,25 +1639,41 @@ impl Workspace {
                         }
                         this.dismiss_profile_picker();
                         this.finish_paste(false, window, cx);
+                        if this.ix.rename.as_ref().is_some_and(|r| r.tab_id != tab_id) {
+                            this.finish_rename(true, window, cx);
+                        }
                         this.home = false;
                         this.close_gallery(window, cx);
                         this.tabs.select(index);
+                        if ev.click_count() == 2 && !this.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab_id) {
+                            this.begin_rename(tab_id, window, cx);
+                            return;
+                        }
                         this.focus_active(window, cx);
                     }));
+            // The last pinned tab carries a heavier edge that separates the pinned group.
+            let group_edge = pinned_count > 0 && i + 1 == pinned_count && i + 1 < self.tabs.len();
+            let tab_el = tab_el.when(group_edge && !side, |d| d.border_r_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())))
+                .when(group_edge && side, |d| d.border_b_2().border_color(rgb(workspace_interaction::ix::LINE_STRONG())));
+            let tab_el = self.render_tab_drag_source(tab_el, i, tab_id, &title, side, cx);
             let accent = div().flex_shrink_0()
                 .when(side, |d| d.w(px(2.)).h_full())
-                .when(!side, |d| d.h(px(2.)))
-                .when(is_active, |d| d.bg(rgb(vector::ACCENT())));
+                .when(!side, |d| d.h(px(2.)).mx(px(7.)).mr(px(if compact_pin { 7. } else { 17. })))
+                .when(is_active, |d| d.bg(rgb(vector::ACCENT())))
+                .when(!is_active && bell, |d| d.bg(rgb(workspace_interaction::ix::WARNING())));
             // Active top/bottom tabs get the system's chamfered corner on the outer edge.
             let cut = (is_active && !side).then(|| crate::design::components::chamfer(
                 crate::design::tokens::Cuts { top_left: 0., top_right: if location == TabsLocation::Bottom { 0. } else { 8. },
                     bottom_right: if location == TabsLocation::Bottom { 8. } else { 0. }, bottom_left: 0. },
                 Some(vector::BAR()), None, None));
-            strip = strip.child(if location == TabsLocation::Left {
-                tab.child(row).child(accent)
+            cells.push(if location == TabsLocation::Left {
+                tab_el.child(row).child(accent).children(cut).into_any_element()
             } else {
-                tab.child(accent).child(row)
-            }.children(cut));
+                tab_el.child(accent).child(row).children(cut).into_any_element()
+            });
+        }
+        for cell in cells {
+            strip = strip.child(cell);
         }
         strip
     }
@@ -1669,6 +1846,7 @@ impl Workspace {
         let button = |id, title| div().id(id).px_2().py_1().rounded_sm()
             .bg(rgb(ui::BODY_BG())).cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG()))).child(title);
         let result = self.terminals.get(&find.pane).map(|term| term.read(cx).find_label()).unwrap_or("");
+        let count = self.terminals.get(&find.pane).and_then(|term| term.read(cx).find_count());
         div().id("terminal-find").track_focus(&focus).occlude().absolute().right_3().top_3()
             .w(relative(0.92)).max_w(px(565.)).flex().flex_col().gap_2().p_2()
             .bg(rgb(ui::TAB_BAR_BG())).border_1().border_color(rgb(ui::DIVIDER())).rounded_md()
@@ -1680,6 +1858,9 @@ impl Workspace {
                         cx.notify();
                     }))
                     .child(hint))
+                .when_some(count, |row, count| row.child(div().id("find-count").flex_shrink_0().px_2().py_1()
+                    .text_xs().text_color(rgb(ui::ACCENT())).bg(rgb(workspace_interaction::ix::ACCENT_WASH()))
+                    .child(count)))
                 .child(button("find-prev", self.tr("Previous")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Left), cx))))
                 .child(button("find-next", self.tr("Next")).on_click(cx.listener(|this, _, _, cx| this.run_find(Some(FindDirection::Right), cx))))
                 .child(button("find-close", self.tr("Close")).on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx)))))
@@ -2057,24 +2238,33 @@ impl Workspace {
         }).absolute().top_0().left_0().size_full()
     }
 
-    fn render_panes(&self, tree: &PaneTree, focused: u64, multi: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_panes(&self, tree: &PaneTree, focused: u64, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match tree {
             PaneTree::Leaf(id) => {
                 let Some(view) = self.terminals.get(id) else { return div().into_any_element() };
                 let ended = view.read(cx).exited;
-                div()
+                let broadcasting = multi && view.read(cx).broadcast;
+                let (border, width) = self.pane_border(*id, *id == focused, broadcasting, Instant::now(), window);
+                // Split chrome: every leaf keeps a 4px gutter so the design
+                // system's animated focus ring can spring in around the focused
+                // pane without being clipped or resizing the terminal.
+                let ring = (multi && *id == focused && !self.ix.motion.reduced)
+                    .then(|| crate::design::components::focus_ring(ElementId::NamedInteger("pane-ring".into(), *id)));
+                let leaf = div()
                     .size_full()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .when(multi, |d| {
-                        d.border_1().border_color(rgb(if *id == focused { vector::ACCENT() } else { vector::LINE() }))
-                    })
+                    .when(multi && width <= 1.5, |d| d.border_1().border_color(rgb(border)))
+                    .when(multi && width > 1.5, |d| d.border_2().border_color(rgb(border)))
                     .when(ended, |d| d.child(div().flex_shrink_0().px_2().py_1()
                         .text_xs().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                         .child(self.tr("Session ended · Read-only"))))
-                    .child(div().flex_1().min_h_0().w_full().child(view.clone()))
-                    .into_any_element()
+                    .child(div().flex_1().min_h_0().w_full().child(view.clone()));
+                if !multi {
+                    return leaf.into_any_element();
+                }
+                div().size_full().p(px(4.)).child(div().relative().size_full().child(leaf).children(ring)).into_any_element()
             }
             PaneTree::Split { id, axis, ratio, first, second } => {
                 let pane = |grow, child| {
@@ -2082,8 +2272,8 @@ impl Workspace {
                     div.style().flex_grow = Some(grow);
                     div
                 };
-                let a = pane(*ratio, self.render_panes(first, focused, multi, cx));
-                let b = pane(1. - *ratio, self.render_panes(second, focused, multi, cx));
+                let a = pane(*ratio, self.render_panes(first, focused, multi, window, cx));
+                let b = pane(1. - *ratio, self.render_panes(second, focused, multi, window, cx));
                 let divider = self.render_divider(*id, *axis, *ratio, cx);
                 let capture = self.divider_capture(*id, *axis, cx);
                 div().relative().flex().size_full().overflow_hidden()
@@ -2101,7 +2291,9 @@ impl Workspace {
 impl EntityInputHandler for Workspace {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
         window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
-        let display = if self.deck_focus.is_focused(window) {
+        let display = if let Some(entry) = self.ix_entry(window) {
+            entry.presented()
+        } else if self.deck_focus.is_focused(window) {
             self.deck.as_ref().filter(|d| !matches!(d.scope, WorkbenchScope::SwapPanes(_)))?.search.presented()
         } else if self.find_focus.is_focused(window) {
             self.find.as_ref()?.entry.presented()
@@ -2118,6 +2310,10 @@ impl EntityInputHandler for Workspace {
 
     fn selected_text_range(&mut self, _ignore_disabled: bool, window: &mut Window,
         _cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        if let Some(entry) = self.ix_entry(window) {
+            let (range, reversed) = entry.selected_utf16();
+            return Some(UTF16Selection { range, reversed });
+        }
         if self.deck_focus.is_focused(window) {
             let (range, reversed) = self.deck.as_ref().filter(|d| !matches!(d.scope, WorkbenchScope::SwapPanes(_)))?.search.selected_utf16();
             return Some(UTF16Selection { range, reversed });
@@ -2133,6 +2329,9 @@ impl EntityInputHandler for Workspace {
     }
 
     fn marked_text_range(&self, window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        if let Some(entry) = self.ix_entry(window) {
+            return entry.marked_utf16();
+        }
         if self.deck_focus.is_focused(window) {
             return self.deck.as_ref().filter(|d| !matches!(d.scope, WorkbenchScope::SwapPanes(_)))?.search.marked_utf16();
         }
@@ -2145,6 +2344,10 @@ impl EntityInputHandler for Workspace {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.ix_entry_mut(window) {
+            if entry.composition.clear() { cx.notify(); }
+            return;
+        }
         if self.deck_focus.is_focused(window) && let Some(d) = &mut self.deck {
             if d.search.composition.clear() { cx.notify(); }
             return;
@@ -2162,6 +2365,12 @@ impl EntityInputHandler for Workspace {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
         window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.ix_entry_mut(window) {
+            entry.composition.clear();
+            entry.commit(range, text);
+            self.palette_text_changed(cx);
+            return;
+        }
         if self.deck_focus.is_focused(window) && let Some(d) = &mut self.deck {
             // Ignore delayed text/IME callbacks from the preceding search mode.
             if matches!(d.scope, WorkbenchScope::SwapPanes(_)) { return; }
@@ -2203,6 +2412,11 @@ impl EntityInputHandler for Workspace {
 
     fn replace_and_mark_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str,
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.ix_entry_mut(window) {
+            entry.composition.mark(text, selection);
+            cx.notify();
+            return;
+        }
         if self.deck_focus.is_focused(window) && let Some(d) = &mut self.deck {
             // Ignore delayed text/IME callbacks from the preceding search mode.
             if matches!(d.scope, WorkbenchScope::SwapPanes(_)) { return; }
@@ -2225,7 +2439,7 @@ impl EntityInputHandler for Workspace {
 
     fn bounds_for_range(&mut self, _range: Range<usize>, bounds: Bounds<Pixels>,
         window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        ((self.profile_picker.is_some() && self.picker_preview.is_none() && self.picker_focus.is_focused(window))
+        (self.ix_entry(window).is_some() || (self.profile_picker.is_some() && self.picker_preview.is_none() && self.picker_focus.is_focused(window))
             || (self.find.is_some() && self.find_focus.is_focused(window))
             || (self.deck.as_ref().is_some_and(|d| !matches!(d.scope, WorkbenchScope::SwapPanes(_)))
                 && self.deck_focus.is_focused(window))).then_some(bounds)
@@ -2359,8 +2573,8 @@ impl Render for Workspace {
             self.render_profile_picker(picker, picker_wide, viewport.height, cx).into_any_element()
         } else {
             match self.tabs.active() {
-                Some(t) if t.maximized => self.render_panes(&PaneTree::Leaf(t.focused), t.focused, false, cx),
-                Some(t) => self.render_panes(&t.panes, t.focused, t.panes.leaves().len() > 1, cx),
+                Some(t) if t.maximized => self.render_panes(&PaneTree::Leaf(t.focused), t.focused, false, window, cx),
+                Some(t) => self.render_panes(&t.panes, t.focused, t.panes.leaves().len() > 1, window, cx),
                 None => div().into_any_element(),
             }
         };
@@ -2375,6 +2589,15 @@ impl Render for Workspace {
                 body.child(self.render_deck(deck, deck_wide, reveal_deck, window, cx))
             })
             .when(self.home, |body| body.child(self.render_welcome(window, cx)));
+        let badges = if self.profile_picker.is_none() && self.paste_confirmation.is_none() { self.render_pane_badges(window) } else { None };
+        let palette = self.render_palette(window, cx);
+        let menu = self.render_menu(window, cx);
+        let toasts = self.render_toasts(window);
+        let body = body
+            .when_some(badges, |b, el| b.child(el))
+            .when_some(palette, |b, el| b.child(el))
+            .when_some(menu, |b, el| b.child(el))
+            .when_some(toasts, |b, el| b.child(el));
         let body = if let Some(rail) = rail {
             let row = div().flex().flex_row().flex_1().min_h_0().w_full();
             if location == TabsLocation::Left {

@@ -246,6 +246,127 @@ fn find_prepared<T: EventListener>(
     })
 }
 
+/// Every visible match of the prepared query across the whole buffer, for the
+/// "n / total" counter and the faint all-match highlights. Bounded so a huge
+/// scrollback can never stall a keystroke.
+pub(crate) const CENSUS_KEEP: usize = 4096;
+const CENSUS_SCAN: usize = 20_000;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Census {
+    /// Up to [`CENSUS_KEEP`] matches in buffer order (absolute lines).
+    pub matches: Vec<Match>,
+    pub total: usize,
+    /// The scan stopped early; `total` is a lower bound.
+    pub capped: bool,
+    /// Position of the current hit inside `matches`.
+    pub index: Option<usize>,
+}
+
+impl Census {
+    /// Matches overlapping the absolute line range, for painting.
+    pub fn in_lines(&self, first: Line, last: Line) -> impl Iterator<Item = &Match> {
+        let start = self.matches.partition_point(|m| m.end().line < first);
+        self.matches[start..].iter().take_while(move |m| m.start().line <= last)
+    }
+
+    pub fn label(&self) -> String {
+        let plus = if self.capped { "+" } else { "" };
+        match self.index {
+            Some(i) => format!("{} / {}{plus}", i + 1, self.total),
+            None => format!("{}{plus}", self.total),
+        }
+    }
+}
+
+pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>) -> Census {
+    let top = Point::new(term.topmost_line(), Column(0));
+    let end = Point::new(term.bottommost_line(), term.last_column());
+    let mut out = Census::default();
+    let mut scanned = 0;
+    for hit in RegexIter::new(top, end, Direction::Right, term, re) {
+        let last = *hit.end();
+        if visible_match(term, &hit) {
+            if current == Some(&hit) {
+                out.index = Some(out.total);
+            }
+            if out.matches.len() < CENSUS_KEEP {
+                out.matches.push(hit);
+            }
+            out.total += 1;
+        }
+        scanned += 1;
+        if scanned >= CENSUS_SCAN {
+            out.capped = true;
+            break;
+        }
+        // Same circular-step guard as `search_visible`.
+        if last >= end || term.expand_wide(last, Direction::Right) >= end {
+            break;
+        }
+    }
+    out
+}
+
+impl Query {
+    /// Census for the current query, or `None` when it cannot search.
+    pub fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
+        let Prepared::Ready(pattern) = &mut self.prepared else { return None };
+        Some(census(term, pattern, current))
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+    use alacritty_terminal::{event::VoidListener, term::test::TermSize, vte::ansi::Processor};
+
+    fn term_with(text: &str, cols: usize, rows: usize) -> Term<VoidListener> {
+        let mut term = Term::new(Default::default(), &TermSize::new(cols, rows), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        term
+    }
+
+    #[test]
+    fn counts_every_match_and_locates_the_current_one() {
+        let term = term_with("err one\r\nok\r\nERR two err\r\n", 20, 6);
+        let mut q = Query::default();
+        q.update("err");
+        let all = q.census(&term, None).unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(all.index, None);
+        assert_eq!(all.label(), "3");
+        let second = all.matches[1].clone();
+        let c = q.census(&term, Some(&second)).unwrap();
+        assert_eq!(c.index, Some(1));
+        assert_eq!(c.label(), "2 / 3");
+        // Line filter for painting.
+        assert_eq!(c.in_lines(Line(2), Line(2)).count(), 2);
+        assert_eq!(c.in_lines(Line(1), Line(1)).count(), 0);
+    }
+
+    #[test]
+    fn concealed_text_is_not_counted_and_bad_queries_have_no_census() {
+        let term = term_with("key \x1b[8msecret\x1b[0m secret\r\n", 30, 4);
+        let mut q = Query::default();
+        q.update("secret");
+        assert_eq!(q.census(&term, None).unwrap().total, 1);
+        q.update("");
+        assert!(q.census(&term, None).is_none());
+        q.update(&"x".repeat(300));
+        assert!(q.census(&term, None).is_none());
+    }
+
+    #[test]
+    fn last_cell_match_terminates() {
+        let term = term_with("abcdefgh", 8, 2);
+        let mut q = Query::default();
+        q.update("h");
+        assert_eq!(q.census(&term, None).unwrap().total, 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

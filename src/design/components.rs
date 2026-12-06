@@ -623,7 +623,17 @@ pub fn caret(id: impl Into<ElementId>) -> impl IntoElement {
 /// A list row: monogram glyph, title and subtitle, trailing meta.
 pub fn list_row(id: impl Into<ElementId>, glyph: impl AsRef<str>, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, meta: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     let c = tk().c;
+    let title: SharedString = title.into();
+    let meta = text_style(div(), typ::MICRO).flex_shrink_0().text_color(rgb(if selected { c.accent } else { c.text_faint })).child(meta.into());
+    list_row_rich(id, glyph, text_style(div(), typ::BODY).truncate().text_color(rgb(c.text)).child(title), subtitle, meta, selected)
+}
+
+/// [`list_row`] with caller-built title and trailing content, for rows that
+/// carry match highlights, keycaps or swatches (command palette, menus).
+pub fn list_row_rich(id: impl Into<ElementId>, glyph: impl AsRef<str>, title: impl IntoElement, subtitle: impl Into<SharedString>, trailing: impl IntoElement, selected: bool) -> Stateful<Div> {
+    let c = tk().c;
     let bg = if selected { c.accent_wash } else { c.surface };
+    let subtitle: SharedString = subtitle.into();
     div()
         .id(id)
         .relative()
@@ -660,10 +670,10 @@ pub fn list_row(id: impl Into<ElementId>, glyph: impl AsRef<str>, title: impl In
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(text_style(div(), typ::BODY).truncate().text_color(rgb(c.text)).child(title.into()))
-                .child(text_style(div(), typ::SMALL).truncate().text_color(rgb(c.text_faint)).line_height(px(15.)).child(subtitle.into())),
+                .child(title)
+                .child(text_style(div(), typ::SMALL).truncate().text_color(rgb(c.text_faint)).line_height(px(15.)).child(subtitle)),
         )
-        .child(text_style(div(), typ::MICRO).flex_shrink_0().text_color(rgb(if selected { c.accent } else { c.text_faint })).child(meta.into()))
+        .child(trailing)
 }
 
 /// Section header: index code, caps title, hairline rule, trailing meta, accent tick.

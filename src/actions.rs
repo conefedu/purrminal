@@ -38,6 +38,15 @@ pub enum Action {
     ClosePane,
     ToggleFullscreen,
     Settings,
+    /// Purrminal: fuzzy command palette over actions, profiles, themes and recent hosts.
+    CommandPalette,
+    /// Tabby `pane-focus-all`: broadcast typed input to every pane in the tab.
+    PaneFocusAll,
+    PinTab,
+    RenameTab,
+    ReopenTab,
+    /// Clear the active pane's scrollback.
+    Clear,
 }
 
 impl Action {
@@ -78,6 +87,12 @@ impl Action {
             Action::ClosePane => "close-pane".into(),
             Action::ToggleFullscreen => "toggle-fullscreen".into(),
             Action::Settings => "settings".into(),
+            Action::CommandPalette => "purrminal-command-palette".into(),
+            Action::PaneFocusAll => "pane-focus-all".into(),
+            Action::PinTab => "pin-tab".into(),
+            Action::RenameTab => "rename-tab".into(),
+            Action::ReopenTab => "reopen-tab".into(),
+            Action::Clear => "clear".into(),
         }
     }
 
@@ -125,7 +140,65 @@ pub const ALL: &[Action] = &[
     Action::ClosePane,
     Action::ToggleFullscreen,
     Action::Settings,
+    Action::CommandPalette,
+    Action::PaneFocusAll,
+    Action::PinTab,
+    Action::RenameTab,
+    Action::ReopenTab,
+    Action::Clear,
 ];
+
+/// Purrminal-only actions (not in Tabby's hotkey table) and their default keys.
+pub const EXTENSION_DEFAULTS: &[(&str, &[&str])] = &[("purrminal-command-palette", &["F1", "Ctrl-Shift-K"])];
+
+impl Action {
+    /// Palette title and search aliases (English + 中文).
+    pub fn palette_entry(&self) -> (&'static str, &'static str, &'static str) {
+        // (title, group, keywords)
+        match self {
+            Action::NewTab => ("New tab", "Tabs", "create open terminal 新建 标签 终端"),
+            Action::ProfileSelector => ("Open profile…", "Connections", "connect ssh host profile picker 连接 配置 主机"),
+            Action::Workbench => ("Open VECTOR deck", "Workspace", "deck workbench sessions 工作台"),
+            Action::CloseTab => ("Close tab", "Tabs", "close remove 关闭 标签"),
+            Action::NextTab => ("Next tab", "Tabs", "switch forward 下一个 标签"),
+            Action::PreviousTab => ("Previous tab", "Tabs", "switch back 上一个 标签"),
+            Action::MoveTabLeft => ("Move tab left", "Tabs", "reorder 左移 标签"),
+            Action::MoveTabRight => ("Move tab right", "Tabs", "reorder 右移 标签"),
+            Action::SelectTab(_) => ("Select tab", "Tabs", "选择 标签"),
+            Action::Copy => ("Copy selection", "Edit", "clipboard 复制"),
+            Action::Paste => ("Paste", "Edit", "clipboard 粘贴"),
+            Action::SelectAll => ("Select all", "Edit", "全选"),
+            Action::Search => ("Find in scrollback", "Edit", "search find history 搜索 查找"),
+            Action::ZoomIn => ("Zoom in", "View", "bigger font larger 放大 字号"),
+            Action::ZoomOut => ("Zoom out", "View", "smaller font 缩小 字号"),
+            Action::ResetZoom => ("Reset zoom", "View", "font size default 重置 字号"),
+            Action::ScrollUp => ("Scroll up one line", "View", "向上 滚动"),
+            Action::ScrollDown => ("Scroll down one line", "View", "向下 滚动"),
+            Action::ScrollPageUp => ("Scroll up one page", "View", "page 翻页 向上"),
+            Action::ScrollPageDown => ("Scroll down one page", "View", "page 翻页 向下"),
+            Action::ScrollToTop => ("Scroll to top", "View", "history start 顶部"),
+            Action::ScrollToBottom => ("Scroll to bottom", "View", "live end 底部"),
+            Action::SplitRight => ("Split right", "Panes", "vertical side by side 左右 分屏"),
+            Action::SplitBottom => ("Split down", "Panes", "horizontal below 上下 分屏"),
+            Action::PaneNavLeft => ("Focus pane left", "Panes", "navigate 左侧 窗格"),
+            Action::PaneNavRight => ("Focus pane right", "Panes", "navigate 右侧 窗格"),
+            Action::PaneNavUp => ("Focus pane above", "Panes", "navigate 上方 窗格"),
+            Action::PaneNavDown => ("Focus pane below", "Panes", "navigate 下方 窗格"),
+            Action::PaneNavNext => ("Focus next pane", "Panes", "cycle 下一个 窗格"),
+            Action::PaneNavPrevious => ("Focus previous pane", "Panes", "cycle 上一个 窗格"),
+            Action::PaneMaximize => ("Zoom pane", "Panes", "maximize restore toggle 最大化 窗格"),
+            Action::ClosePane => ("Close pane", "Panes", "remove 关闭 窗格"),
+            Action::ToggleFullscreen => ("Toggle fullscreen", "View", "全屏"),
+            Action::Settings => ("Open settings", "Preferences", "preferences options config 设置 偏好"),
+            Action::CommandPalette => ("Command palette", "Workspace", "commands 命令面板"),
+            Action::PaneFocusAll => ("Broadcast input to all panes", "Panes", "sync type all focus 广播 同步输入"),
+            Action::PinTab => ("Pin / unpin tab", "Tabs", "pin keep 固定 标签"),
+            Action::RenameTab => ("Rename tab", "Tabs", "title label name 重命名 标签"),
+            Action::ReopenTab => ("Reopen closed tab", "Tabs", "undo restore 恢复 重新打开 标签"),
+            Action::Clear => ("Clear scrollback", "Edit", "reset history clean 清屏 清除"),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -145,7 +218,12 @@ mod tests {
     fn every_action_has_a_tabby_id() {
         let ids: Vec<&str> = purrminal_keymap::ACTIONS.iter().map(|(id, _)| *id).collect();
         for a in ALL {
-            assert!(ids.contains(&a.id().as_str()), "{} not a Tabby action", a.id());
+            let id = a.id();
+            if EXTENSION_DEFAULTS.iter().any(|(ext, _)| *ext == id) {
+                assert!(id.starts_with("purrminal-"), "{id}");
+                continue;
+            }
+            assert!(ids.contains(&id.as_str()), "{} not a Tabby action", a.id());
         }
     }
 }

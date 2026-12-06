@@ -112,6 +112,25 @@ pub enum CursorShape {
     Beam,
 }
 
+/// How the terminal cursor moves and blinks (Purrminal extension).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorMotion {
+    /// Hard on/off blink, no interpolation.
+    Off,
+    /// Blink fades in and out.
+    #[default]
+    Smooth,
+    /// Smooth blink plus the cursor glides between cells.
+    Glide,
+}
+
+impl CursorMotion {
+    fn is_default(&self) -> bool {
+        *self == CursorMotion::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -148,6 +167,12 @@ pub struct Appearance {
     pub cursor_blink: bool,
     pub hide_tab_index: bool,
     pub hide_close_button: bool,
+    /// Collapse every interface animation to an instant change (Purrminal extension).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reduced_motion: bool,
+    /// Cursor blink and movement style (Purrminal extension).
+    #[serde(skip_serializing_if = "CursorMotion::is_default")]
+    pub cursor_motion: CursorMotion,
 }
 
 impl Appearance {
@@ -185,6 +210,8 @@ impl Default for Appearance {
             cursor_blink: true,
             hide_tab_index: false,
             hide_close_button: false,
+            reduced_motion: false,
+            cursor_motion: CursorMotion::Smooth,
         }
     }
 }
