@@ -1,0 +1,104 @@
+use std::{fs, process::Command};
+
+#[test]
+fn duplicate_identity_produces_no_output_even_with_force() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let destination = temp.path().join("destination.toml");
+    let absent = temp.path().join("absent.toml");
+    let yaml = b"terminal: { profile: p }\nprofiles:\n  - { id: p, type: ssh }\n  - { id: p, type: local }\n  - { id: p-2, type: ssh }\n";
+    let original = b"version = 1\n# This configuration must remain unchanged.\n";
+    fs::write(&source, yaml).unwrap();
+    fs::write(&destination, original).unwrap();
+
+    for output in [destination.as_path(), absent.as_path(), std::path::Path::new("-")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .arg("--force")
+            .arg(&source)
+            .arg(output)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(err.contains("duplicate Tabby profile ID \"p\" at profile rows 1 and 2"));
+    }
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert_eq!(fs::read(&destination).unwrap(), original);
+    assert!(!absent.exists());
+    assert!(!temp.path().join("destination.toml.lock").exists());
+    assert!(!temp.path().join("absent.toml.lock").exists());
+}
+
+#[test]
+fn relative_import_creates_once_and_only_force_replaces_existing_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let destination = temp.path().join("settings.toml");
+    let yaml = b"profiles:\n  - { id: local-fixture, type: local, name: Local fixture }\n";
+    fs::write(&source, yaml).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let printed = invoke(&["source.yaml", "-"]);
+    assert!(printed.status.success(), "{:?}", printed.stderr);
+    assert!(!temp.path().join("-.lock").exists());
+    assert!(!destination.exists());
+    let first = invoke(&["source.yaml", "settings.toml"]);
+    assert!(first.status.success(), "{:?}", first.stderr);
+    assert_eq!(fs::read(&destination).unwrap(), printed.stdout);
+
+    let independent = b"version = 1\n# Written by a separate editor.\n";
+    fs::write(&destination, independent).unwrap();
+    let refused = invoke(&["source.yaml", "settings.toml"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("pass --force to overwrite"));
+    assert_eq!(fs::read(&destination).unwrap(), independent);
+
+    let forced = invoke(&["--force", "source.yaml", "settings.toml"]);
+    assert!(forced.status.success(), "{:?}", forced.stderr);
+    assert_eq!(fs::read(&destination).unwrap(), printed.stdout);
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert!(temp.path().join("settings.toml.lock").exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn legacy_root_language_is_preserved_as_an_explicit_string() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (yaml, expected) in [
+        ("language: zh-CN\n", Some("zh-CN")),
+        ("language: zh-Hans\n", Some("zh-Hans")),
+        ("language: en-US\n", Some("en-US")),
+        ("language: zh-TW\n", Some("zh-TW")),
+        ("language: null\n", None),
+        ("language: ''\n", None),
+        ("language: '  '\n", None),
+        ("language: 123\n", None),
+        ("language: true\n", None),
+        ("language: { nested: zh-CN }\n", None),
+        ("appearance: { language: zh-CN }\n", None),
+        ("{}\n", None),
+    ] {
+        fs::write(&source, yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{yaml:?}: {:?}", output.stderr);
+        let config = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&output.stdout).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.appearance.language.as_deref(), expected, "{yaml:?}");
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}

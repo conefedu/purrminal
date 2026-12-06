@@ -1,0 +1,241 @@
+//! The PTY-like shape shared by every non-local session (SSH, serial,
+//! telnet), so the terminal view can attach to any of them the same way it
+//! attaches to a portable-pty: a blocking reader, a writer, and a control
+//! handle.
+//!
+//! Also provides the building blocks the session crates use: a channel-fed
+//! [`ChunkReader`] and a [`SessionState`] with exit status and close
+//! notification.
+
+use std::io;
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Control half of a session.
+pub trait SessionControl: Send + Sync {
+    /// Terminal size changed (no-op for transports without a notion of size).
+    fn resize(&self, cols: u16, rows: u16);
+    /// Closes the transport; the reader reaches EOF shortly after.
+    fn close(&self);
+    fn is_closed(&self) -> bool;
+    /// Blocks until closed or `timeout`; returns whether it is closed.
+    fn wait_closed(&self, timeout: Duration) -> bool;
+    /// Remote exit status where the protocol has one (SSH).
+    fn exit_status(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// What a connected session hands to the terminal view.
+pub struct SessionParts {
+    pub reader: Box<dyn io::Read + Send>,
+    pub writer: Box<dyn io::Write + Send>,
+    pub control: Arc<dyn SessionControl>,
+}
+
+/// Blocking reader over a channel of byte chunks; EOF when all senders drop.
+pub struct ChunkReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChunkReader {
+    pub fn new() -> (mpsc::Sender<Vec<u8>>, Self) {
+        let (tx, rx) = mpsc::channel();
+        (
+            tx,
+            Self {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            },
+        )
+    }
+
+    /// Non-blocking: the next pending chunk, if any.
+    pub fn try_recv(&mut self) -> Option<Vec<u8>> {
+        if self.pos < self.buf.len() {
+            let v = self.buf[self.pos..].to_vec();
+            self.pos = self.buf.len();
+            return Some(v);
+        }
+        self.rx.try_recv().ok()
+    }
+
+    /// Blocking with a timeout; `None` on timeout or EOF.
+    pub fn recv_timeout(&mut self, t: Duration) -> Option<Vec<u8>> {
+        if let Some(v) = self.try_recv() {
+            return Some(v);
+        }
+        self.rx.recv_timeout(t).ok()
+    }
+}
+
+impl io::Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[derive(Default)]
+struct StateInner {
+    closed: bool,
+    exit_status: Option<u32>,
+    exit_signal: Option<String>,
+    error: Option<String>,
+}
+
+/// Shared closed/exit state with a condition variable.
+#[derive(Default, Clone)]
+pub struct SessionState(Arc<(Mutex<StateInner>, Condvar)>);
+
+impl SessionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn mark_closed(&self) {
+        self.0 .0.lock().unwrap().closed = true;
+        self.0 .1.notify_all();
+    }
+    pub fn set_exit_status(&self, s: u32) {
+        self.0 .0.lock().unwrap().exit_status = Some(s);
+    }
+    pub fn set_exit_signal(&self, s: String) {
+        self.0 .0.lock().unwrap().exit_signal = Some(s);
+    }
+    /// Records why the session ended (I/O error etc.).
+    pub fn set_error(&self, e: String) {
+        self.0 .0.lock().unwrap().error = Some(e);
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0 .0.lock().unwrap().closed
+    }
+    pub fn exit_status(&self) -> Option<u32> {
+        self.0 .0.lock().unwrap().exit_status
+    }
+    pub fn exit_signal(&self) -> Option<String> {
+        self.0 .0.lock().unwrap().exit_signal.clone()
+    }
+    pub fn error(&self) -> Option<String> {
+        self.0 .0.lock().unwrap().error.clone()
+    }
+    pub fn wait_closed(&self, timeout: Duration) -> bool {
+        let g = self.0 .0.lock().unwrap();
+        let (g, _) = self
+            .0
+             .1
+            .wait_timeout_while(g, timeout, |s| !s.closed)
+            .unwrap();
+        g.closed
+    }
+}
+
+/// Newline translation used by serial and telnet profiles (Tabby's
+/// `inputNewlines` / `outputNewlines`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NewlineMode {
+    #[default]
+    Keep,
+    Cr,
+    Lf,
+    CrLf,
+}
+
+/// Stateful translator: any of `\r`, `\n`, `\r\n` becomes the target
+/// sequence (a `\r\n` split across two calls is handled).
+#[derive(Default)]
+pub struct NewlineTranslator {
+    mode: NewlineMode,
+    last_cr: bool,
+}
+
+impl NewlineTranslator {
+    pub fn new(mode: NewlineMode) -> Self {
+        Self {
+            mode,
+            last_cr: false,
+        }
+    }
+    pub fn translate(&mut self, data: &[u8]) -> Vec<u8> {
+        let target: &[u8] = match self.mode {
+            NewlineMode::Keep => return data.to_vec(),
+            NewlineMode::Cr => b"\r",
+            NewlineMode::Lf => b"\n",
+            NewlineMode::CrLf => b"\r\n",
+        };
+        let mut out = Vec::with_capacity(data.len() + 8);
+        for &b in data {
+            match b {
+                b'\r' => {
+                    out.extend_from_slice(target);
+                    self.last_cr = true;
+                    continue;
+                }
+                b'\n' if self.last_cr => {}
+                b'\n' => out.extend_from_slice(target),
+                _ => out.push(b),
+            }
+            self.last_cr = false;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn chunk_reader_reads_across_chunks_then_eof() {
+        let (tx, mut r) = ChunkReader::new();
+        tx.send(b"hel".to_vec()).unwrap();
+        tx.send(b"lo".to_vec()).unwrap();
+        drop(tx);
+        let mut s = String::new();
+        r.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello");
+    }
+
+    #[test]
+    fn state_wait() {
+        let s = SessionState::new();
+        assert!(!s.wait_closed(Duration::from_millis(10)));
+        let s2 = s.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            s2.set_exit_status(3);
+            s2.mark_closed();
+        });
+        assert!(s.wait_closed(Duration::from_secs(5)));
+        assert_eq!(s.exit_status(), Some(3));
+    }
+
+    #[test]
+    fn newline_translation() {
+        let mut t = NewlineTranslator::new(NewlineMode::CrLf);
+        assert_eq!(t.translate(b"a\rb\nc\r"), b"a\r\nb\r\nc\r\n");
+        assert_eq!(t.translate(b"\nd"), b"d", "CRLF split across writes");
+        let mut t = NewlineTranslator::new(NewlineMode::Lf);
+        assert_eq!(t.translate(b"x\r\ny\r"), b"x\ny\n");
+        let mut t = NewlineTranslator::new(NewlineMode::Keep);
+        assert_eq!(t.translate(b"\r\n"), b"\r\n");
+    }
+}

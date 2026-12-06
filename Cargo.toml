@@ -1,0 +1,56 @@
+[package]
+name = "purrminal"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/conefedu/purrminal"
+description = "A fast terminal emulator in Rust with GPUI, inspired by Tabby"
+publish = false
+
+[workspace]
+# Library crates owned by the config/ssh lane; the app package above is the core lane's.
+# See docs/COORDINATION.md.
+members = [".", "crates/*"]
+exclude = ["patches"]
+
+[dependencies]
+gpui = "0.2.2"
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+purrminal-config = { path = "crates/purrminal-config" }
+purrminal-keymap = { path = "crates/purrminal-keymap" }
+purrminal-themes = { path = "crates/purrminal-themes" }
+purrminal-ssh = { path = "crates/purrminal-ssh" }
+purrminal-session = { path = "crates/purrminal-session" }
+purrminal-serial = { path = "crates/purrminal-serial" }
+purrminal-telnet = { path = "crates/purrminal-telnet" }
+purrminal-vault = { path = "crates/purrminal-vault" }
+anyhow = "1"
+flume = "0.11"
+dirs = "6"
+log = "0.4"
+env_logger = "0.11"
+unicode-segmentation = "1.13.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[features]
+default = ["settings-ui"]
+# GPUI settings view (Appearance / Terminal / Color scheme / Profiles / Hotkeys / Problems), Ctrl-,
+settings-ui = []
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# xattr 0.2.3 (pulled in by gpui_http_client -> zed-async-tar) uses libc::ENOATTR, which
+# current libc no longer exports on Linux. Local copy uses ENODATA (same value on Linux).
+[patch.crates-io]
+xattr = { path = "patches/xattr-0.2.3" }

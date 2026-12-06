@@ -1,0 +1,62 @@
+version: 1
+profileDefaults:
+  ssh:
+    options:
+      host: global.invalid
+      user: alice
+      port: 2201
+      password: SYNTHETIC_GLOBAL_MARKER
+groups:
+  - id: root
+    name: Parent
+    defaults:
+      ssh:
+        options:
+          host: parent.invalid
+          user: parent
+          port: 2299
+  - id: labs
+    name: Labs
+    parentGroupId: root
+    defaults:
+      ssh:
+        options:
+          user: bob
+          port: 2202
+          password: SYNTHETIC_GROUP_MARKER
+  - id: unconfigured
+    name: Unconfigured child
+    parentGroupId: root
+profiles:
+  - id: "ssh:group"
+    type: ssh
+    name: Lab
+    group: labs
+    options:
+      host: lab.invalid
+  - id: "ssh:explicit"
+    type: ssh
+    name: Explicit
+    group: labs
+    options:
+      host: explicit.invalid
+      user: ""
+      port: 2203
+  - id: "ssh:global"
+    type: ssh
+    name: Global
+  - id: "ssh:parent-not-inherited"
+    type: ssh
+    name: Unconfigured child
+    group: unconfigured
+  - id: "ssh:explicit-null"
+    type: ssh
+    name: Explicit null
+    group: labs
+    options:
+      host: null
+  - id: "telnet:control"
+    type: telnet
+    name: Other provider
+    options:
+      host: telnet.invalid

@@ -1,0 +1,547 @@
+//! UI message catalog. English source strings are the fallback; only app-owned
+//! text passes through this module. Terminal output, profile names and IDs do not.
+use purrminal_config::Config;
+
+#[cfg(feature = "settings-ui")]
+use crate::{config_file::LoadBlocker, import_preview::ReadError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Locale {
+    English,
+    SimplifiedChinese,
+}
+
+impl Locale {
+    pub(crate) fn for_config(config: &Config) -> Self {
+        match config.appearance.language.as_deref() {
+            Some(tag) if tag.eq_ignore_ascii_case("zh-CN") || tag.eq_ignore_ascii_case("zh-Hans") =>
+                Self::SimplifiedChinese,
+            _ => Self::English,
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::SimplifiedChinese => "zh-CN",
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn missing_saved_group(self, id: &str) -> String {
+        match self {
+            Self::English => format!("MISSING GROUP: {id:?}"),
+            Self::SimplifiedChinese => format!("缺失分组：{id:?}"),
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn settings_load_blocker(self, blocker: LoadBlocker) -> (String, &'static str) {
+        let reason = match blocker {
+            LoadBlocker::NoPath => self.text("No settings file path is available.").into(),
+            LoadBlocker::TooNew(version) => self.text("Settings version {version} requires a newer Purrminal.")
+                .replace("{version}", &version.to_string()),
+            LoadBlocker::InvalidVersion => self.text("The settings version must be a non-negative integer.").into(),
+            LoadBlocker::Malformed => self.text("The settings file is not valid TOML for this version.").into(),
+            LoadBlocker::Unreadable => self.text("Could not read the settings file.").into(),
+        };
+        let recovery = if blocker == LoadBlocker::NoPath {
+            self.text("Changes are temporary.")
+        } else {
+            self.text("Changes are temporary. Fix the file or use a compatible version, then restart.")
+        };
+        (reason, recovery)
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn yaml_preview_error(self, error: ReadError) -> String {
+        let message = match error {
+            ReadError::Unreadable => "Could not read the selected file.",
+            ReadError::NotRegularFile => "Select a regular YAML file.",
+            ReadError::TooLarge => "The YAML file exceeds the 1 MiB preview limit.",
+            ReadError::NotUtf8 => "The selected file is not UTF-8.",
+            ReadError::ExpectedMapping => "Expected a Tabby YAML configuration, not a list or value.",
+            ReadError::InvalidYaml => "Could not parse the selected file as Tabby YAML.",
+            ReadError::DuplicateId { first, second } => {
+                return match self {
+                    Self::English => format!("Duplicate profile ID in source rows {first} and {second}."),
+                    Self::SimplifiedChinese => format!("源文件中第 {first} 项和第 {second} 项配置的 ID 重复。"),
+                };
+            }
+        };
+        self.text(message).into()
+    }
+
+    pub(crate) fn text<'a>(self, english: &'a str) -> &'a str {
+        if self == Self::English {
+            return english;
+        }
+        match english {
+            "Language" => "语言",
+            "Interface language" => "界面语言",
+            "Applies immediately. Save changes to keep this language after restart." => "立即生效。保存更改后，下次启动仍使用此语言。",
+            "Settings" => "设置",
+            "Appearance" => "外观",
+            "Terminal" => "终端",
+            "Color scheme" => "配色方案",
+            "Profiles & connections" => "配置与连接",
+            "Hotkeys" => "快捷键",
+            "Problems" => "配置问题",
+            "Error" => "错误",
+            "Warning" => "警告",
+            "Font size" => "字号",
+            "Terminal font size in points" => "终端字号（磅）",
+            "Font" => "字体",
+            "Set in config.toml (free text)" => "在 config.toml 中填写字体名称",
+            "Window opacity" => "窗口不透明度",
+            "Background opacity, 0.3 – 1.0" => "背景不透明度：0.3 至 1.0",
+            "Cursor" => "光标",
+            "Cursor shape" => "光标形状",
+            "Block" => "方块",
+            "Beam" => "竖线",
+            "Underline" => "下划线",
+            "Blinking cursor" => "光标闪烁",
+            "On" => "开启",
+            "Off" => "关闭",
+            "Tabs location" => "标签栏位置",
+            "Where the tab bar is shown" => "标签栏显示在哪一侧",
+            "Top" => "顶部",
+            "Bottom" => "底部",
+            "Left" => "左侧",
+            "Right" => "右侧",
+            "Multiline paste" => "多行粘贴",
+            "Pasting multiple lines may run commands in the focused pane." => "粘贴多行文本可能会在当前分屏运行命令。",
+            "Ask first" => "先确认",
+            "Paste directly" => "直接粘贴",
+            "Takes effect now. Choose Save changes to keep it after restart." => "立即生效。保存更改后，重启仍然有效。",
+            "Bell" => "响铃",
+            "Terminal bell" => "终端响铃提示",
+            "Visual" => "视觉提示",
+            "Audible" => "声音提示",
+            "Copy on select" => "选中即复制",
+            "Scrollback" => "滚动历史",
+            "Lines kept per new terminal" => "新终端保留的历史行数",
+            "Mode" => "模式",
+            "Which scheme the list below edits" => "选择下方列表要修改的配色",
+            "Dark" => "深色",
+            "Light" => "浅色",
+            "Auto" => "自动",
+            "Uses the Dark scheme. System appearance is not tracked." => "使用“深色”配色，不跟随系统外观。",
+            "Save changes" => "保存更改",
+            "Save unavailable" => "无法保存",
+            "Applies immediately for this session. Saving is unavailable." => "立即生效，但仅适用于本次运行。当前无法保存。",
+            "No settings file path is available." => "没有可用的设置文件路径。",
+            "Settings version {version} requires a newer Purrminal." => "设置文件版本 {version} 需要较新版本的 Purrminal。",
+            "The settings version must be a non-negative integer." => "设置文件的版本号必须为非负整数。",
+            "The settings file is not valid TOML for this version." => "设置文件不是此版本可读取的有效 TOML。",
+            "Could not read the settings file." => "无法读取设置文件。",
+            "Changes are temporary." => "更改仅在本次运行中生效。",
+            "Changes are temporary. Fix the file or use a compatible version, then restart." =>
+                "更改仅在本次运行中生效。请先修复设置文件或改用兼容版本，然后重启。",
+            "Apply or cancel the draft first." => "请先应用或取消草稿。",
+            "Applied for this session. Save changes to keep them." => "更改已生效。要在重启后保留，请保存。",
+            "Last save succeeded." => "上次保存成功。",
+            "Last save failed." => "上次保存失败。",
+            "Saved to" => "已保存至",
+            "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file." =>
+                "设置文件已被外部修改。更改仅在本次运行中生效。请重启 Purrminal 以加载最新设置。",
+            "Another Tabby process is saving settings. Try again." =>
+                "另一个 Purrminal 进程正在保存设置，请稍后重试。",
+            "Check that the settings folder is writable, then try again." =>
+                "请检查设置文件所在的文件夹是否可写，然后重试。",
+            "Waiting for file..." => "正在等待选择文件…",
+            "Reading YAML…" => "正在读取 YAML…",
+            "Choose YAML" => "选择 YAML",
+            "Choose a Tabby YAML configuration" => "选择 Tabby YAML 配置",
+            "Could not open the file picker. Drop one YAML file here instead." => "无法打开文件选择器。请将一个 YAML 文件拖到这里。",
+            "Select one YAML file at a time." => "一次只能预览一个 YAML 文件。",
+            "Could not read the selected file." => "无法读取所选文件。",
+            "Select a regular YAML file." => "请选择普通 YAML 文件。",
+            "The YAML file exceeds the 1 MiB preview limit." => "该 YAML 文件超过 1 MiB 的预览上限。",
+            "The selected file is not UTF-8." => "所选文件不是 UTF-8 编码。",
+            "Expected a Tabby YAML configuration, not a list or value." => "Tabby YAML 的顶层应为键值结构，不能是列表或单个值。",
+            "Could not parse the selected file as Tabby YAML." => "无法将所选文件解析为 Tabby YAML。",
+            "Clear" => "清除",
+            "Preview Tabby YAML" => "预览 Tabby YAML",
+            "Choose or drop a YAML file. Preview only: no settings change and no connection opens." => "选择或拖入 YAML 文件。仅预览，不修改设置，也不发起连接。",
+            "No supported profiles found in this file." => "此文件中没有支持的连接配置。",
+            "Needs review" => "需要核对",
+            "Name" => "名称",
+            "Example: Work shell" => "例如：工作终端",
+            "Executable" => "可执行文件",
+            "Leave blank to use the normal shell" => "留空则使用默认 shell",
+            "New local profile" => "新建本地配置",
+            "Rename local profile" => "重命名本地配置",
+            "A local terminal only. Nothing runs until you open the profile." => "仅用于本地终端。打开此配置前不会启动程序。",
+            "Only its name changes. The profile ID and launch options stay the same." => "只改名称，配置 ID 和启动选项不变。",
+            "Enter an executable name or path, without arguments." => "填写可执行文件的名称或路径，不包含参数。",
+            "Ctrl+Enter applies the draft. Escape cancels." => "Ctrl+Enter 应用草稿，Esc 取消。",
+            "Apply profile" => "应用配置",
+            "Finish entering text before applying." => "请先确认或取消正在输入的文字，再应用配置。",
+            "Enter a name with 1 to 80 characters." => "请输入 1 到 80 个字符的名称，不能包含换行或控制字符。",
+            "This local profile is missing or has a duplicate ID." => "找不到此本地配置，或配置 ID 重复。",
+            "Enter a single executable name or path." => "请输入可执行文件名或路径（最多 1,024 字节）。留空使用默认 shell。",
+            "Cancel" => "取消",
+            "Add local profile" => "添加本地配置",
+            "Rename" => "重命名",
+            "Duplicate ID" => "ID 重复",
+            "Default" => "默认",
+            "Default profile" => "默认配置",
+            "Current fallback" => "当前回退",
+            "Set default" => "设为默认",
+            "custom" => "自定义",
+            "No problems found in the configuration." => "未发现配置问题。",
+            "Close profiles" => "关闭配置列表",
+            "Open profile" => "打开配置",
+            "Paste not sent: terminal input is busy." => "终端输入繁忙，粘贴内容未发送。",
+            "Paste too large. Paste a smaller chunk." => "粘贴内容过长，请分段重试。",
+            "Paste not sent: terminal input is unavailable." => "终端输入不可用，粘贴内容未发送。",
+            "Terminal reply not sent: input is busy." => "终端输入繁忙，终端应答未发送。",
+            "Terminal reply not sent: input is too large." => "终端应答过长，未发送。",
+            "Terminal reply not sent: input is unavailable." => "终端输入不可用，终端应答未发送。",
+            "Input not sent: terminal input is busy." => "终端输入繁忙，输入未发送。",
+            "Input not sent: input is too large." => "输入内容过长，未发送。",
+            "Input not sent: terminal input is unavailable." => "终端输入不可用，输入未发送。",
+            "Terminal input stopped. Some queued input may not have arrived." => "终端输入已停止，部分排队的输入可能未送达。",
+            "Input stopped; queued input may be lost." => "输入已停止，排队输入可能未送达。",
+            "Find in terminal" => "在终端中查找",
+            "Previous" => "上一处",
+            "Next" => "下一处",
+            "Close" => "关闭",
+            "Enter next · Shift+Enter previous · Esc close" => "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
+            "Type to search" => "输入文字开始查找",
+            "No matches" => "无匹配项",
+            "Output changed · Enter to refresh" => "终端输出已变化 · 按 Enter 刷新",
+            "Limit: 256 bytes" => "最多 256 字节",
+            "Search unavailable · Try another query" => "暂时无法查找 · 请换一个关键词",
+            "Match found" => "已找到匹配项",
+            "Paste multiple lines?" => "粘贴多行文本？",
+            "The clipboard contains line breaks. Pasting may run commands in the active pane." => "剪贴板包含换行。粘贴后可能在当前分屏执行命令。",
+            "Cancel (Esc)" => "取消（Esc）",
+            "Paste (Ctrl+Enter)" => "粘贴（Ctrl+Enter）",
+            "Open in" => "打开位置",
+            "New tab" => "新标签页",
+            "Split right" => "向右分屏",
+            "Search" => "搜索",
+            "Name, group, or ID" => "名称、分组或 ID",
+            "Group" => "分组",
+            "Show all" => "显示全部",
+            "All profiles" => "全部配置",
+            "All groups" => "所有分组",
+            "Ungrouped" => "未分组",
+            "Open a profile" => "打开连接配置",
+            "Preview plan" => "预览连接方案",
+            "Profiles changed. Close and reopen the list." => "配置已变更，请关闭并重新打开列表。",
+            "Split target closed. Choose New tab." => "目标分屏已关闭，请选新标签页。",
+            "Could not start the selected profile." => "无法启动所选配置。",
+            "No matching profiles" => "没有匹配的配置",
+            "Selecting a profile does not connect." => "选中配置不会建立连接。",
+            "Open selected" => "打开所选配置",
+            "Session ended · Read-only" => "会话已结束 · 只读",
+            "Could not start the profile. Use Open profile to choose another." => "无法启动此配置，可从「打开配置」选择其他项。",
+            "Dismiss" => "关闭提示",
+            "Default profile ID is duplicated. New tabs and splits use the built-in local shell." => "默认配置的 ID 重复。新标签页和分屏将使用内置本地 shell。",
+            "NO OPEN TABS" => "没有打开的标签页",
+            "TAB" => "标签",
+            "PANE" => "分屏",
+            "MAXIMIZED" => "已最大化",
+            "BELL" => "响铃",
+            "Deck" => "工作台",
+            "Click a pane to jump" => "点击分屏即可跳转",
+            "The source pane is no longer available." => "原分屏已关闭。",
+            "Apply swap" => "确认交换",
+            "Blank uses the terminal title. The name lasts until this tab closes." => "留空则使用终端标题。名称保留到此标签页关闭。",
+            "Save name" => "保存名称",
+            "Use one line without hidden direction controls." => "请输入单行名称，不要包含隐藏的文字方向控制符。",
+            "Use 64 characters or fewer." => "名称不能超过 64 个字符。",
+            "Unavailable" => "不可用",
+            "Closed" => "已关闭",
+            "Landing pane closed" => "落点分屏已关闭",
+            "Landing pane closed · reopen Sessions" => "落点分屏已关闭 · 请重新打开会话列表",
+            "Current" => "当前",
+            "Read-only" => "只读",
+            "Tab" => "标签",
+            "Pane" => "分屏",
+            "No results" => "没有结果",
+            "SWAP PANE POSITIONS" => "交换分屏位置",
+            "RENAME TAB" => "重命名标签页",
+            "WORKBENCH" => "工作台",
+            "ACTIONS" => "操作",
+            "OPEN SESSIONS" => "已打开的会话",
+            "⌘J Sessions" => "⌘J 会话",
+            "Ctrl+J Sessions" => "Ctrl+J 会话",
+            "⇧⌘J Actions" => "⇧⌘J 操作",
+            "Ctrl+Shift+J Actions" => "Ctrl+Shift+J 操作",
+            "0 matches" => "无匹配项",
+            "Esc cancel" => "Esc 取消",
+            "↑↓ Select  ·  Esc cancel" => "↑↓ 选择 · Esc 取消",
+            "↑↓ Select  ·  Esc back" => "↑↓ 选择 · Esc 返回",
+            "↑↓ Select  ·  PgUp/PgDn Page  ·  Esc back" => "↑↓ 选择 · PgUp/PgDn 翻页 · Esc 返回",
+            "jump" => "跳转",
+            "run" => "执行",
+            "save" => "保存",
+            "apply" => "应用",
+            "Connection plan" => "连接方案",
+            "Back to profiles" => "返回配置列表",
+            "Offline preview · Viewing does not connect" => "离线预览 · 查看不会发起连接",
+            "Large configuration. Use F2 to review this profile." => "配置较多，按 F2 查看所选连接。",
+            "Later SSH hops ignore saved proxy settings" => "后续 SSH 跳板不使用各自保存的代理设置",
+            "Duplicate ID · choose a unique profile" => "ID 重复 · 请选择 ID 唯一的配置",
+            "Profile changed · return to the list" => "配置已变更 · 请返回列表",
+            "Target pane closed" => "目标分屏已关闭",
+            "Jump route invalid · review profile settings" => "跳板路由无效 · 请检查配置",
+            "Target host or port missing or invalid" => "目标主机或端口缺失或无效",
+            "Jump host or port missing or invalid" => "跳板主机或端口缺失或无效",
+            "Proxy host or port missing or invalid" => "代理主机或端口缺失或无效",
+            "Proxy command is empty" => "代理命令为空",
+            "Serial device or baud rate missing or invalid" => "串口设备或波特率缺失或无效",
+            "Saved serial framing is unsupported" => "不支持已保存的串口帧格式",
+            "Esc Back     PgUp / PgDn Scroll" => "Esc 返回 · PgUp / PgDn 滚动",
+            "Configured local program" => "已配置的本地程序",
+            "System login shell" => "系统登录 shell",
+            "Default shell" => "默认 shell",
+            "Local process" => "本地进程",
+            "Local serial port · device not checked" => "本地串口 · 未检查设备",
+            "Direct" => "直连",
+            "Not encrypted" => "未加密",
+            "Proxy command (hidden) · runs only on connection" => "代理命令（已隐藏）· 仅连接时运行",
+            "Host-key verification required at connection" => "连接时必须验证主机密钥",
+            "Host-key verification disabled in saved settings" => "已保存的设置关闭了主机密钥验证",
+            "Reachability and host trust were not tested" => "未验证连通性或主机信任",
+            "Agent forwarding configured" => "已设置代理转发",
+            "Configured device (path hidden)" => "已配置的设备（路径已隐藏）",
+            "Jump" => "跳板",
+            "Opening later would restore the full split view" => "打开后会恢复完整分屏视图",
+            "Target" => "目标",
+            "Route" => "路由",
+            "Opens in" => "打开位置",
+            "Safety" => "安全",
+            "Search history" => "查找历史",
+            "Search this pane's scrollback" => "在当前分屏的滚动历史中查找",
+            "Open a side-by-side pane" => "在右侧打开一个分屏",
+            "Split bottom" => "向下分屏",
+            "Open a pane below this one" => "在下方打开一个分屏",
+            "Focus next pane" => "聚焦下一分屏",
+            "Move focus within this tab" => "在当前标签页内切换焦点",
+            "Toggle pane zoom" => "切换分屏最大化",
+            "Maximize this pane or restore the split" => "最大化当前分屏或恢复布局",
+            "Workspace" => "工作区",
+            "Open profile picker" => "打开配置选择器",
+            "Browse saved profiles without connecting yet" => "浏览已保存的连接配置，不发起连接",
+            "Open the configured default profile" => "使用默认配置打开终端",
+            "Next tab" => "下一标签页",
+            "Switch to the next tab" => "切换到下一标签页",
+            "Previous tab" => "上一标签页",
+            "Switch to the previous tab" => "切换到上一标签页",
+            "Preferences" => "偏好设置",
+            "Open Settings" => "打开设置",
+            "Change appearance, shortcuts, or terminal preferences" => "修改外观、快捷键或终端偏好",
+            "Rename tab" => "重命名标签页",
+            "Give this open tab a searchable name" => "给当前标签页设置可搜索的名称",
+            "Swap pane positions" => "交换分屏位置",
+            "Exchange two panes without restarting them" => "交换两个分屏，无需重启会话",
+            "Find an action" => "搜索操作",
+            "Find open tabs or panes" => "搜索已打开的标签页或分屏",
+            "Untitled terminal" => "未命名终端",
+            "Type a tab name" => "输入标签页名称",
+            "Layout unavailable · destination closed" => "无法预览布局 · 目标已关闭",
+            "No layout to preview" => "没有可预览的布局",
+            "PREVIEW" => "预览",
+            "Destination is no longer running." => "目标会话已停止。",
+            "Panes resize in their new positions. Both sessions keep running." => "分屏会调整尺寸，两个会话继续运行。",
+            "Click a pane or use the arrow keys to choose a destination." => "点击分屏或按方向键选择目标。",
+            "SOURCE" => "来源",
+            "TARGET" => "目标",
+            "Tab Placement" => "Tab 选择打开位置",
+            "← / → Group" => "← / → 分组",
+            "↑ / ↓ Select" => "↑ / ↓ 选择",
+            "F2 Preview" => "F2 预览",
+            "Enter Open" => "Enter 打开",
+            "Esc Cancel" => "Esc 取消",
+            "Close profiles to exit" => "关闭配置列表退出",
+            "Clear terminal" => "清空终端",
+            "Close focused pane" => "关闭当前分屏",
+            "Close tab" => "关闭标签页",
+            "Copy to clipboard" => "复制到剪贴板",
+            "Paste from clipboard" => "从剪贴板粘贴",
+            "Copy current path" => "复制当前路径",
+            "Delete entire line" => "删除整行",
+            "Delete next word" => "删除下一个词",
+            "Delete previous word" => "删除上一个词",
+            "Duplicate tab" => "复制标签页",
+            "End of the line" => "移到行尾",
+            "Beginning of the line" => "移到行首",
+            "Move tab to the left" => "标签页左移",
+            "Move tab to the right" => "标签页右移",
+            "New window" => "新窗口",
+            "Open SFTP panel" => "打开 SFTP 面板",
+            "Maximize the active pane" => "最大化当前分屏",
+            "Focus the pane below" => "聚焦下方分屏",
+            "Focus the pane on the left" => "聚焦左侧分屏",
+            "Focus the pane on the right" => "聚焦右侧分屏",
+            "Focus the pane above" => "聚焦上方分屏",
+            "Focus previous pane" => "聚焦上一分屏",
+            "Pin or unpin tab" => "固定或取消固定标签页",
+            "Show profile selector" => "显示配置选择器",
+            "Show command selector" => "显示命令选择器",
+            "Local" => "本地",
+            "Serial" => "串口",
+            "Settings is not installed in this build" => "此构建未包含设置界面",
+            "Default profile is remote. Open the profile picker instead" => "默认配置为远程连接，请使用配置选择器",
+            "This tab only has one pane" => "此标签页只有一个分屏",
+            "There is no active tab" => "当前没有活动标签页",
+            "Restore the split before swapping panes" => "请先恢复分屏布局，再交换位置",
+            "The focused pane is no longer running" => "当前分屏的会话已停止",
+            "No other pane is running" => "没有其他仍在运行的分屏",
+            "There is only one tab" => "当前只有一个标签页",
+            "Positions changed · reopen Sessions to refresh number search" => "位置已变化 · 重新打开会话列表可按新编号搜索",
+            "pane" => "个分屏",
+            "panes" => "个分屏",
+            "Zoomed" => "已最大化",
+            _ => english,
+        }
+    }
+
+    pub(crate) fn picker_baud(self, rate: u32) -> String {
+        if self == Self::SimplifiedChinese { format!("{rate} 波特") }
+        else { format!("{rate} baud") }
+    }
+
+    pub(crate) fn picker_entry(self, entry: &str) -> String {
+        match self {
+            Self::English => format!("Entry: {entry}"),
+            Self::SimplifiedChinese => format!("入口：{entry}"),
+        }
+    }
+
+    pub(crate) fn picker_ignored_proxy_count(self, count: usize) -> String {
+        match self {
+            Self::English => format!("Later SSH hops use the preceding session · {count} saved proxy settings ignored"),
+            Self::SimplifiedChinese => format!("后续 SSH 跳板通过上一段会话连接 · 已忽略 {count} 项代理设置"),
+        }
+    }
+
+    pub(crate) fn picker_jump_count(self, count: usize) -> String {
+        if self == Self::SimplifiedChinese { format!("{count} 个跳板") }
+        else if count == 1 { "1 jump host".into() }
+        else { format!("{count} jump hosts") }
+    }
+
+    pub(crate) fn picker_forward_count(self, count: usize) -> String {
+        if self == Self::SimplifiedChinese { format!("已为目标设置 {count} 条端口转发") }
+        else if count == 1 { "1 target port forward configured".into() }
+        else { format!("{count} target port forwards configured") }
+    }
+
+    pub(crate) fn picker_split_location(self, tab: usize, pane: usize) -> String {
+        if self == Self::SimplifiedChinese { format!("标签页 {tab:02} · 分屏 {pane:02} 的右侧") }
+        else { format!("Right of Tab {tab:02} · Pane {pane:02}") }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn yaml_preview_counts(self, total: usize, skipped: usize, warnings: usize, errors: usize) -> [String; 4] {
+        let profiles = self.profile_count(total);
+        match self {
+            Self::English => [
+                profiles,
+                format!("{skipped} skipped"),
+                format!("{warnings} {}", if warnings == 1 { "warning" } else { "warnings" }),
+                format!("{errors} {}", if errors == 1 { "error" } else { "errors" }),
+            ],
+            Self::SimplifiedChinese => [
+                profiles,
+                format!("跳过 {skipped} 项"),
+                format!("{warnings} 条警告"),
+                format!("{errors} 条错误"),
+            ],
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn yaml_preview_cap(self, shown: usize, total: usize) -> Option<String> {
+        (shown < total).then(|| match self {
+            Self::English => format!("Showing {shown} of {}. Counts include rows not shown.", self.profile_count(total)),
+            Self::SimplifiedChinese => format!("显示前 {shown} 项，共 {total} 项。统计包含未显示的项目。"),
+        })
+    }
+
+    pub(crate) fn profile_count(self, count: usize) -> String {
+        if self == Self::SimplifiedChinese { format!("{count} 项配置") }
+        else if count == 1 { "1 profile".into() }
+        else { format!("{count} profiles") }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "settings-ui")]
+    #[test]
+    fn startup_blockers_render_with_the_current_ui_language_and_only_safe_data() {
+        let cases = [
+            (LoadBlocker::NoPath, "No settings file path", "没有可用的设置文件路径"),
+            (LoadBlocker::TooNew(i64::MAX), "9223372036854775807 requires", "9223372036854775807 需要"),
+            (LoadBlocker::InvalidVersion, "non-negative integer", "非负整数"),
+            (LoadBlocker::Malformed, "not valid TOML", "有效 TOML"),
+            (LoadBlocker::Unreadable, "Could not read", "无法读取设置文件"),
+        ];
+        let mut config = Config::default();
+        for (blocker, english, chinese) in cases {
+            config.appearance.language = Some("en".into());
+            let (en, en_recovery) = Locale::for_config(&config).settings_load_blocker(blocker);
+            config.appearance.language = Some("zh-CN".into());
+            let (zh, zh_recovery) = Locale::for_config(&config).settings_load_blocker(blocker);
+            assert!(en.contains(english), "{en}");
+            assert!(zh.contains(chinese), "{zh}");
+            assert!(en_recovery.starts_with("Changes are temporary."));
+            assert!(zh_recovery.starts_with("更改仅在本次运行中生效。"));
+            assert_eq!(en_recovery.contains("restart"), blocker != LoadBlocker::NoPath);
+            assert_eq!(zh_recovery.contains("重启"), blocker != LoadBlocker::NoPath);
+            assert!(!en.contains("{version}") && !zh.contains("{version}"));
+        }
+    }
+
+    #[test]
+    fn unrecognized_tags_and_uncatalogued_messages_fall_back_without_changing_config() {
+        let mut config = Config::default();
+        assert_eq!(Locale::for_config(&config), Locale::English);
+        config.appearance.language = Some("zh-TW".into());
+        assert_eq!(Locale::for_config(&config), Locale::English);
+        assert_eq!(config.appearance.language.as_deref(), Some("zh-TW"));
+        config.appearance.language = Some("ZH-hans".into());
+        let locale = Locale::for_config(&config);
+        assert_eq!(locale.text("Settings"), "设置");
+        assert_eq!(locale.text("Not yet localized"), "Not yet localized");
+        assert_eq!(locale.profile_count(2), "2 项配置");
+    }
+}
+
+#[cfg(test)]
+mod picker_format_tests {
+    use super::Locale;
+
+    #[test]
+    fn new_picker_text_keeps_counts_and_positions_in_both_languages() {
+        let en = Locale::English;
+        let zh = Locale::SimplifiedChinese;
+        assert_eq!(en.picker_jump_count(1), "1 jump host");
+        assert_eq!(zh.picker_jump_count(2), "2 个跳板");
+        assert_eq!(en.picker_forward_count(3), "3 target port forwards configured");
+        assert_eq!(zh.picker_forward_count(1), "已为目标设置 1 条端口转发");
+        assert_eq!(en.picker_split_location(2, 11), "Right of Tab 02 · Pane 11");
+        assert_eq!(zh.picker_split_location(2, 11), "标签页 02 · 分屏 11 的右侧");
+        assert_eq!(zh.text("All groups"), "所有分组");
+        assert_eq!(zh.picker_forward_count(2), "已为目标设置 2 条端口转发");
+        assert_eq!(en.picker_baud(9600), "9600 baud");
+        assert_eq!(zh.picker_baud(9600), "9600 波特");
+        assert_eq!(zh.text("Configured device (path hidden)"), "已配置的设备（路径已隐藏）");
+        assert_eq!(zh.text("Jump"), "跳板");
+        assert_eq!(en.picker_entry("SOCKS5 · USERHOST:1080"), "Entry: SOCKS5 · USERHOST:1080");
+        assert_eq!(zh.picker_entry("SOCKS5 · USERHOST:1080"), "入口：SOCKS5 · USERHOST:1080");
+        assert_eq!(zh.picker_ignored_proxy_count(2), "后续 SSH 跳板通过上一段会话连接 · 已忽略 2 项代理设置");
+        assert_eq!(zh.text("Offline preview · Viewing does not connect"), "离线预览 · 查看不会发起连接");
+        assert_eq!(zh.text("Target pane closed"), "目标分屏已关闭");
+    }
+}

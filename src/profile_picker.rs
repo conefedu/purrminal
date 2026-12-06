@@ -1,0 +1,419 @@
+//! A read-only selection of existing profiles. Opening one must not change defaults.
+use std::collections::{HashMap, HashSet};
+
+use crate::terminal_ime::Composition;
+use purrminal_config::{Config, Profile};
+
+#[derive(PartialEq, Eq)]
+enum GroupFilter {
+    All,
+    Ungrouped,
+    Group(String),
+}
+
+pub(crate) struct ProfilePicker {
+    pub profiles: Vec<Profile>,
+    selected: usize,
+    visible: Vec<usize>,
+    filters: Vec<(GroupFilter, String)>,
+    filter: usize,
+    query: String,
+    search_keys: Vec<[String; 4]>,
+    group_slots: Vec<Option<usize>>,
+    pub composition: Composition,
+    pub default_id: String,
+    duplicate_ids: HashSet<String>,
+}
+
+impl ProfilePicker {
+    pub fn new(config: &Config) -> Self {
+        let default = config.default_profile();
+        let mut profiles = config.profiles.clone();
+        if !profiles.iter().any(|p| p.id == default.id) {
+            profiles.insert(0, default.clone());
+        }
+        let selected = profiles.iter().position(|p| p.id == default.id).unwrap_or(0);
+        let mut seen = HashSet::new();
+        let duplicate_ids = profiles.iter().filter_map(|p| {
+            (!seen.insert(p.id.as_str())).then(|| p.id.clone())
+        }).collect();
+        let visible = (0..profiles.len()).collect();
+        let mut declared = HashMap::new();
+        for (index, group) in config.groups.iter().enumerate() {
+            declared.entry(group.id.as_str()).or_insert(index);
+        }
+        let mut filters = vec![(GroupFilter::All, "All groups".into())];
+        let mut included = HashSet::new();
+        let mut has_ungrouped = false;
+        let mut search_keys = Vec::with_capacity(profiles.len());
+        let mut group_slots = Vec::with_capacity(profiles.len());
+        for profile in &profiles {
+            let group = profile.group.as_deref();
+            // Search keeps the historical empty-ID lookup for ungrouped rows.
+            let key = group.unwrap_or("");
+            let slot = declared.get(key).copied();
+            let name = slot.map_or(key, |i| config.groups[i].name.as_str());
+            if let Some(id) = group {
+                if included.insert(id) {
+                    filters.push((GroupFilter::Group(id.into()), name.into()));
+                }
+            } else {
+                has_ungrouped = true;
+            }
+            search_keys.push([profile.name.to_lowercase(), profile.id.to_lowercase(), key.to_lowercase(), name.to_lowercase()]);
+            group_slots.push(slot.filter(|_| group.is_some()));
+        }
+        if !included.is_empty() && has_ungrouped {
+            filters.push((GroupFilter::Ungrouped, "Ungrouped".into()));
+        }
+        Self { profiles, selected, visible, filters, filter: 0, query: String::new(), search_keys,
+            group_slots, composition: Composition::default(), default_id: default.id, duplicate_ids }
+    }
+
+    pub fn row_detail(&self, row: usize, config: &Config, stale_config: bool) -> String {
+        let profile = &self.profiles[row];
+        let Some(id) = profile.group.as_deref() else { return profile.id.clone(); };
+        let group = if stale_config {
+            // Keep live labels in stale, non-actionable lists. Indices belong
+            // only to the config generation the Picker was opened with.
+            config.groups.iter().find(|g| g.id == id)
+        } else {
+            self.group_slots[row].map(|slot| &config.groups[slot])
+        };
+        let name = group.map_or(id, |g| g.name.as_str());
+        format!("{}  ·  {name}", profile.id)
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (usize, &Profile)> {
+        self.visible.iter().copied().map(|row| (row, &self.profiles[row]))
+    }
+
+    pub fn selected_row(&self) -> Option<usize> {
+        self.visible.get(self.selected).copied()
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn replace_query(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
+        if text.chars().any(char::is_control) || self.query.len() - range.len() + text.len() > 1024 {
+            return false;
+        }
+        if self.query.get(range.clone()) == Some(text) {
+            return false;
+        }
+        self.query.replace_range(range, text);
+        self.refresh_visible();
+        true
+    }
+
+    pub fn append_query(&mut self, text: &str) -> bool {
+        let end = self.query.len();
+        self.replace_query(end..end, text)
+    }
+
+    pub fn can_clear_query(&self) -> bool {
+        !self.query.is_empty() && !self.composition.active()
+    }
+
+    pub fn delete_query(&mut self, clear: bool) -> bool {
+        if clear && !self.can_clear_query() { return false; }
+        let Some((start, _)) = self.query.char_indices().last() else { return false };
+        self.replace_query(if clear { 0 } else { start }..self.query.len(), "")
+    }
+
+    pub fn select_row(&mut self, row: usize) {
+        if let Ok(position) = self.visible.binary_search(&row) {
+            self.selected = position;
+        }
+    }
+
+    pub fn selected_position(&self) -> usize {
+        self.selected
+    }
+
+    pub fn filter_label(&self) -> &str {
+        &self.filters[self.filter].1
+    }
+
+    pub fn filter_id(&self) -> Option<&str> {
+        match &self.filters[self.filter].0 {
+            GroupFilter::Group(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn can_filter(&self) -> bool {
+        self.filters.len() > 1
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        self.filter != 0
+    }
+
+    pub fn count(&self) -> usize {
+        self.visible.len()
+    }
+
+    pub fn change_filter(&mut self, direction: Option<bool>) {
+        let count = self.filters.len();
+        self.filter = match direction {
+            Some(true) => (self.filter + 1) % count,
+            Some(false) => (self.filter + count - 1) % count,
+            None => 0,
+        };
+        self.refresh_visible();
+    }
+
+    fn refresh_visible(&mut self) {
+        let prior = self.selected_row();
+        let filter = &self.filters[self.filter].0;
+        let query = self.query.trim().to_lowercase();
+        self.visible = self.profiles.iter().enumerate().filter_map(|(row, profile)| {
+            let matches = match filter {
+                GroupFilter::All => true,
+                GroupFilter::Ungrouped => profile.group.is_none(),
+                GroupFilter::Group(id) => profile.group.as_ref() == Some(id),
+            };
+            (matches && self.search_keys[row].iter().any(|key| key.contains(&query))).then_some(row)
+        }).collect();
+        self.selected = prior.and_then(|prior| self.visible.iter().position(|row| *row == prior)).unwrap_or(0);
+    }
+
+    pub fn step(&mut self, forward: bool) {
+        let len = self.visible.len();
+        if len == 0 {
+            return;
+        }
+        if forward {
+            self.selected = (self.selected + 1) % len;
+        } else {
+            self.selected = (self.selected + len - 1) % len;
+        }
+    }
+
+    pub fn profile(&self, row: usize) -> Option<&Profile> {
+        if self.visible.binary_search(&row).is_err() {
+            return None;
+        }
+        self.profiles.get(row).filter(|p| !self.duplicate_ids.contains(&p.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purrminal_config::{LocalOptions, ProfileKind};
+
+    #[test]
+    fn clear_waits_for_ime_without_changing_the_committed_filter() {
+        let mut config = Config::default();
+        config.profiles = ["lab-中国", "lab-东区", "other-中国"].into_iter().map(|name|
+            Profile::new(name, name, ProfileKind::Local(LocalOptions::default()))
+        ).collect();
+        let mut picker = ProfilePicker::new(&config);
+        assert!(picker.append_query("lab-"));
+        picker.step(true);
+        let selected = picker.selected_row();
+        picker.composition.mark("zhongguo", None);
+        assert!(!picker.can_clear_query());
+        assert!(!picker.delete_query(true));
+        assert_eq!(picker.query(), "lab-");
+        assert_eq!(picker.composition.text(), "zhongguo");
+        assert_eq!(picker.count(), 2);
+        assert_eq!(picker.selected_row(), selected);
+        picker.composition.clear();
+        assert!(picker.append_query("中国"));
+        assert_eq!(picker.count(), 1);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "lab-中国");
+        assert!(picker.can_clear_query());
+        assert!(picker.delete_query(true));
+        assert_eq!(picker.count(), 3);
+    }
+
+    #[test]
+    fn selected_row_is_exact_even_when_display_names_match() {
+        let mut config = Config::default();
+        config.profiles = ["local:a", "local:b"].into_iter().map(|id| {
+            Profile::new(id, "Shell", ProfileKind::Local(LocalOptions::default()))
+        }).collect();
+        config.default_profile = Some("local:a".into());
+        let mut picker = ProfilePicker::new(&config);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "local:a");
+        picker.step(true);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "local:b");
+        assert_eq!(config.default_profile().id, "local:a");
+        assert!(picker.profile(2).is_none());
+        picker.step(true);
+        assert_eq!(picker.selected, 0);
+        picker.step(false);
+        assert_eq!(picker.selected, 1);
+    }
+
+    #[test]
+    fn duplicate_ids_cannot_launch_a_different_named_profile() {
+        let mut config = Config::default();
+        let a = Profile::new("duplicate", "A", ProfileKind::Local(LocalOptions::default()));
+        let b = Profile::new("duplicate", "B", ProfileKind::Local(LocalOptions::default()));
+        config.profiles = vec![a, b];
+        config.default_profile = Some("duplicate".into());
+        let picker = ProfilePicker::new(&config);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().name, "Default shell");
+        for (index, profile) in picker.profiles.iter().enumerate() {
+            if profile.id == "duplicate" {
+                assert!(picker.profile(index).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn filter_uses_exact_group_identity_and_global_duplicate_guard() {
+        let mut config = Config::default();
+        config.profiles.clear();
+        for (id, group) in [
+            ("local:ungrouped", None),
+            ("local:a", Some("lab-a")),
+            ("local:b", Some("lab-b")),
+            ("local:duplicate", Some("lab-a")),
+            ("local:duplicate", Some("lab-b")),
+        ] {
+            let mut profile = Profile::new(id, "Shell", ProfileKind::Local(LocalOptions::default()));
+            profile.group = group.map(str::to_owned);
+            config.profiles.push(profile);
+        }
+        config.default_profile = Some("local:ungrouped".into());
+        let mut picker = ProfilePicker::new(&config);
+        picker.step(true);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.selected_row(), Some(1));
+        assert_eq!(picker.count(), 2);
+        assert_eq!(picker.filter_id(), Some("lab-a"));
+        assert!(picker.profile(2).is_none()); // Stale click on a now hidden row.
+        picker.step(true);
+        assert_eq!(picker.selected_row(), Some(3));
+        assert!(picker.profile(3).is_none()); // Other duplicate is hidden.
+        picker.change_filter(Some(true));
+        assert_eq!(picker.selected_row(), Some(2));
+        assert_eq!(picker.filter_id(), Some("lab-b"));
+        assert!(picker.profile(4).is_none());
+        picker.change_filter(Some(true));
+        assert_eq!(picker.filter_label(), "Ungrouped");
+        assert_eq!(picker.count(), 1);
+        assert_eq!(picker.selected_row(), Some(0));
+        picker.change_filter(None);
+        assert_eq!(picker.count(), 5);
+        assert!(!picker.is_filtered());
+        assert_eq!(picker.selected_row(), Some(0));
+    }
+
+    #[test]
+    fn search_crosses_names_ids_and_group_labels_without_reenabling_duplicates() {
+        let config: Config = search_fixture();
+        let mut picker = ProfilePicker::new(&config);
+        assert!(picker.append_query("夜班"));
+        assert_eq!(picker.count(), 1);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().name, "夜班终端");
+        assert!(picker.append_query(" no-matches"));
+        assert_eq!(picker.count(), 0);
+        assert_eq!(picker.selected_row(), None);
+        picker.step(true);
+        picker.step(false);
+        assert!(picker.delete_query(true));
+        assert!(picker.append_query("BLUE"));
+        assert_eq!(picker.count(), 2);
+        assert!(picker.delete_query(true));
+        assert!(picker.append_query("Box A"));
+        assert_eq!(picker.count(), 1);
+        assert!(picker.profile(picker.selected_row().unwrap()).is_none());
+        assert!(!picker.append_query("\n"));
+        picker.change_filter(Some(true));
+        assert_eq!(picker.count(), 1);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.count(), 0);
+    }
+
+    #[test]
+    fn pasted_query_is_bounded_and_does_not_change_profile_identity() {
+        let config = search_fixture();
+        let mut picker = ProfilePicker::new(&config);
+        assert!(picker.append_query("local:"));
+        for rejected in ["", "night\n", "night\t", &"夜".repeat(340)] {
+            assert!(!picker.append_query(rejected), "{rejected:?}");
+            assert_eq!(picker.query(), "local:");
+            assert_eq!(picker.count(), 4);
+        }
+        assert!(picker.append_query("night"));
+        assert_eq!(picker.count(), 1);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "local:night");
+        assert_eq!(config.default_profile.as_deref(), Some("local:primary"));
+
+        assert!(picker.delete_query(true));
+        assert!(picker.append_query("Box A"));
+        assert_eq!(picker.count(), 1);
+        assert!(picker.profile(picker.selected_row().unwrap()).is_none());
+    }
+
+    #[test]
+    fn indexed_groups_keep_first_names_and_live_stale_details() {
+        use purrminal_config::ProfileGroup;
+        let mut config = Config::default();
+        config.groups = [("", "Empty Alias"), ("a", "Ungrouped"), ("a", "Ignore"),
+            ("A", ""), ("中", "未分组")].into_iter().map(|(id, name)| ProfileGroup {
+            id: id.into(), name: name.into(), ..Default::default()
+        }).collect();
+        config.profiles = [("none", None), ("empty", Some("")), ("one", Some("a")),
+            ("two", Some("A")), ("raw", Some("Missing")), ("zh", Some("中"))]
+            .into_iter().map(|(id, group)| {
+                let mut p = Profile::new(id, "Twin", ProfileKind::Local(LocalOptions::default()));
+                p.group = group.map(str::to_owned);
+                p
+            }).collect();
+        config.default_profile = Some("none".into());
+        let mut picker = ProfilePicker::new(&config);
+        assert_eq!((0..6).map(|row| picker.row_detail(row, &config, false)).collect::<Vec<_>>(),
+            ["none", "empty  ·  Empty Alias", "one  ·  Ungrouped", "two  ·  ",
+             "raw  ·  Missing", "zh  ·  未分组"]);
+        config.groups.rotate_left(2);
+        assert_eq!(picker.row_detail(2, &config, true), "one  ·  Ignore");
+        assert_eq!(picker.row_detail(0, &config, true), "none");
+        assert!(picker.append_query("Empty Alias"));
+        assert_eq!(picker.visible, [0, 1]);
+        assert!(picker.delete_query(true));
+        for (filter, label, row) in [(Some(""), "Empty Alias", 1), (Some("a"), "Ungrouped", 2),
+            (Some("A"), "", 3), (Some("Missing"), "Missing", 4), (Some("中"), "未分组", 5),
+            (None, "Ungrouped", 0)] {
+            picker.change_filter(Some(true));
+            assert_eq!(picker.filter_id(), filter);
+            assert_eq!(picker.filter_label(), label);
+            assert_eq!(picker.visible, [row]);
+        }
+    }
+
+    fn search_fixture() -> Config {
+        let mut config = Config::default();
+        let local = || ProfileKind::Local(LocalOptions::default());
+        config.profiles = [
+            ("local:primary", "Primary", None),
+            ("local:night", "夜班终端", Some("blue")),
+            ("local:conflict", "Box A", Some("blue")),
+            ("local:conflict", "Box B", Some("red")),
+        ].into_iter().map(|(id, name, group)| {
+            let mut p = Profile::new(id, name, local());
+            p.group = group.map(str::to_owned);
+            p
+        }).collect();
+        config.default_profile = Some("local:primary".into());
+        config
+    }
+
+    #[test]
+    fn empty_config_offers_only_local_fallback() {
+        let mut config = Config::default();
+        config.profiles.clear();
+        let mut picker = ProfilePicker::new(&config);
+        picker.step(false);
+        assert_eq!(picker.profiles.len(), 1);
+        assert!(matches!(picker.profile(picker.selected_row().unwrap()).unwrap().kind, ProfileKind::Local(_)));
+    }
+}

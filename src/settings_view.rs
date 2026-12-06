@@ -1,0 +1,1331 @@
+//! A GPUI settings view for purrminal, driven entirely by `purrminal-config`.
+//!
+//! ```ignore
+//! let view = cx.new(|cx| SettingsView::new(config, file, focus, save_state, cx));
+//! cx.subscribe(&view, |app, _, ev: &SettingsEvent, cx| match ev {
+//!     SettingsEvent::Changed(cfg) => app.apply_config(cfg.clone(), cx),
+//!     SettingsEvent::Saved(_) | SettingsEvent::SaveFailed(_) => {}
+//! }).detach();
+//! ```
+//!
+//! Sections include Appearance, Terminal, Color scheme, Profiles & connections,
+//! Hotkeys, plus a Problems list from
+//! `Config::validate()`. Local profile editing keeps a draft separate from
+//! live settings and from the config file.
+
+use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
+use crate::i18n::Locale;
+use crate::input::normalize_key;
+use crate::line_edit::entry_run;
+use crate::settings_local_profile::{Draft, DraftProblem, Field};
+use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
+use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc};
+use purrminal_config::{
+    Bell, ColorSchemeMode, Config, CursorShape, Issue, Profile, ProfileKind, Severity, TabsLocation,
+    step_font_size, step_scrollback_lines,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Appearance,
+    Terminal,
+    ColorScheme,
+    Profiles,
+    Hotkeys,
+    Problems,
+    Language,
+}
+
+impl Section {
+    const ALL: [Section; 7] = [
+        Section::Appearance,
+        Section::Terminal,
+        Section::ColorScheme,
+        Section::Profiles,
+        Section::Hotkeys,
+        Section::Problems,
+        Section::Language,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Section::Appearance => "Appearance",
+            Section::ColorScheme => "Color scheme",
+            Section::Profiles => "Profiles & connections",
+            Section::Hotkeys => "Hotkeys",
+            Section::Problems => "Problems",
+            Section::Terminal => "Terminal",
+            Section::Language => "Language",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SettingsEvent {
+    /// Emitted after every edit so the app can apply it live.
+    Changed(Config),
+    Saved(PathBuf),
+    SaveFailed(SaveFailure),
+}
+
+/// Outcome of the last settings action in this workspace, not a disk freshness check.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum SaveIndicator {
+    #[default]
+    Neutral,
+    Edited,
+    Succeeded,
+    Failed(SaveFailure),
+}
+
+#[derive(Clone, Copy)]
+enum PreviewActivity {
+    Choosing,
+    Reading,
+}
+
+enum PreviewError {
+    ChooseFile,
+    MultipleFiles,
+    Read(import_preview::ReadError),
+}
+
+pub struct SettingsView {
+    config: Config,
+    issues: OnceCell<Vec<Issue>>,
+    file: ConfigFile,
+    section: Section,
+    save_state: Rc<Cell<SaveIndicator>>,
+    status: Option<String>,
+    scheme_scroll: ScrollHandle,
+    preview: Option<ImportPreview>,
+    preview_error: Option<PreviewError>,
+    preview_activity: Option<PreviewActivity>,
+    preview_ticket: u64,
+    local_draft: Option<Draft>,
+    settings_focus: FocusHandle,
+    name_focus: FocusHandle,
+    program_focus: FocusHandle,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+// Tabby-like dark chrome.
+const BG: u32 = 0x1b1b1f;
+const PANEL: u32 = 0x232329;
+const ROW: u32 = 0x2b2b33;
+const ACCENT: u32 = 0x4fa3ff;
+const TEXT: u32 = 0xdadade;
+// One frame-local index; never retained across config changes.
+struct ProfileRows<'a> {
+    by_group: std::collections::HashMap<Option<&'a str>, Vec<&'a Profile>>,
+    duplicate: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> ProfileRows<'a> {
+    fn new(profiles: &'a [Profile]) -> Self {
+        let mut rows = Self { by_group: Default::default(), duplicate: Default::default() };
+        let mut seen = std::collections::HashSet::new();
+        for profile in profiles {
+            rows.by_group.entry(profile.group.as_deref()).or_default().push(profile);
+            if !seen.insert(profile.id.as_str()) {
+                rows.duplicate.insert(profile.id.as_str());
+            }
+        }
+        rows
+    }
+
+    fn take_group(&mut self, id: Option<&'a str>) -> Vec<&'a Profile> {
+        let mut profiles = self.by_group.remove(&id).unwrap_or_default();
+        // Stable: equal weights/names retain saved order, just like Config.
+        profiles.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.name.cmp(&b.name)));
+        profiles
+    }
+
+    fn conflicting(&self, id: &str) -> bool {
+        self.duplicate.contains(id)
+    }
+}
+
+const DIM: u32 = 0x8a8a96;
+const WARN: u32 = 0xe5b567;
+const ERR: u32 = 0xff6b6b;
+
+impl SettingsView {
+    pub(crate) fn new(
+        config: Config, file: ConfigFile, settings_focus: FocusHandle,
+        save_state: Rc<Cell<SaveIndicator>>, cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            config,
+            issues: OnceCell::new(),
+            file,
+            section: Section::Appearance,
+            save_state,
+            status: None,
+            scheme_scroll: ScrollHandle::new(),
+            preview: None,
+            preview_error: None,
+            preview_activity: None,
+            preview_ticket: 0,
+            local_draft: None,
+            settings_focus,
+            name_focus: cx.focus_handle(),
+            program_focus: cx.focus_handle(),
+        }
+    }
+
+    fn tr<'a>(&self, text: &'a str) -> &'a str {
+        Locale::for_config(&self.config).text(text)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn editing_local_profile(&self) -> bool { self.local_draft.is_some() }
+
+    pub fn set_section(&mut self, s: Section, cx: &mut Context<Self>) {
+        if self.local_draft.is_some() { return; }
+        if self.section == Section::Profiles && s != Section::Profiles {
+            self.clear_preview(cx);
+        }
+        self.section = s;
+        cx.notify();
+    }
+
+    fn issues(&self) -> &[Issue] {
+        self.issues.get_or_init(|| self.config.validate())
+    }
+
+    fn config_changed(&mut self, cx: &mut Context<Self>) {
+        self.issues.take();
+        self.save_state.set(SaveIndicator::Edited);
+        self.status = None;
+        cx.emit(SettingsEvent::Changed(self.config.clone()));
+    }
+
+    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Config)) {
+        f(&mut self.config);
+        self.config_changed(cx);
+        cx.notify();
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.local_draft.is_some() { return; }
+        match self.file.save(&self.config) {
+            Ok(path) => {
+                self.save_state.set(SaveIndicator::Succeeded);
+                self.status = Some(format!("{} {}", self.tr("Saved to"), path.display()));
+                cx.emit(SettingsEvent::Saved(path));
+            }
+            Err(e) => {
+                self.save_state.set(SaveIndicator::Failed(e));
+                self.status = None;
+                cx.emit(SettingsEvent::SaveFailed(e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_ticket = self.preview_ticket.wrapping_add(1);
+        self.preview_activity = None;
+        self.preview = None;
+        self.preview_error = None;
+        cx.notify();
+    }
+
+    fn begin_preview(&mut self, activity: PreviewActivity, cx: &mut Context<Self>) -> u64 {
+        self.preview_ticket = self.preview_ticket.wrapping_add(1);
+        self.preview_activity = Some(activity);
+        cx.notify();
+        self.preview_ticket
+    }
+
+    fn choose_preview_file(&mut self, cx: &mut Context<Self>) {
+        if self.preview_activity.is_some() {
+            return;
+        }
+        let ticket = self.begin_preview(PreviewActivity::Choosing, cx);
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("Choose a Tabby YAML configuration").into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = selected.await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.preview_ticket != ticket {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => view.set_preview_paths(&paths, cx),
+                    Ok(Ok(_)) => {
+                        view.preview_activity = None;
+                        cx.notify();
+                    }
+                    _ => {
+                        view.preview_activity = None;
+                        view.preview_error = Some(PreviewError::ChooseFile);
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+
+    fn set_preview_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        // A selection/drop replaces the visible result, even if the new
+        // request is rejected. Merely opening the chooser does not.
+        self.preview = None;
+        self.preview_error = None;
+        let ticket = self.begin_preview(PreviewActivity::Reading, cx);
+        let [path] = paths else {
+            self.preview_activity = None;
+            self.preview_error = Some(PreviewError::MultipleFiles);
+            cx.notify();
+            return;
+        };
+        let path = path.clone();
+        let read = cx.background_executor().spawn(async move { import_preview::read_preview(&path) });
+        cx.spawn(async move |weak, cx| {
+            let result = read.await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.preview_ticket != ticket {
+                    return;
+                }
+                view.preview_activity = None;
+                match result {
+                    Ok(preview) => view.preview = Some(preview),
+                    Err(error) => view.preview_error = Some(PreviewError::Read(error)),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn entry_focus(&self, field: Field) -> &FocusHandle {
+        match field { Field::Name => &self.name_focus, Field::Program => &self.program_focus }
+    }
+
+    fn open_local_draft(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.save_blocker().is_some() || self.local_draft.is_some() { return; }
+        let target = if let Some(id) = id {
+            let Some(p) = self.config.profile(id).filter(|p| matches!(p.kind, ProfileKind::Local(_)))
+            else { return; };
+            Some(p)
+        } else { None };
+        let mut draft = Draft::new(target);
+        draft.name.select_all();
+        self.local_draft = Some(draft);
+        window.focus(&self.name_focus);
+        cx.notify();
+    }
+
+    fn focus_local_field(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.local_draft else { return; };
+        if field == Field::Program && !draft.adding() { return; }
+        if field != draft.active {
+            draft.entry_mut().composition.clear();
+            draft.active = field;
+        }
+        window.focus(self.entry_focus(field));
+        cx.notify();
+    }
+
+    fn cancel_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.local_draft = None;
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    fn apply_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.local_draft else { return; };
+        match draft.apply(&mut self.config) {
+            Ok(changed) => {
+                if changed {
+                    self.config_changed(cx);
+                }
+                self.cancel_local_draft(window, cx);
+            }
+            Err(message) => {
+                draft.problem = Some(message);
+                let field = match message {
+                    DraftProblem::InvalidName => Field::Name,
+                    DraftProblem::InvalidProgram => Field::Program,
+                    DraftProblem::PendingInput | DraftProblem::UnavailableTarget => draft.active,
+                };
+                self.focus_local_field(field, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn on_local_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = normalize_key(&ev.keystroke.key);
+        let m = ev.keystroke.modifiers;
+        if key == "c" && (m.control || m.platform) && !m.alt && !m.shift {
+            if let Some(draft) = &self.local_draft {
+                cx.stop_propagation();
+                if !ev.is_held && self.entry_focus(draft.active).is_focused(window)
+                    && let Some(text) = draft.entry().copyable_selection()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+            }
+            return;
+        }
+        let Some(draft) = &mut self.local_draft else { return; };
+        if draft.entry().composition.active() && !m.control && !m.platform && !m.alt {
+            return; // The platform owns the pending IME candidate.
+        }
+        if !m.control && !m.platform && !m.alt && defer_key_to_platform(
+            cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref(),
+        ) { return; }
+        cx.stop_propagation();
+        if (m.control || m.platform) && !m.alt {
+            match key.as_str() {
+                "enter" if !m.shift && !ev.is_held => return self.apply_local_draft(window, cx),
+                "a" if !m.shift => draft.entry_mut().select_all(),
+                "v" => if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
+                    if draft.entry_mut().insert(&text) { draft.problem = None; }
+                },
+                _ => {}
+            }
+        } else if !m.alt {
+            match key.as_str() {
+                "escape" => return self.cancel_local_draft(window, cx),
+                "tab" if draft.adding() => {
+                    let next = match draft.active { Field::Name => Field::Program, Field::Program => Field::Name };
+                    return self.focus_local_field(next, window, cx);
+                }
+                "left" | "right" | "home" | "end" => draft.entry_mut().move_to(&key, m.shift),
+                "backspace" | "delete" => {
+                    if draft.entry_mut().delete(key == "delete") { draft.problem = None; }
+                }
+                _ => if let Some(text) = ev.keystroke.key_char.as_deref() && !text.is_empty() {
+                    if draft.entry_mut().insert(text) { draft.problem = None; }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---------- small widgets ----------
+
+    fn button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        self.action_button(id, label, active, cx, move |this, _, cx| f(this, cx))
+    }
+
+    fn action_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        active: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id.into())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(if active { ACCENT } else { 0x3a3a44 }))
+            .bg(rgb(if active { 0x24364d } else { ROW }))
+            .text_color(rgb(TEXT))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x34343e)))
+            .child(self.tr(label))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
+    }
+
+    fn row(&self, label: &'static str, hint: &'static str, control: impl IntoElement) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_4()
+            .py_2()
+            .bg(rgb(PANEL))
+            .rounded_md()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(rgb(TEXT)).child(self.tr(label)))
+                    .child(div().text_xs().text_color(rgb(DIM)).child(self.tr(hint))),
+            )
+            .child(control)
+    }
+
+    fn stepper_row(
+        &self,
+        (label, hint): (&'static str, &'static str),
+        id: &'static str,
+        value: String,
+        cx: &mut Context<Self>,
+        dec: impl Fn(&mut Config) + 'static,
+        inc: impl Fn(&mut Config) + 'static,
+    ) -> Div {
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.button(SharedString::from(format!("{id}-dec")), "−", false, cx, move |t, cx| t.edit(cx, &dec)))
+            .child(div().min_w(px(64.)).text_color(rgb(TEXT)).flex().justify_center().child(value))
+            .child(self.button(SharedString::from(format!("{id}-inc")), "+", false, cx, move |t, cx| t.edit(cx, &inc)));
+        self.row(label, hint, buttons)
+    }
+
+    fn choice_row<T: Copy + PartialEq + 'static>(
+        &self,
+        (label, hint): (&'static str, &'static str),
+        id: &'static str,
+        current: T,
+        options: &[(T, &'static str)],
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Config, T) + Clone + 'static,
+    ) -> Div {
+        let mut d = div().flex().gap_1();
+        for (i, (v, label)) in options.iter().enumerate() {
+            let v = *v;
+            let set = set.clone();
+            d = d.child(self.button(
+                SharedString::from(format!("{id}-{i}")),
+                *label,
+                v == current,
+                cx,
+                move |t, cx| { if v != current { t.edit(cx, |c| set(c, v)); } },
+            ));
+        }
+        self.row(label, hint, d)
+    }
+
+    fn swatches(scheme: &purrminal_themes::ColorScheme, size: f32) -> Div {
+        let mut d = div().flex().gap(px(2.));
+        for c in scheme.colors.iter() {
+            d = d.child(div().w(px(size)).h(px(size)).rounded_sm().bg(rgb(c.to_u32())));
+        }
+        d
+    }
+
+    // ---------- sections ----------
+
+    fn appearance(&self, cx: &mut Context<Self>) -> Div {
+        let a = &self.config.appearance;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.stepper_row(
+                ("Font size", "Terminal font size in points"),
+                "font-size",
+                a.effective_font_size().to_string(),
+                cx,
+                |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
+                |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
+            ))
+            .child(self.row("Font", "Set in config.toml (free text)", div().text_color(rgb(TEXT)).child(a.font.clone())))
+            .child(self.stepper_row(
+                ("Window opacity", "Background opacity, 0.3 – 1.0"),
+                "opacity",
+                format!("{:.0}%", a.opacity * 100.0),
+                cx,
+                |c| c.appearance.opacity = ((c.appearance.opacity - 0.05).max(0.3) * 100.0).round() / 100.0,
+                |c| c.appearance.opacity = ((c.appearance.opacity + 0.05).min(1.0) * 100.0).round() / 100.0,
+            ))
+            .child(self.choice_row(
+                ("Cursor", "Cursor shape"),
+                "cursor",
+                a.cursor,
+                &[(CursorShape::Block, "Block"), (CursorShape::Beam, "Beam"), (CursorShape::Underline, "Underline")],
+                cx,
+                |c, v| c.appearance.cursor = v,
+            ))
+            .child(self.choice_row(
+                ("Blinking cursor", ""),
+                "blink", a.cursor_blink, &[(true, "On"), (false, "Off")], cx,
+                |c, v| c.appearance.cursor_blink = v,
+            ))
+            .child(self.choice_row(
+                ("Tabs location", "Where the tab bar is shown"),
+                "tabs",
+                a.tabs_location,
+                &[
+                    (TabsLocation::Top, "Top"),
+                    (TabsLocation::Bottom, "Bottom"),
+                    (TabsLocation::Left, "Left"),
+                    (TabsLocation::Right, "Right"),
+                ],
+                cx,
+                |c, v| c.appearance.tabs_location = v,
+            ))
+    }
+
+    fn language(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let hint = if self.file.save_blocker().is_some() {
+            "Applies immediately for this session. Saving is unavailable."
+        } else {
+            "Applies immediately. Save changes to keep this language after restart."
+        };
+        self.choice_row(
+            ("Interface language", hint),
+            "interface-language", Locale::for_config(&self.config),
+            &[(Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文")], cx,
+            |config, locale| config.appearance.language = Some(locale.tag().into()),
+        ).when(narrow, |mut row| {
+            // The long English hint must wrap above, rather than push the
+            // language buttons past the right edge of Settings.
+            row.style().align_items = Some(AlignItems::Stretch);
+            row.flex_col().gap_2().whitespace_normal()
+        })
+    }
+
+    fn terminal(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.config.terminal;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.choice_row(
+                ("Multiline paste", "Pasting multiple lines may run commands in the focused pane."),
+                "multiline-paste",
+                t.warn_on_multiline_paste,
+                &[(true, "Ask first"), (false, "Paste directly")],
+                cx,
+                |c, v| c.terminal.warn_on_multiline_paste = v,
+            ))
+            .child(
+                div().px_4().pb_2().text_xs().text_color(rgb(DIM))
+                    .child(self.tr("Takes effect now. Choose Save changes to keep it after restart.")),
+            )
+            .child(self.choice_row(
+                ("Bell", "Terminal bell"),
+                "bell",
+                t.bell,
+                &[(Bell::Off, "Off"), (Bell::Visual, "Visual"), (Bell::Audible, "Audible")],
+                cx,
+                |c, v| c.terminal.bell = v,
+            ))
+            .child(self.choice_row(
+                ("Copy on select", ""),
+                "cos", t.copy_on_select, &[(true, "On"), (false, "Off")], cx,
+                |c, v| c.terminal.copy_on_select = v,
+            ))
+            .child(self.stepper_row(
+                ("Scrollback", "Lines kept per new terminal"),
+                "scrollback",
+                t.effective_scrollback_lines().to_string(),
+                cx,
+                |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, -5_000),
+                |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, 5_000),
+            ))
+    }
+
+    fn color_schemes(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let a = &self.config.appearance;
+        let hint = if a.color_scheme_mode == ColorSchemeMode::Auto {
+            "Uses the Dark scheme. System appearance is not tracked."
+        } else {
+            "Which scheme the list below edits"
+        };
+        let dark = a.terminal_palette_uses_dark_slot();
+        let current = if dark { a.color_scheme.clone() } else { a.light_color_scheme.clone() };
+        let preview = self.config.color_scheme_for(None, dark);
+
+        let mut all: Vec<purrminal_themes::ColorScheme> = a
+            .custom_color_schemes
+            .iter()
+            .filter_map(|c| c.to_scheme().ok())
+            .collect();
+        all.extend(purrminal_themes::builtin_schemes().iter().cloned());
+
+        let mut list = div()
+            .id("scheme-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .when(narrow, |list| list.min_h_0())
+            .overflow_y_scroll()
+            .track_scroll(&self.scheme_scroll);
+        for (i, s) in all.into_iter().enumerate() {
+            let selected = s.name.eq_ignore_ascii_case(&current);
+            let name = s.name.clone();
+            list = list.child(
+                div()
+                    .id(("scheme", i))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(s.background.to_u32()))
+                    .border_1()
+                    .border_color(rgb(if selected { ACCENT } else { s.background.to_u32() }))
+                    .cursor_pointer()
+                    .when(narrow, |row| row.flex_wrap().gap_1())
+                    .child(div().text_color(rgb(s.foreground.to_u32())).child(s.name.clone()))
+                    .child(Self::swatches(&s, 10.0).when(narrow, |strip| strip.flex_shrink_0()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let name = name.clone();
+                        this.edit(cx, move |c| {
+                            if c.appearance.terminal_palette_uses_dark_slot() {
+                                c.appearance.color_scheme = name;
+                            } else {
+                                c.appearance.light_color_scheme = name;
+                            }
+                        })
+                    })),
+            );
+        }
+
+        let sample = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(preview.background.to_u32()))
+            .text_color(rgb(preview.foreground.to_u32()))
+            .font_family("Liberation Mono")
+            .child(
+                div()
+                    .flex()
+                    .when(narrow, |line| line.flex_wrap())
+                    .child(div().text_color(rgb(preview.colors[2].to_u32())).child("user@host"))
+                    .child(":")
+                    .child(div().text_color(rgb(preview.colors[4].to_u32())).child("~/projects"))
+                    .child("$ ls --color")
+                    .child(div().w(px(8.)).h(px(16.)).ml_1().bg(rgb(preview.cursor.to_u32()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .when(narrow, |line| line.flex_wrap().gap_1())
+                    .child(div().text_color(rgb(preview.colors[4].to_u32())).child("src/"))
+                    .child(div().text_color(rgb(preview.colors[2].to_u32())).child("build.sh*"))
+                    .child(div().text_color(rgb(preview.colors[6].to_u32())).child("link@"))
+                    .child(div().text_color(rgb(preview.colors[1].to_u32())).child("error.log"))
+                    .child(div().text_color(rgb(preview.colors[3].to_u32())).child("notes.md")),
+            )
+            .child(Self::swatches(&preview, 18.0).when(narrow, |strip| strip.flex_wrap()));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .size_full()
+            .child(self.choice_row(
+                ("Mode", hint),
+                "mode",
+                a.color_scheme_mode,
+                &[(ColorSchemeMode::Dark, "Dark"), (ColorSchemeMode::Light, "Light"), (ColorSchemeMode::Auto, "Auto")],
+                cx,
+                |c, v| c.appearance.color_scheme_mode = v,
+            ).when(narrow, |mut row| {
+                row.style().align_items = Some(AlignItems::Stretch);
+                row.flex_col().gap_2().whitespace_normal()
+            }))
+            .child(sample)
+            .child(list)
+    }
+
+    fn describe(p: &Profile, locale: Locale) -> String {
+        match &p.kind {
+            ProfileKind::Local(o) if o.command.trim().is_empty() => locale.text("Default shell").into(),
+            ProfileKind::Local(o) => o.command.clone(),
+            ProfileKind::Ssh(o) => format!("{}@{}:{}{}", o.user, o.host, o.port, if o.agent_forward { " · agent fwd" } else { "" }),
+            ProfileKind::Serial(o) => format!("{} @ {} baud", o.port, o.baudrate),
+            ProfileKind::Telnet(o) => format!("{}:{}", o.host, o.port),
+        }
+    }
+
+    fn import_preview_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let controls = div().flex().flex_shrink_0().items_center().gap_2()
+            .child(self.button(
+                "choose-tabby-yaml",
+                "Choose YAML",
+                self.preview_activity.is_none(),
+                cx,
+                |t, cx| t.choose_preview_file(cx),
+            ))
+            .when(self.preview.is_some() || self.preview_error.is_some() || self.preview_activity.is_some(), |bar| {
+                bar.child(self.button("clear-tabby-preview", "Clear", false, cx, |t, cx| t.clear_preview(cx)))
+            });
+        let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
+            .flex().flex_col().gap_3().p_4().rounded_md()
+            .border_1().border_color(rgb(0x3a4c65)).bg(rgb(PANEL))
+            .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.set_preview_paths(paths.paths(), cx)))
+            .child(div().flex().justify_between().items_center().gap_3()
+                .child(div().flex().flex_1().min_w_0().flex_col().gap_1()
+                    .child(div().text_color(rgb(TEXT)).child(self.tr("Preview Tabby YAML")))
+                    .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM))
+                        .child(self.tr("Choose or drop a YAML file. Preview only: no settings change and no connection opens."))))
+                .child(controls));
+        if let Some(activity) = self.preview_activity {
+            let status = match activity {
+                PreviewActivity::Choosing => "Waiting for file...",
+                PreviewActivity::Reading => "Reading YAML…",
+            };
+            panel = panel.child(div().w_full().whitespace_normal().text_xs()
+                .text_color(rgb(DIM)).child(self.tr(status)));
+        }
+        if let Some(error) = &self.preview_error {
+            let message = match error {
+                PreviewError::ChooseFile => self.tr("Could not open the file picker. Drop one YAML file here instead.").to_owned(),
+                PreviewError::MultipleFiles => self.tr("Select one YAML file at a time.").to_owned(),
+                PreviewError::Read(error) => Locale::for_config(&self.config).yaml_preview_error(*error),
+            };
+            panel = panel.child(div().w_full().whitespace_normal().text_color(rgb(ERR)).child(message));
+        }
+        let Some(preview) = &self.preview else { return panel; };
+        let locale = Locale::for_config(&self.config);
+        panel = panel.child(div().flex().flex_wrap().gap_2().text_color(rgb(ACCENT))
+            .children(locale.yaml_preview_counts(preview.total, preview.skipped, preview.warnings, preview.errors)
+                .map(|count| div().flex_shrink_0().px_1().child(count))));
+        if let Some(cap) = locale.yaml_preview_cap(preview.rows.len(), preview.total) {
+            panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM)).child(cap));
+        }
+        if preview.total == 0 {
+            panel = panel.child(div().text_color(rgb(DIM)).child(self.tr("No supported profiles found in this file.")));
+        }
+        for row in &preview.rows {
+            panel = panel.child(div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW))
+                .child(div().w(px(64.)).text_xs().text_color(rgb(ACCENT)).child(row.kind.to_uppercase()))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(TEXT)).child(row.name.clone()))
+                .child(div().text_xs().text_color(rgb(DIM)).child(row.group_label(self.tr("Ungrouped"))))
+                .when(row.needs_review, |d| {
+                    d.child(div().text_xs().text_color(rgb(ERR)).child(self.tr("Needs review")))
+                }));
+        }
+        panel
+    }
+
+    fn local_field(&self, field: Field, cx: &mut Context<Self>) -> Div {
+        let draft = self.local_draft.as_ref().expect("render draft only when present");
+        let (label, placeholder, entry) = match field {
+            Field::Name => ("Name", "Example: Work shell", &draft.name),
+            Field::Program => ("Executable", "Leave blank to use the normal shell", &draft.program),
+        };
+        let active = draft.active == field;
+        let focus = self.entry_focus(field).clone();
+        let ime_focus = focus.clone();
+        let ime_entity = cx.entity().downgrade();
+        let text = entry.text();
+        let field_text = if text.is_empty() && !entry.composition.active() {
+            div().text_color(rgb(DIM)).child(self.tr(placeholder))
+        } else if !active {
+            div().truncate().child(text.to_owned())
+        } else {
+            entry_run(entry, ACCENT, 0x324964, 15.)
+        };
+        div().flex().flex_col().gap_1()
+            .child(div().text_color(rgb(DIM)).child(self.tr(label)))
+            .child(div().id(match field { Field::Name => "local-name-field", Field::Program => "local-program-field" })
+                .relative().track_focus(&focus).overflow_hidden().min_h(px(38.)).px_3().py_2()
+                .rounded_md().border_1().border_color(rgb(if active { ACCENT } else { 0x3a3a44 }))
+                .bg(rgb(ROW)).text_color(rgb(TEXT)).cursor_text()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    this.focus_local_field(field, window, cx);
+                }))
+                .child(field_text)
+                .child(canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
+                    if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
+                        bounds.origin.x += px(10.);
+                        bounds.size.width = px(1.);
+                        window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
+                    }
+                }).absolute().top_0().left_0().size_full()))
+    }
+
+    fn local_editor(&self, draft: &Draft, cx: &mut Context<Self>) -> Div {
+        div().max_w(px(620.)).flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL))
+            .child(div().text_lg().text_color(rgb(TEXT)).child(
+                self.tr(if draft.adding() { "New local profile" } else { "Rename local profile" })
+            ))
+            .child(div().text_color(rgb(DIM)).child(self.tr(if draft.adding() {
+                "A local terminal only. Nothing runs until you open the profile."
+            } else {
+                "Only its name changes. The profile ID and launch options stay the same."
+            })))
+            .child(self.local_field(Field::Name, cx))
+            .when(draft.adding(), |p| p.child(self.local_field(Field::Program, cx)))
+            .when(draft.adding(), |p| p.child(div().text_xs().text_color(rgb(DIM))
+                .child(self.tr("Enter an executable name or path, without arguments."))))
+            .child(div().text_xs().text_color(rgb(DIM)).child(self.tr("Ctrl+Enter applies the draft. Escape cancels.")))
+            .when_some(draft.problem, |p, problem| p.child(div().w_full().whitespace_normal()
+                .text_color(rgb(ERR)).child(self.tr(problem.label()))))
+            .child(div().flex().gap_2()
+                .child(self.action_button("local-apply", "Apply profile", true, cx, Self::apply_local_draft))
+                .child(self.action_button("local-cancel", "Cancel", false, cx, Self::cancel_local_draft)))
+    }
+
+    // Preserve declared order and exact IDs. Even an invalid config must keep
+    // every saved profile visible so users can inspect and edit it.
+    fn profile_groups(config: &Config, locale: Locale) -> Vec<(Option<&str>, String, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut groups = vec![(None, "UNGROUPED".into(), false)];
+        for group in &config.groups {
+            if seen.insert(group.id.as_str()) {
+                groups.push((Some(group.id.as_str()), group.name.to_uppercase(), false));
+            }
+        }
+        for id in config.profiles.iter().filter_map(|p| p.group.as_deref()) {
+            if seen.insert(id) {
+                groups.push((Some(id), locale.missing_saved_group(id), true));
+            }
+        }
+        groups
+    }
+
+    fn profiles(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let writable = self.file.save_blocker().is_none();
+        let locale = Locale::for_config(&self.config);
+        let mut out = div().id("profiles").flex().flex_col().gap_2().size_full().min_w_0().overflow_y_scroll()
+            .when(writable, |p| p.child(div().flex().child(self.action_button(
+                "add-local-profile", "Add local profile", false, cx,
+                |view, window, cx| view.open_local_draft(None, window, cx),
+            ))))
+            .child(self.import_preview_panel(cx));
+        let default_id = self.config.default_profile().id;
+        let mut idx = 0usize;
+        let mut rows = ProfileRows::new(&self.config.profiles);
+        for (gid, heading, missing) in Self::profile_groups(&self.config, locale) {
+            let ps = rows.take_group(gid);
+            if ps.is_empty() {
+                continue;
+            }
+            let heading = if gid.is_none() {
+                self.tr("Ungrouped").to_uppercase()
+            } else {
+                heading
+            };
+            out = out.child(div().mt_2().text_xs()
+                .text_color(rgb(if missing { WARN } else { DIM })).child(heading));
+            for p in ps {
+                idx += 1;
+                let conflicting_id = rows.conflicting(&p.id);
+                let is_default = !conflicting_id && self.config.default_profile.as_deref() == Some(p.id.as_str());
+                let is_fallback = !conflicting_id && !is_default && p.id == default_id;
+                let id = p.id.clone();
+                let rename_id = id.clone();
+                let can_rename = writable && !conflicting_id && matches!(p.kind, ProfileKind::Local(_));
+                let badge = p.type_name().to_uppercase();
+                out = out.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(PANEL))
+                        .rounded_md()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(rgb(match p.kind {
+                                            ProfileKind::Ssh(_) => 0x2d5d3a,
+                                            ProfileKind::Serial(_) => 0x5d4a2d,
+                                            ProfileKind::Telnet(_) => 0x4a2d5d,
+                                            ProfileKind::Local(_) => 0x2d3f5d,
+                                        }))
+                                        .text_color(rgb(TEXT))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_color(rgb(TEXT)).child(p.name.clone()))
+                                        .child(div().text_xs().text_color(rgb(DIM)).child(Self::describe(p, locale)))
+                                        .when(is_fallback, |detail| detail.child(div().text_xs()
+                                            .text_color(rgb(WARN)).child(self.tr("Current fallback")))),
+                                ),
+                        )
+                        .child(div().flex().gap_2().flex_shrink_0()
+                            .when(can_rename, |controls| controls.child(self.action_button(
+                                ("rename-local", idx), "Rename", false, cx,
+                                move |view, window, cx| view.open_local_draft(Some(&rename_id), window, cx),
+                            )))
+                            .child(if conflicting_id {
+                            div().id(("duplicate", idx)).px_2().py_1().text_color(rgb(WARN))
+                                .child(self.tr("Duplicate ID"))
+                        } else if is_default {
+                            div().id(("default-status", idx)).px_2().py_1().text_color(rgb(DIM))
+                                .child(self.tr("Default profile"))
+                        } else {
+                            self.button(
+                                ("default", idx), "Set default", false, cx,
+                                move |t, cx| {
+                                    if t.config.default_profile.as_deref() != Some(id.as_str())
+                                        && t.config.profile(&id).is_some()
+                                    {
+                                        let id = id.clone();
+                                        t.edit(cx, move |c| c.default_profile = Some(id));
+                                    }
+                                },
+                            )
+                        })),
+                );
+            }
+        }
+        out
+    }
+
+    fn hotkeys(&self) -> Stateful<Div> {
+        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let conflicts = km.conflicts();
+        let mut out = div().id("hotkeys").flex().flex_col().gap_1().size_full().overflow_y_scroll();
+        for (id, desc) in purrminal_keymap::ACTIONS.iter() {
+            let seqs = km.get(id);
+            let overridden = self.config.hotkeys.contains_key(*id);
+            let conflicted = conflicts.iter().any(|c| match c {
+                purrminal_keymap::Conflict::Duplicate { actions, .. } => actions.iter().any(|a| a == id),
+                purrminal_keymap::Conflict::Prefix { prefix_action, longer_action, .. } => prefix_action == id || longer_action == id,
+            });
+            let mut keys = div().flex().gap_1();
+            if seqs.is_empty() {
+                keys = keys.child(div().text_xs().text_color(rgb(DIM)).child("—"));
+            }
+            for s in seqs {
+                keys = keys.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if conflicted { ERR } else { 0x44444f }))
+                        .bg(rgb(ROW))
+                        .text_xs()
+                        .text_color(rgb(TEXT))
+                        .child(s.to_string()),
+                );
+            }
+            out = out.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(PANEL))
+                    .rounded_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(rgb(TEXT)).child(self.tr(desc)))
+                            .when(overridden, |d| d.child(div().text_xs().text_color(rgb(ACCENT)).child(self.tr("custom")))),
+                    )
+                    .child(keys),
+            );
+        }
+        out
+    }
+
+    fn problems(&self) -> Stateful<Div> {
+        let mut list = div().id("problems-list").flex().flex_col().flex_1().min_h_0()
+            .min_w_0().overflow_y_scroll().gap_1();
+        let issues = self.issues();
+        if issues.is_empty() {
+            return list.child(div().text_color(rgb(DIM))
+                .child(self.tr("No problems found in the configuration.")));
+        }
+        for issue in issues {
+            let (label, color) = match issue.severity {
+                Severity::Error => ("Error", ERR),
+                Severity::Warning => ("Warning", WARN),
+            };
+            list = list.child(
+                div().w_full().min_w_0().flex().flex_col().flex_shrink_0()
+                    .gap_1().px_3().py_2().bg(rgb(PANEL)).rounded_sm()
+                    .child(div().flex().items_start().gap_2()
+                        .child(div().flex_shrink_0().text_color(rgb(color)).child(self.tr(label)))
+                        .child(div().flex_1().min_w_0().whitespace_normal()
+                            .text_color(rgb(DIM)).child(issue.path.clone())))
+                    .child(div().w_full().min_w_0().whitespace_normal()
+                        .text_color(rgb(TEXT)).child(issue.message.clone())),
+            );
+        }
+        list
+    }
+}
+
+impl EntityInputHandler for SettingsView {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
+        window: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
+        let display = draft.entry().presented();
+        let range = valid_range(&display, range);
+        let start = byte_at_utf16(&display, range.start).0;
+        let end = byte_at_utf16(&display, range.end).0;
+        *adjusted = Some(range);
+        Some(display[start..end].to_owned())
+    }
+
+    fn selected_text_range(&mut self, _: bool, window: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
+        let (range, reversed) = draft.entry().selected_utf16();
+        Some(UTF16Selection { range, reversed })
+    }
+
+    fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
+        draft.entry().marked_utf16()
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
+            && let Some(draft) = &mut self.local_draft
+            && draft.entry_mut().composition.clear()
+        {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
+            && let Some(draft) = &mut self.local_draft
+        {
+            draft.entry_mut().commit(range, text);
+            draft.problem = None;
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str,
+        selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
+            && let Some(draft) = &mut self.local_draft
+        {
+            draft.entry_mut().composition.mark(text, selection);
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window,
+        _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)).then_some(bounds)
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let problem_count = self.issues().len();
+        let mut nav = div().flex().flex_col().gap_1().w(px(210.)).p_3().bg(rgb(PANEL));
+        nav = nav.child(div().text_lg().text_color(rgb(TEXT)).mb_3().child(self.tr("Settings")));
+        for s in Section::ALL {
+            let active = s == self.section;
+            let label = if s == Section::Problems && problem_count > 0 {
+                format!("{} ({problem_count})", self.tr(s.label()))
+            } else {
+                self.tr(s.label()).to_string()
+            };
+            nav = nav.child(
+                div()
+                    .id(SharedString::from(format!("nav-{:?}", s)))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(rgb(if active { 0xffffff } else { DIM }))
+                    .when(active, |d| d.bg(rgb(0x24364d)))
+                    .hover(|d| d.bg(rgb(ROW)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(s, cx))),
+            );
+        }
+        nav = nav.child(div().flex_1());
+        if let Some(reason) = self.file.save_blocker() {
+            let (reason, recovery) = Locale::for_config(&self.config).settings_load_blocker(reason);
+            nav = nav
+                .child(div().text_color(rgb(WARN)).child(self.tr("Save unavailable")))
+                .child(div().mt_2().text_xs().text_color(rgb(DIM)).whitespace_normal()
+                    .child(format!("{reason} {recovery}")));
+        } else if self.local_draft.is_some() {
+            nav = nav.child(div().text_xs().text_color(rgb(DIM)).child(self.tr("Apply or cancel the draft first.")));
+        } else {
+            let phase = self.save_state.get();
+            let (hint, color) = match phase {
+                SaveIndicator::Neutral => (None, DIM),
+                SaveIndicator::Edited => (Some("Applied for this session. Save changes to keep them."), WARN),
+                SaveIndicator::Succeeded => (Some("Last save succeeded."), DIM),
+                SaveIndicator::Failed(_) => (Some("Last save failed."), ERR),
+            };
+            if let Some(message) = self.status.as_deref().or(hint.map(|message| self.tr(message))) {
+                nav = nav.child(div().mb_2().text_xs().text_color(rgb(color)).child(message.to_owned())
+                    .when_some(match phase { SaveIndicator::Failed(reason) => Some(reason), _ => None }, |status, reason| {
+                        status.child(div().mt_1().whitespace_normal().child(self.tr(reason.message())))
+                    }));
+            }
+            nav = nav.child(self.button(
+                "save", "Save changes", matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)),
+                cx, |t, cx| t.save(cx),
+            ));
+        }
+
+        let body: AnyElement = match self.section {
+            Section::Appearance => self.appearance(cx).into_any_element(),
+            Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
+            Section::Profiles => match &self.local_draft {
+                Some(draft) => self.local_editor(draft, cx).into_any_element(),
+                None => self.profiles(cx).into_any_element(),
+            },
+            Section::Hotkeys => self.hotkeys().into_any_element(),
+            Section::Problems => self.problems().into_any_element(),
+            Section::Terminal => self.terminal(cx).into_any_element(),
+            Section::Language => self.language(window.viewport_size().width < px(840.), cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .size_full()
+            .bg(rgb(BG))
+            .text_sm()
+            .font_family("Noto Sans CJK SC")
+            .child(nav)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .when(matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
+                    .p_4()
+                    .gap_3()
+                    .child(div().text_xl().text_color(rgb(TEXT)).child(self.tr(self.section.label())))
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Locale, Profile, ProfileKind, ProfileRows, SettingsView};
+    use purrminal_config::ProfileGroup;
+
+    #[test]
+    fn only_a_blank_command_uses_the_localized_default_shell_label() {
+        use purrminal_config::LocalOptions;
+        for (locale, fallback) in [(Locale::English, "Default shell"), (Locale::SimplifiedChinese, "默认 shell")] {
+            for command in ["", " \t ", "\u{2003}", "Default shell", "  Default shell  ", "Rename", "测试 shell"] {
+                let p = Profile::new("test:local", "Synthetic", ProfileKind::Local(LocalOptions {
+                    command: command.into(), ..Default::default()
+                }));
+                assert_eq!(SettingsView::describe(&p, locale), if command.trim().is_empty() { fallback } else { command });
+            }
+        }
+    }
+
+    #[test]
+    fn profile_list_lists_orphans_and_each_declared_group_once() {
+        let local = |id: &str, name: &str, group: Option<&str>, weight| {
+            let mut p = Profile::new(id, name, ProfileKind::Local(Default::default()));
+            p.group = group.map(str::to_owned);
+            p.weight = weight;
+            p
+        };
+        let group = |id: &str, name: &str| ProfileGroup {
+            id: id.into(),
+            name: name.into(),
+            ..ProfileGroup::default()
+        };
+        let config = Config {
+            groups: vec![group("ops", "Primary ops"), group("other", "Other"), group("ops", "Duplicate")],
+            profiles: vec![
+                local("missing-later", "Z", Some("missing"), 0),
+                local("main", "Main", Some("ops"), 10),
+                local("missing-first", "A", Some("missing"), 0),
+                local("upper", "Upper", Some("Missing"), 0),
+                local("empty", "Empty", Some(""), 0),
+                local("unassigned", "Unassigned", None, 0),
+                local("other", "Other", Some("other"), 0),
+                local("missing-weight", "Z", Some("missing"), -1),
+            ],
+            ..Config::default()
+        };
+        let groups = SettingsView::profile_groups(&config, Locale::English);
+        let mut rows = ProfileRows::new(&config.profiles);
+        let actual: Vec<_> = groups.iter().map(|(gid, heading, missing)| {
+            let indexed = rows.take_group(*gid);
+            let reference = config.profiles_in_group(*gid);
+            assert_eq!(indexed.len(), reference.len());
+            for (a, b) in indexed.iter().zip(reference) {
+                assert!(std::ptr::eq(*a, b));
+                assert_eq!(rows.conflicting(&a.id), config.resolve_profile(&a.id).is_err());
+            }
+            let ids: Vec<_> = indexed.into_iter().map(|p| p.id.as_str()).collect();
+            (heading.as_str(), *missing, ids)
+        }).collect();
+        assert_eq!(actual, vec![
+            ("UNGROUPED", false, vec!["unassigned"]),
+            ("PRIMARY OPS", false, vec!["main"]),
+            ("OTHER", false, vec!["other"]),
+            ("MISSING GROUP: \"missing\"", true, vec!["missing-weight", "missing-first", "missing-later"]),
+            ("MISSING GROUP: \"Missing\"", true, vec!["upper"]),
+            ("MISSING GROUP: \"\"", true, vec!["empty"]),
+        ]);
+
+        let mut config = config;
+        let id = "Missing\"\\\n中";
+        config.groups.push(group("literal", r#"MISSING GROUP: "MISSING""#));
+        config.profiles.push(local("escaped", "Escaped", Some(id), 0));
+
+        let zh = SettingsView::profile_groups(&config, Locale::SimplifiedChinese);
+        for (gid, expected, is_missing) in [
+            ("literal", r#"MISSING GROUP: "MISSING""#, false),
+            ("Missing", r#"缺失分组："Missing""#, true),
+            ("", r#"缺失分组："""#, true),
+            (id, r#"缺失分组："Missing\"\\\n中""#, true),
+        ] {
+            let (_, heading, missing) = zh.iter().find(|(key, _, _)| *key == Some(gid)).unwrap();
+            assert_eq!(heading, expected);
+            assert_eq!(*missing, is_missing);
+        }
+    }
+
+    #[test]
+    fn profile_row_index_keeps_ties_and_detects_ids_across_groups() {
+        use purrminal_config::LocalOptions;
+        let local = |id, group: Option<&str>| {
+            let mut p = Profile::new(id, "同名", ProfileKind::Local(LocalOptions::default()));
+            p.group = group.map(str::to_owned);
+            p
+        };
+        let profiles = vec![local("same", None), local("SAME", None),
+            local("same", Some("")), local("same", Some("orphan"))];
+        let mut rows = ProfileRows::new(&profiles);
+        let ungrouped = rows.take_group(None);
+        assert!(std::ptr::eq(ungrouped[0], &profiles[0]));
+        assert!(std::ptr::eq(ungrouped[1], &profiles[1]));
+        assert!(std::ptr::eq(rows.take_group(Some(""))[0], &profiles[2]));
+        assert!(std::ptr::eq(rows.take_group(Some("orphan"))[0], &profiles[3]));
+        assert!(rows.conflicting("same"));
+        assert!(!rows.conflicting("SAME"));
+    }
+
+}

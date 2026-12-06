@@ -1,0 +1,116 @@
+# Trimmed-down, anonymised Tabby config.yaml (version 8 layout).
+version: 8
+recoverTabs: false
+appearance:
+  opacity: 0.85
+  tabsLocation: bottom
+  colorSchemeMode: auto
+terminal:
+  font: JetBrains Mono
+  fontSize: 15
+  fontWeight: 300
+  cursor: beam
+  cursorBlink: false
+  bell: audible
+  copyOnSelect: true
+  scrollbackLines: 50000
+  profile: ssh:custom:prod:1234
+  colorScheme:
+    name: Dracula
+    foreground: '#f8f8f2'
+    background: '#1e1f29'
+    cursor: '#bbbbbb'
+    colors: ['#000000','#ff5555','#50fa7b','#f1fa8c','#bd93f9','#ff79c6','#8be9fd','#bbbbbb','#555555','#ff5555','#50fa7b','#f1fa8c','#bd93f9','#ff79c6','#8be9fd','#ffffff']
+  lightColorScheme:
+    name: My Paper
+    foreground: '#222222'
+    background: '#fafafa'
+    cursor: '#222222'
+    colors: ['#000000','#aa0000','#00aa00','#aa5500','#0000aa','#aa00aa','#00aaaa','#aaaaaa','#555555','#ff5555','#55ff55','#ffff55','#5555ff','#ff55ff','#55ffff','#ffffff']
+hotkeys:
+  copy:
+    - Ctrl-Shift-C
+  paste:
+    - Ctrl-Alt-V
+  new-tab:
+    - - Ctrl-A
+      - C
+  close-tab: []
+  profile:
+    __nonStructural: true
+    ssh:custom:prod:1234:
+      - Ctrl-Alt-P
+ssh:
+  verifyHostKeys: true
+  knownHosts:
+    - host: example.com
+      port: 22
+      type: ssh-ed25519
+      digest: abc
+groups:
+  - id: grp-servers
+    name: Servers
+  - id: grp-lab
+    name: Lab
+    parentGroupId: grp-servers
+profiles:
+  - type: ssh
+    name: Production
+    id: ssh:custom:prod:1234
+    group: grp-servers
+    icon: fas fa-server
+    options:
+      host: prod.example.com
+      port: 2222
+      user: deploy
+      auth: publicKey
+      password: hunter2
+      privateKeys:
+        - file:///home/me/.ssh/id_ed25519
+      agentForward: true
+      socksProxyHost: socks.corp.example
+      socksProxyPort: 1080
+      forwardedPorts:
+        - type: Local
+          host: 127.0.0.1
+          port: 8080
+          targetAddress: 10.0.0.5
+          targetPort: 80
+          description: web
+  - type: ssh
+    name: Bastion child
+    id: ssh:custom:child:5678
+    group: Legacy Group Name
+    options:
+      host: 10.0.0.9
+      user: root
+      jumpHost: ssh:custom:prod:1234
+  - type: local
+    name: Zsh login
+    id: local:custom:zsh:1
+    options:
+      command: /bin/zsh
+      args: ['-l']
+      env:
+        __nonStructural: true
+        FOO: bar
+  - type: serial
+    name: Router console
+    id: serial:custom:r:1
+    options:
+      port: /dev/ttyUSB0
+      baudrate: 9600
+      stopbits: 1.5
+      parity: even
+      outputNewlines: crlf
+  - type: telnet
+    name: MUD
+    id: telnet:custom:mud:1
+    options:
+      host: mud.example.org
+      port: 4000
+      inputMode: readline
+  - type: split-layout
+    name: Saved layout
+    id: split-layout:custom:1
+    options: {}

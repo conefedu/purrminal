@@ -1,0 +1,1189 @@
+//! A terminal session: a local child process in a PTY (`portable-pty`) or a native SSH
+//! channel (`purrminal-ssh`), feeding an `alacritty_terminal::Term`. Output is parsed on a
+//! reader thread; the UI is notified through a channel.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::{ClipboardType, Config as TermConfig, Term};
+use alacritty_terminal::vte::ansi::{CursorShape, Processor};
+use anyhow::Context as _;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use purrminal_config::{Config, Profile, ProfileKind};
+use purrminal_session::{SessionControl, SessionParts};
+
+/// A fully resolved local command line to run in a PTY.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// App-only unlock input. Never forward it to a local terminal command.
+pub(crate) const APP_VAULT_PASSPHRASE_ENV: &str = "PURRMINAL_VAULT_PASSPHRASE";
+
+/// Shared, optionally unlocked password vault (`purrminal-vault`).
+pub type SharedVault = Arc<Mutex<Option<purrminal_vault::UnlockedVault>>>;
+
+/// Opens a remote transport (SSH / serial / telnet). Runs on a background thread.
+pub type Connector = Box<dyn FnOnce() -> Result<SessionParts, String> + Send>;
+
+/// What a tab connects to.
+pub enum Target {
+    Local(LaunchSpec),
+    Remote { description: String, connect: Connector },
+}
+
+impl Target {
+    pub fn for_profile(profile: &Profile, config: &Config, vault: &SharedVault) -> anyhow::Result<Target> {
+        let saved = config.resolve_profile(&profile.id)?.is_some();
+        match &profile.kind {
+            ProfileKind::Local(o) => Ok(Target::Local(LaunchSpec {
+                program: if o.command.trim().is_empty() { crate::local_shell::default_shell() } else { o.command.clone() },
+                args: o.args.clone(),
+                cwd: o.cwd.clone(),
+                env: o.env.clone(),
+            })),
+            ProfileKind::Ssh(o) => {
+                if saved {
+                    config.jump_chain(&profile.id).map_err(anyhow::Error::msg)?;
+                }
+                let who = if o.user.is_empty() { o.host.clone() } else { format!("{}@{}", o.user, o.host) };
+                let description = format!("{who}:{}", o.port);
+                let (config, id, vault) = (config.clone(), profile.id.clone(), vault.clone());
+                let options = o.clone();
+                Ok(Target::Remote {
+                    description,
+                    connect: Box::new(move || {
+                        let password = |p: &Profile| -> Option<String> {
+                            let ProfileKind::Ssh(o) = &p.kind else { return None };
+                            let guard = vault.lock().unwrap();
+                            let v = guard.as_ref()?;
+                            purrminal_vault::SecretStore::ssh_password(v, &o.user, &o.host, o.port).ok().flatten()
+                        };
+                        // Profiles from the config resolve jump hosts; ad-hoc ones connect directly.
+                        let mut cfg = if saved {
+                            purrminal_ssh::SshConfig::from_config(&config, &id, password).map_err(|e| e.to_string())?
+                        } else {
+                            purrminal_ssh::SshConfig::from_profile(&options, &config.ssh, None).map_err(|e| e.to_string())?
+                        };
+                        cfg.exclude_proxy_env(APP_VAULT_PASSPHRASE_ENV);
+                        let sess = purrminal_ssh::connect_blocking(cfg).map_err(|e| e.to_string())?;
+                        for err in &sess.forward_errors {
+                            log::warn!("port forward failed: {err}");
+                        }
+                        Ok(sess.into_session_parts())
+                    }),
+                })
+            }
+            ProfileKind::Serial(o) => {
+                let o = o.clone();
+                Ok(Target::Remote {
+                    description: format!("serial {}", o.port),
+                    connect: Box::new(move || {
+                        let cfg = purrminal_serial::SerialConfig::from_profile(&o).map_err(|e| e.to_string())?;
+                        Ok(purrminal_serial::SerialSession::open(cfg).map_err(|e| e.to_string())?.into_parts())
+                    }),
+                })
+            }
+            ProfileKind::Telnet(o) => {
+                let o = o.clone();
+                Ok(Target::Remote {
+                    description: format!("telnet {}:{}", o.host, o.port),
+                    connect: Box::new(move || {
+                        let cfg = purrminal_telnet::TelnetConfig::from_profile(&o);
+                        Ok(purrminal_telnet::TelnetSession::connect(cfg).map_err(|e| e.to_string())?.into_parts())
+                    }),
+                })
+            }
+        }
+    }
+}
+
+enum Resizer {
+    // The worker can publish a controller only while the pane is connecting.
+    Connecting,
+    Pty(Box<dyn MasterPty + Send>),
+    Remote(Arc<dyn SessionControl>),
+}
+
+enum Owner {
+    #[cfg(not(target_os = "linux"))]
+    Child(Box<dyn portable_pty::Child + Send + Sync>),
+    #[cfg(target_os = "linux")]
+    LinuxChild(LinuxOwner),
+    Remote,
+    Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    /// New output was parsed; repaint.
+    Wakeup,
+    Title(String),
+    ResetTitle,
+    /// Bytes the terminal wants to send back to the application (e.g. DA responses).
+    PtyWrite(String),
+    /// A write explicitly addressed to the system clipboard.
+    ClipboardStore(String),
+    Bell(std::time::Instant),
+    /// A local input transport failed after admission; delivery may be partial.
+    InputFailed,
+    Exited,
+}
+
+#[derive(Clone)]
+pub struct Listener {
+    tx: flume::Sender<SessionEvent>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let ev = match event {
+            Event::Title(t) => SessionEvent::Title(t),
+            Event::ResetTitle => SessionEvent::ResetTitle,
+            Event::PtyWrite(s) => SessionEvent::PtyWrite(s),
+            // A request for the primary selection is not a system clipboard write.
+            Event::ClipboardStore(ClipboardType::Clipboard, s) => SessionEvent::ClipboardStore(s),
+            Event::Bell => SessionEvent::Bell(std::time::Instant::now()),
+            _ => return,
+        };
+        let _ = self.tx.send(ev);
+    }
+}
+
+/// A pane's cell content, geometry and matching stamp share one lock.
+pub struct VersionedTerm {
+    term: Term<Listener>,
+    options: TermConfig,
+    content_revision: u64,
+}
+
+impl Deref for VersionedTerm {
+    type Target = Term<Listener>;
+
+    fn deref(&self) -> &Self::Target { &self.term }
+}
+
+impl VersionedTerm {
+    /// Read while holding the same lock as the cells. This is a per-grid
+    /// in-memory stamp, not a terminal ID.
+    pub(crate) fn content_revision(&self) -> u64 { self.content_revision }
+
+    /// Selection and viewport changes only. No mutable deref: new grid
+    /// mutators must opt into mutation under the stamped lock below.
+    pub(crate) fn view_mut(&mut self) -> &mut Term<Listener> { &mut self.term }
+
+    pub(crate) fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+        // Compare against the preference, not the application's effective cursor.
+        if self.options.default_cursor_style.shape != shape {
+            self.options.default_cursor_style.shape = shape;
+            // Reapply this pane's original history cap and other launch options.
+            self.term.set_options(self.options.clone());
+        }
+    }
+
+    fn apply_output(&mut self, parser: &mut Processor, bytes: &[u8]) {
+        // Even a chunk that only changes parser state conservatively advances
+        // the stamp. Wakeup dispatch is deliberately outside this lock.
+        parser.advance(&mut self.term, bytes);
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    fn resize_grid(&mut self, size: GridSize) {
+        self.term.resize(size);
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+}
+
+pub type SharedTerm = Arc<Mutex<VersionedTerm>>;
+
+pub struct Session {
+    pub term: SharedTerm,
+    pub events: flume::Receiver<SessionEvent>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    resizer: Arc<Mutex<Option<Resizer>>>,
+    owner: Owner,
+    size: Arc<Mutex<GridSize>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use crate::pty_admission::InputAdmission;
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // Queue errors are supported only by the Linux local backend.
+pub(crate) enum InputAdmission { Accepted, Full, TooLarge, Closed }
+
+#[cfg(target_os = "linux")]
+const LOCAL_INPUT_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LOCAL_INPUT_ITEMS: usize = 2048;
+
+/// Own cancellation in the UI without owning child or writer cleanup.
+#[cfg(target_os = "linux")]
+struct LinuxOwner {
+    input: crate::pty_admission::Input,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxOwner {
+    fn cancel(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        self.input.close();
+        // Child cleanup is independent of I/O and of a retained slave handle.
+        if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxOwner {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+#[cfg(target_os = "linux")]
+type Reapers = (
+    Mutex<BTreeMap<u64, std::sync::mpsc::Sender<()>>>,
+    std::sync::Condvar,
+);
+
+#[cfg(target_os = "linux")]
+fn reapers() -> &'static Reapers {
+    static REAPERS: std::sync::OnceLock<Reapers> = std::sync::OnceLock::new();
+    REAPERS.get_or_init(|| (Mutex::default(), std::sync::Condvar::new()))
+}
+
+#[cfg(target_os = "linux")]
+struct ReaperRegistration(u64);
+
+#[cfg(target_os = "linux")]
+impl ReaperRegistration {
+    fn new(stop: &std::sync::mpsc::Sender<()>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        reapers().0.lock().unwrap().insert(id, stop.clone());
+        Self(id)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReaperRegistration {
+    fn drop(&mut self) {
+        let (children, settled) = reapers();
+        children.lock().unwrap().remove(&self.0);
+        settled.notify_all();
+    }
+}
+
+/// After the desktop event loop has finished, keep the process alive briefly
+/// for its already-running child owners. Never wait from a pane close callback.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_local_children() {
+    let (children, settled) = reapers();
+    let guard = children.lock().unwrap();
+    for stop in guard.values() { let _ = stop.send(()); }
+    let (remaining, _) = settled.wait_timeout_while(guard, std::time::Duration::from_secs(1),
+        |children| !children.is_empty()).unwrap();
+    if !remaining.is_empty() {
+        log::warn!("{} local PTY child cleanup task(s) still pending at exit", remaining.len());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_local_child(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    stop: std::sync::mpsc::Receiver<()>,
+) {
+    // Reap a naturally exited leader even while another process keeps the
+    // slave open. That does not mean the I/O driver has reached EOF.
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) { return; }
+        if !matches!(stop.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        {
+            break;
+        }
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+    match child.kill() {
+        Ok(()) => {
+            if let Err(e) = child.wait() { log::warn!("local PTY child reap failed: {e}"); }
+        }
+        Err(e) => {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                log::warn!("local PTY child termination failed: {e}");
+            }
+        }
+    }
+}
+
+fn new_term(size: GridSize, options: TermConfig) -> (SharedTerm, flume::Sender<SessionEvent>, flume::Receiver<SessionEvent>) {
+    let (tx, rx) = flume::unbounded();
+    let term = Arc::new(Mutex::new(VersionedTerm {
+        term: Term::new(options.clone(), &size, Listener { tx: tx.clone() }),
+        options,
+        content_revision: 0,
+    }));
+    (term, tx, rx)
+}
+
+/// Apply every backend's output under one stamped grid lock.
+fn parse_and_wake(term: &SharedTerm, parser: &mut Processor, bytes: &[u8], tx: &flume::Sender<SessionEvent>) {
+    term.lock().unwrap().apply_output(parser, bytes);
+    let _ = tx.send(SessionEvent::Wakeup);
+}
+
+/// Parse everything `reader` produces into `term` until EOF.
+fn pump(mut reader: Box<dyn Read + Send>, term: &SharedTerm, parser: &mut Processor, tx: &flume::Sender<SessionEvent>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                parse_and_wake(term, parser, &buf[..n], tx);
+            }
+        }
+    }
+}
+
+/// Write a local status line (not from the remote side) into the terminal.
+fn feed(term: &SharedTerm, parser: &mut Processor, tx: &flume::Sender<SessionEvent>, text: &str) {
+    parse_and_wake(term, parser, text.as_bytes(), tx);
+}
+
+fn local_command(spec: &LaunchSpec) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(&spec.program);
+    cmd.args(&spec.args);
+    let cwd = spec
+        .cwd
+        .clone()
+        .map(|c| shellexpand_home(&c))
+        .or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()));
+    if let Some(cwd) = cwd {
+        cmd.cwd(cwd);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "purrminal");
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    // Scrub last so a local profile cannot reintroduce this app-only setting.
+    cmd.env_remove(APP_VAULT_PASSPHRASE_ENV);
+    cmd
+}
+
+impl Session {
+    #[cfg(target_os = "linux")]
+    pub fn spawn(spec: &LaunchSpec, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
+        use std::sync::mpsc;
+        use crate::linux_pty_driver::{Driver, Exit};
+        use crate::pty_admission;
+
+        let pty = native_pty_system()
+            .openpty(PtySize { rows: size.rows as u16, cols: size.cols as u16, pixel_width: 0, pixel_height: 0 })
+            .context("openpty")?;
+        let (input, drain, wake) = pty_admission::channel(LOCAL_INPUT_BYTES, LOCAL_INPUT_ITEMS)?;
+        let driver = Driver::new(pty.master.as_ref(), wake)?;
+        let (term, tx, rx) = new_term(size, options);
+        let (start_io, io_start) = mpsc::channel::<(Driver, pty_admission::Drain)>();
+        let (start_child, child_start) = mpsc::channel();
+        let (stop, stop_rx) = mpsc::channel();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registration = ReaperRegistration::new(&stop);
+        let owner = LinuxOwner { input, stop: Some(stop), cancelled: cancelled.clone() };
+
+        // Reserve both workers before a child exists. Failed thread creation
+        // or failed spawn leaves only idle-channel shutdown and plain fd drops.
+        let t = term.clone();
+        std::thread::Builder::new().name("local-pty-io".into()).spawn(move || {
+            let Ok((driver, mut drain)) = io_start.recv() else { return; };
+            let mut parser: Processor = Processor::new();
+            let result = driver.run(&mut drain,
+                || cancelled.load(std::sync::atomic::Ordering::Acquire),
+                |bytes| {
+                    parse_and_wake(&t, &mut parser, bytes, &tx);
+                },
+                || { let _ = tx.send(SessionEvent::InputFailed); },
+            );
+            drop(drain); // Close admission before notifying the pane.
+            // An abandoned lease also closes admission; that is not the
+            // same as explicit UI cancellation and must not suppress EOF.
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return; }
+            match result {
+                Ok(Exit::Cancelled) => {}
+                Ok(Exit::Eof) => { let _ = tx.send(SessionEvent::Exited); }
+                Err(e) => {
+                    log::warn!("local PTY I/O failed: {e}");
+                    let _ = tx.send(SessionEvent::InputFailed);
+                    let _ = tx.send(SessionEvent::Exited);
+                }
+            }
+        }).context("start local PTY I/O worker")?;
+        std::thread::Builder::new().name("local-pty-child".into()).spawn(move || {
+            let _registration = registration;
+            if let Ok(child) = child_start.recv() { reap_local_child(child, stop_rx); }
+        }).context("start local PTY child owner")?;
+
+        let cmd = local_command(spec);
+        let child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {}", spec.program))?;
+        // The child worker has no operation before this receive that can
+        // fail. Releasing owner cancels it if I/O startup fails during handoff.
+        start_child.send(child).map_err(|_| anyhow::anyhow!("local PTY child owner exited during launch"))?;
+        drop(pty.slave);
+        start_io.send((driver, drain)).map_err(|_| anyhow::anyhow!("local PTY I/O worker exited during launch"))?;
+
+        Ok(Self {
+            term,
+            events: rx,
+            writer: Arc::new(Mutex::new(None)),
+            resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
+            owner: Owner::LinuxChild(owner),
+            size: Arc::new(Mutex::new(size)),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn spawn(spec: &LaunchSpec, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
+        let pty = native_pty_system()
+            .openpty(PtySize { rows: size.rows as u16, cols: size.cols as u16, pixel_width: 0, pixel_height: 0 })
+            .context("openpty")?;
+        let cmd = local_command(spec);
+        let child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {}", spec.program))?;
+        drop(pty.slave);
+        let reader = pty.master.try_clone_reader()?;
+        let writer = pty.master.take_writer()?;
+
+        let (term, tx, rx) = new_term(size, options);
+        let t = term.clone();
+        std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
+            let mut parser: Processor = Processor::new();
+            pump(reader, &t, &mut parser, &tx);
+            let _ = tx.send(SessionEvent::Exited);
+        })?;
+
+        Ok(Session {
+            term,
+            events: rx,
+            writer: Arc::new(Mutex::new(Some(writer))),
+            resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
+            owner: Owner::Child(child),
+            size: Arc::new(Mutex::new(size)),
+        })
+    }
+
+    pub fn spawn_target_owned(target: Target, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
+        match target {
+            Target::Local(spec) => Self::spawn(&spec, size, options),
+            Target::Remote { description, connect } => Ok(Self::spawn_remote(description, connect, size, options)),
+        }
+    }
+
+    /// A remote transport (`purrminal-session::SessionParts`: SSH, serial, telnet). Connects on a
+    /// background thread; until connected, input is dropped and progress / errors are
+    /// printed into the terminal.
+    pub fn spawn_remote(description: String, connect: Connector, size: GridSize, options: TermConfig) -> Self {
+        let (term, tx, rx) = new_term(size, options);
+        let writer: Arc<Mutex<Option<Box<dyn Write + Send>>>> = Arc::new(Mutex::new(None));
+        let resizer = Arc::new(Mutex::new(Some(Resizer::Connecting)));
+        let shared_size = Arc::new(Mutex::new(size));
+        let (t, w, r, sz) = (term.clone(), writer.clone(), resizer.clone(), shared_size.clone());
+        let _ = std::thread::Builder::new().name("remote-session".into()).spawn(move || {
+            if r.lock().unwrap().is_none() {
+                return;
+            }
+            let mut parser: Processor = Processor::new();
+            feed(&t, &mut parser, &tx, &format!("\x1b[2mConnecting to {description} …\x1b[0m\r\n"));
+            match connect() {
+                Ok(parts) => {
+                    let mut applied_size = None;
+                    loop {
+                        let mut state = r.lock().unwrap();
+                        if !matches!(state.as_ref(), Some(Resizer::Connecting)) {
+                            // The pane closed before the worker could publish the transport.
+                            drop(state);
+                            parts.control.close();
+                            return;
+                        }
+                        let size = *sz.lock().unwrap();
+                        if applied_size == Some(size) {
+                            *w.lock().unwrap() = Some(parts.writer);
+                            *state = Some(Resizer::Remote(parts.control.clone()));
+                            break;
+                        }
+                        // Some transports perform I/O during resize. Keep pane close
+                        // and UI resize free to update pending state in the meantime.
+                        drop(state);
+                        parts.control.resize(size.cols as u16, size.rows as u16);
+                        applied_size = Some(size);
+                    }
+                    pump(parts.reader, &t, &mut parser, &tx);
+                    let status = parts.control.exit_status();
+                    log::info!("{description} closed (exit status {status:?})");
+                    let _ = tx.send(SessionEvent::Exited);
+                }
+                Err(e) => {
+                    let state = r.lock().unwrap();
+                    if state.is_none() {
+                        return;
+                    }
+                    log::warn!("{description}: {e}");
+                    feed(&t, &mut parser, &tx, &format!("\r\n\x1b[31mConnection failed / 连接失败: {e}\x1b[0m\r\n"));
+                }
+            }
+        });
+        Session { term, events: rx, writer, resizer, owner: Owner::Remote, size: shared_size }
+    }
+
+    pub(crate) fn max_input_bytes(&self) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        if matches!(&self.owner, Owner::LinuxChild(_)) { return Some(LOCAL_INPUT_BYTES); }
+        None
+    }
+
+    pub(crate) fn write_owned_paste(&mut self, bytes: Vec<u8>) -> InputAdmission {
+        #[cfg(target_os = "linux")]
+        if let Owner::LinuxChild(local) = &self.owner {
+            return local.input.try_write_owned(bytes);
+        }
+        self.write(&bytes)
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> InputAdmission {
+        #[cfg(target_os = "linux")]
+        if let Owner::LinuxChild(local) = &self.owner {
+            return local.input.try_write(bytes);
+        }
+        if let Some(w) = self.writer.lock().unwrap().as_mut() {
+            match w.write_all(bytes).and_then(|_| w.flush()) {
+                Ok(()) => InputAdmission::Accepted,
+                Err(e) => {
+                    log::warn!("pty write failed: {e}");
+                    InputAdmission::Closed
+                }
+            }
+        } else {
+            InputAdmission::Closed
+        }
+    }
+
+    /// Keep the grid after the reader has drained its input, without keeping
+    /// live PTY handles or blocking the UI on process/transport cleanup.
+    pub fn retire_after_eof(&mut self) {
+        let owner = std::mem::replace(&mut self.owner, Owner::Retired);
+        if matches!(owner, Owner::Retired) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Owner::LinuxChild(local) = owner {
+            drop(local);
+            // Unix master here owns only the resize descriptor, not the
+            // portable-pty writer with a write-on-drop destructor.
+            self.resizer.lock().unwrap().take();
+            return;
+        }
+        // Take the controller first, in the same lock order as publication.
+        let resizer = self.resizer.lock().unwrap().take();
+        let writer = self.writer.lock().unwrap().take();
+        std::thread::spawn(move || {
+            match owner {
+                #[cfg(target_os = "linux")]
+                Owner::LinuxChild(_) => unreachable!("Linux owner handled above"),
+                #[cfg(not(target_os = "linux"))]
+                Owner::Child(mut child) => {
+                    drop(writer);
+                    drop(resizer);
+                    if !matches!(child.try_wait(), Ok(Some(_))) && child.kill().is_ok() {
+                        let _ = child.wait();
+                    }
+                }
+                Owner::Remote => {
+                    if let Some(Resizer::Remote(control)) = resizer {
+                        control.close();
+                    }
+                    drop(writer);
+                }
+                Owner::Retired => {}
+            }
+        });
+    }
+
+    pub fn size(&self) -> GridSize {
+        *self.size.lock().unwrap()
+    }
+
+    pub fn resize(&mut self, size: GridSize, cell_w: u16, cell_h: u16) {
+        if size == self.size() || size.cols < 2 || size.rows < 1 {
+            return;
+        }
+        *self.size.lock().unwrap() = size;
+        self.term.lock().unwrap().resize_grid(size);
+        match self.resizer.lock().unwrap().as_ref() {
+            Some(Resizer::Pty(m)) => {
+                let _ = m.resize(PtySize {
+                    rows: size.rows as u16,
+                    cols: size.cols as u16,
+                    pixel_width: size.cols as u16 * cell_w,
+                    pixel_height: size.rows as u16 * cell_h,
+                });
+            }
+            Some(Resizer::Remote(c)) => c.resize(size.cols as u16, size.rows as u16),
+            Some(Resizer::Connecting) | None => {}
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        match &mut self.owner {
+            #[cfg(target_os = "linux")]
+            Owner::LinuxChild(local) => local.cancel(),
+            #[cfg(not(target_os = "linux"))]
+            Owner::Child(c) => {
+                let _ = c.kill();
+            }
+            Owner::Retired => {}
+            Owner::Remote => {
+                // Cancel a pending publication or take ownership of the live controller.
+                let state = self.resizer.lock().unwrap().take();
+                if let Some(Resizer::Remote(c)) = state {
+                    c.close();
+                }
+            }
+        }
+    }
+}
+
+fn shellexpand_home(p: &str) -> String {
+    if let (Some(rest), Some(home)) = (p.strip_prefix("~"), dirs::home_dir()) {
+        format!("{}{}", home.display(), rest)
+    } else {
+        p.to_string()
+    }
+}
+
+#[cfg(test)]
+fn test_options(scrolling_history: usize) -> TermConfig {
+    TermConfig { scrolling_history, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn listener_only_forwards_system_clipboard_store() {
+        let (tx, rx) = flume::unbounded();
+        let listener = Listener { tx };
+        listener.send_event(Event::ClipboardStore(ClipboardType::Selection, "selection".into()));
+        listener.send_event(Event::ClipboardStore(ClipboardType::Clipboard, "clipboard".into()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionEvent::ClipboardStore(value)) if value == "clipboard"
+        ));
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+    }
+
+    pub(super) fn screen_text_pub(term: &SharedTerm) -> String {
+        screen_text(term)
+    }
+
+    fn screen_text(term: &SharedTerm) -> String {
+        use alacritty_terminal::index::{Column, Line};
+        let t = term.lock().unwrap();
+        let g = t.grid();
+        let mut s = String::new();
+        for r in 0..g.screen_lines() {
+            for c in 0..g.columns() {
+                s.push(g[Line(r as i32)][Column(c)].c);
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn default_cursor_keeps_application_override_and_launch_history() {
+        use alacritty_terminal::{grid::Scroll, index::{Column, Line}, term::TermMode};
+
+        let size = GridSize { cols: 24, rows: 4 };
+        let (term, _, rx) = new_term(size, test_options(12));
+        let mut pane = term.lock().unwrap();
+        let mut parser: Processor = Processor::new();
+        pane.apply_output(&mut parser, b"oldest\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        pane.view_mut().scroll_display(Scroll::Top);
+        let history = pane.history_size();
+        assert!(history > 0);
+        let first = pane.grid()[Line(-(history as i32))][Column(0)].c;
+        let offset = pane.grid().display_offset();
+        let revision = pane.content_revision();
+
+        pane.set_default_cursor_shape(CursorShape::Underline);
+        assert_eq!(pane.cursor_style().shape, CursorShape::Underline);
+        assert_eq!(pane.history_size(), history);
+        assert_eq!(pane.grid().display_offset(), offset);
+        assert_eq!(pane.content_revision(), revision);
+        rx.drain().for_each(drop);
+        pane.set_default_cursor_shape(CursorShape::Underline);
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+
+        pane.apply_output(&mut parser, b"\x1b[?1049h\x1b[6 q");
+        assert!(pane.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
+        pane.set_default_cursor_shape(CursorShape::Block);
+        assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
+        // An effective Beam isn't evidence that the stored default is Beam.
+        pane.set_default_cursor_shape(CursorShape::Beam);
+        pane.apply_output(&mut parser, b"\x1b[0 q\x1b[?1049l");
+        assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
+        assert_eq!(pane.history_size(), history);
+        assert_eq!(pane.grid()[Line(-(history as i32))][Column(0)].c, first);
+        assert_eq!(pane.options.scrolling_history, 12);
+    }
+
+    #[test]
+    fn content_revision_precedes_wakeup_and_survives_geometry_aba() {
+        use alacritty_terminal::{grid::Scroll, index::{Column, Line}};
+
+        let initial = GridSize { cols: 80, rows: 24 };
+        let (term, tx, rx) = new_term(initial, test_options(10));
+        let mut parser: Processor = Processor::new();
+        let old = term.lock().unwrap().content_revision();
+
+        // Hold back the UI notification deterministically: cells and revision
+        // are already coherent when a pending completion acquires the lock.
+        term.lock().unwrap().apply_output(&mut parser, b"X");
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+        let after_output = {
+            let grid = term.lock().unwrap();
+            assert_eq!(grid.grid()[Line(0)][Column(0)].c, 'X');
+            assert_ne!(grid.content_revision(), old);
+            grid.content_revision()
+        };
+        tx.send(SessionEvent::Wakeup).unwrap();
+
+        // View changes and delayed Wakeup delivery cannot mutate the stamp.
+        term.lock().unwrap().view_mut().scroll_display(Scroll::Bottom);
+        assert!(matches!(rx.try_recv().unwrap(), SessionEvent::Wakeup));
+        assert_eq!(term.lock().unwrap().content_revision(), after_output);
+
+        // A real geometry excursion invalidates a result even if the old
+        // dimensions and matched text happen to be present again.
+        let mut grid = term.lock().unwrap();
+        grid.resize_grid(GridSize { cols: 90, rows: 30 });
+        grid.resize_grid(initial);
+        assert_eq!((grid.columns(), grid.screen_lines()), (initial.cols, initial.rows));
+        assert_ne!(grid.content_revision(), after_output);
+    }
+
+    #[test]
+    fn delayed_wakeup_preserves_a_newer_search_on_the_already_current_grid() {
+        use crate::terminal_find::{Query, ResultState};
+        use alacritty_terminal::{grid::Scroll, index::Direction};
+
+        let (term, tx, rx) = new_term(GridSize { cols: 24, rows: 5 }, test_options(8));
+        let mut parser: Processor = Processor::new();
+        // Real parser/stamp/queue, but release the UI notifications explicitly.
+        parse_and_wake(&term, &mut parser, b"CURRENT", &tx);
+        parse_and_wake(&term, &mut parser, b" output", &tx);
+        let (revision, mut hit, mut miss) = {
+            let mut grid = term.lock().unwrap();
+            let revision = grid.content_revision();
+            let mut present = Query::default();
+            let mut absent = Query::default();
+            present.update("CURRENT");
+            absent.update("ABSENT");
+            let hit = present.find_for_revision(grid.view_mut(), None, Direction::Right, revision);
+            let miss = absent.find_for_revision(grid.view_mut(), None, Direction::Right, revision);
+            (revision, hit, miss)
+        };
+        assert_eq!(hit.label(), "Match found");
+        assert_eq!(miss.label(), "No matches");
+        let changed = || term.lock().unwrap().content_revision() != revision;
+
+        term.lock().unwrap().view_mut().scroll_display(Scroll::Bottom);
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Wakeup))); // Older than result.
+        assert!(!hit.invalidate_if(changed));
+        assert!(!miss.invalidate_if(changed));
+        assert_eq!(hit.label(), "Match found");
+        assert_eq!(miss.label(), "No matches");
+
+        parse_and_wake(&term, &mut parser, b" ABSENT", &tx);
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Wakeup))); // Still an old event.
+        assert!(hit.invalidate_if(changed));
+        assert!(miss.invalidate_if(changed));
+        assert!(matches!(hit, ResultState::Updated));
+        assert!(matches!(miss, ResultState::Updated));
+
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Wakeup)));
+        // After invalidation/close no mutex or duplicate notification is needed.
+        for mut inactive in [hit, miss, ResultState::Idle, ResultState::TooLong] {
+            assert!(!inactive.invalidate_if(|| panic!("unexpected revision read")));
+        }
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn output_entry_points_stamp_and_emit_wakeup_per_batch() {
+        let size = GridSize { cols: 80, rows: 24 };
+        let (term, tx, rx) = new_term(size, test_options(10));
+        let mut parser: Processor = Processor::new();
+        feed(&term, &mut parser, &tx, "prefix");
+        assert_eq!(term.lock().unwrap().content_revision(), 1);
+        assert!(matches!(rx.try_recv().unwrap(), SessionEvent::Wakeup));
+        pump(Box::new(std::io::Cursor::new(b" suffix")), &term, &mut parser, &tx);
+        assert_eq!(term.lock().unwrap().content_revision(), 2);
+        assert!(matches!(rx.try_recv().unwrap(), SessionEvent::Wakeup));
+        assert!(screen_text(&term).starts_with("prefix suffix"));
+    }
+
+    #[test]
+    fn local_command_keeps_terminal_env_but_not_app_unlock_setting() {
+        let mut spec = LaunchSpec {
+            program: crate::local_shell::default_shell(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::from([("PURRMINAL_TEST_TERMINAL_SETTING".into(), "keep".into())]),
+        };
+        assert!(local_command(&spec).get_env(APP_VAULT_PASSPHRASE_ENV).is_none());
+
+        spec.env.insert(APP_VAULT_PASSPHRASE_ENV.into(), "test-placeholder".into());
+        #[cfg(windows)]
+        spec.env.insert(APP_VAULT_PASSPHRASE_ENV.to_ascii_lowercase(), "test-placeholder".into());
+        let cmd = local_command(&spec);
+        assert!(cmd.get_env(APP_VAULT_PASSPHRASE_ENV).is_none());
+        assert_eq!(
+            cmd.get_env("PURRMINAL_TEST_TERMINAL_SETTING").and_then(|v| v.to_str()),
+            Some("keep")
+        );
+        assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("purrminal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_a_command_and_parses_output() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf '\\033[31mhello\\033[0m world'; printf '\\033]0;my title\\007'; sleep 0.2".into()],
+            cwd: None,
+            env: Default::default(),
+        };
+        let s = Session::spawn(&spec, GridSize { cols: 40, rows: 5 }, test_options(100)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut title = None;
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            match s.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(SessionEvent::Title(t)) => title = Some(t),
+                Ok(SessionEvent::Exited) => exited = true,
+                _ => {}
+            }
+        }
+        assert!(exited, "child should exit");
+        assert_eq!(title.as_deref(), Some("my title"));
+        let text = screen_text(&s.term);
+        assert!(text.contains("hello world"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_shell_runs_in_the_pty() {
+        let mut spec = match Target::for_profile(
+            &Config::default().default_profile(),
+            &Config::default(),
+            &Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        {
+            Target::Local(spec) => spec,
+            Target::Remote { .. } => panic!("default profile must be local"),
+        };
+        let marker = "PURRMINAL_WINDOWS_DEFAULT_SHELL";
+        spec.args = vec!["/D".into(), "/C".into(), format!("echo {marker}")];
+        let s = Session::spawn(&spec, GridSize { cols: 80, rows: 8 }, test_options(100)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen_text(&s.term);
+            if text.contains(marker) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell output not received: {text}");
+            let _ = s.events.recv_timeout(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use purrminal_config::{SshOptions, TelnetOptions};
+
+    fn no_vault() -> SharedVault {
+        Arc::new(Mutex::new(None))
+    }
+
+    fn wait_for(s: &Session, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let _ = s.events.recv_timeout(std::time::Duration::from_millis(200));
+            let text = tests::screen_text_pub(&s.term);
+            if text.contains(needle) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{needle:?} not shown: {text}");
+        }
+    }
+
+    #[test]
+    fn default_profile_is_local() {
+        let cfg = Config::default();
+        assert!(matches!(Target::for_profile(&cfg.default_profile(), &cfg, &no_vault()).unwrap(), Target::Local(_)));
+    }
+
+    #[test]
+    fn ssh_failure_is_shown_in_terminal() {
+        // Port 1 on localhost: connection refused, quickly.
+        let p = Profile::new(
+            "ssh:t",
+            "t",
+            ProfileKind::Ssh(SshOptions { host: "127.0.0.1".into(), port: 1, user: "nobody".into(), ..Default::default() }),
+        );
+        let t = Target::for_profile(&p, &Config::default(), &no_vault()).unwrap();
+        let s = Session::spawn_target_owned(t, GridSize { cols: 100, rows: 5 }, test_options(10)).unwrap();
+        wait_for(&s, "Connection failed");
+    }
+
+    #[test]
+    fn telnet_session_through_session_parts() {
+        // Minimal telnet server: send a banner, then echo.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"hello from telnet\r\n").unwrap();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = c.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let p = Profile::new(
+            "telnet:t",
+            "t",
+            ProfileKind::Telnet(TelnetOptions { host: "127.0.0.1".into(), port, ..Default::default() }),
+        );
+        let t = Target::for_profile(&p, &Config::default(), &no_vault()).unwrap();
+        let s = Session::spawn_target_owned(t, GridSize { cols: 80, rows: 5 }, test_options(10)).unwrap();
+        wait_for(&s, "hello from telnet");
+    }
+}
+
+#[cfg(test)]
+mod remote_lifecycle_tests {
+    use super::*;
+    use std::io;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const INITIAL: GridSize = GridSize { cols: 80, rows: 24 };
+    const RESIZED: GridSize = GridSize { cols: 103, rows: 31 };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Trace {
+        Resize(u16, u16),
+        Read,
+        Close,
+        ReaderDropped,
+    }
+
+    struct Control {
+        trace: flume::Sender<Trace>,
+        closed: flume::Sender<()>,
+        closed_rx: flume::Receiver<()>,
+        first_resize_gate: Mutex<Option<flume::Receiver<()>>>,
+    }
+
+    impl SessionControl for Control {
+        fn resize(&self, cols: u16, rows: u16) {
+            let _ = self.trace.send(Trace::Resize(cols, rows));
+            if let Some(gate) = self.first_resize_gate.lock().unwrap().take() {
+                let _ = gate.recv_timeout(WAIT);
+            }
+        }
+
+        fn close(&self) {
+            let _ = self.trace.send(Trace::Close);
+            let _ = self.closed.send(());
+        }
+
+        fn is_closed(&self) -> bool {
+            !self.closed_rx.is_empty()
+        }
+
+        fn wait_closed(&self, timeout: Duration) -> bool {
+            self.closed_rx.recv_timeout(timeout).is_ok()
+        }
+    }
+
+    struct Reader {
+        trace: flume::Sender<Trace>,
+        closed: flume::Receiver<()>,
+    }
+
+    impl Read for Reader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.trace.send(Trace::Read);
+            let _ = self.closed.recv_timeout(WAIT);
+            Ok(0)
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            let _ = self.trace.send(Trace::ReaderDropped);
+        }
+    }
+
+    fn pending(
+        first_resize_gate: Option<flume::Receiver<()>>,
+    ) -> (Session, flume::Sender<()>, flume::Receiver<Trace>) {
+        let (trace, observed) = flume::unbounded();
+        let (allow, wait) = flume::bounded(1);
+        let (ready, started) = flume::bounded(1);
+        let (closed, closed_rx) = flume::unbounded();
+        let connect = Box::new(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            Ok(SessionParts {
+                reader: Box::new(Reader { trace: trace.clone(), closed: closed_rx.clone() }),
+                writer: Box::new(io::sink()),
+                control: Arc::new(Control {
+                    trace,
+                    closed,
+                    closed_rx,
+                    first_resize_gate: Mutex::new(first_resize_gate),
+                }),
+            })
+        });
+        let session = Session::spawn_remote("fake connection".into(), connect, INITIAL, test_options(10));
+        started.recv_timeout(WAIT).unwrap();
+        (session, allow, observed)
+    }
+
+    #[test]
+    fn dropping_pending_pane_closes_late_transport_without_using_it() {
+        let (pane, allow, trace) = pending(None);
+        drop(pane);
+        allow.send(()).unwrap();
+
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Close));
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::ReaderDropped));
+        assert_eq!(trace.recv_timeout(WAIT), Err(flume::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn pane_can_close_while_initial_resize_is_waiting() {
+        let (finish_resize, resize_gate) = flume::bounded(1);
+        let (pane, allow, trace) = pending(Some(resize_gate));
+        allow.send(()).unwrap();
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
+
+        let (dropped, done) = flume::bounded(1);
+        let closer = std::thread::spawn(move || {
+            drop(pane);
+            let _ = dropped.send(());
+        });
+        let drop_before_resize_finishes = done.recv_timeout(Duration::from_secs(2));
+        let _ = finish_resize.send(());
+        closer.join().unwrap();
+
+        assert_eq!(drop_before_resize_finishes, Ok(()));
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Close));
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::ReaderDropped));
+        assert_eq!(trace.recv_timeout(WAIT), Err(flume::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn retaining_an_ended_session_releases_the_controller_once() {
+        let (trace, observed) = flume::unbounded();
+        let (closed, closed_rx) = flume::unbounded();
+        let connect = Box::new(move || Ok(SessionParts {
+            reader: Box::new(io::Cursor::new(b"Final output".to_vec())),
+            writer: Box::new(io::sink()),
+            control: Arc::new(Control {
+                trace,
+                closed,
+                closed_rx,
+                first_resize_gate: Mutex::new(None),
+            }),
+        }));
+        let mut session = Session::spawn_remote("fake EOF".into(), connect, INITIAL, test_options(10));
+        loop {
+            if matches!(session.events.recv_timeout(WAIT).unwrap(), SessionEvent::Exited) {
+                break;
+            }
+        }
+        assert_eq!(observed.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
+        let term = session.term.clone();
+        let baseline: String = (0..12).map(|col| {
+            term.lock().unwrap().grid()[alacritty_terminal::index::Line(1)]
+                [alacritty_terminal::index::Column(col)].c
+        }).collect();
+        assert_eq!(baseline, "Final output");
+        session.retire_after_eof();
+        assert!(session.writer.lock().unwrap().is_none());
+        assert!(session.resizer.lock().unwrap().is_none());
+        session.write(b"ignored");
+        session.resize(RESIZED, 8, 16);
+        session.retire_after_eof();
+        drop(session);
+        assert_eq!(observed.recv_timeout(WAIT), Ok(Trace::Close));
+        assert_eq!(observed.recv_timeout(WAIT), Err(flume::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn live_pane_keeps_latest_size_and_closes_transport_once() {
+        let (mut pane, allow, trace) = pending(None);
+        pane.resize(RESIZED, 8, 16);
+        allow.send(()).unwrap();
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Resize(103, 31)));
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Read));
+
+        // A resize after publication takes the same control path as other live panes.
+        pane.resize(INITIAL, 8, 16);
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
+        drop(pane);
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Close));
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::ReaderDropped));
+        assert_eq!(trace.recv_timeout(WAIT), Err(flume::RecvTimeoutError::Disconnected));
+    }
+}

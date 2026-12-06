@@ -1,0 +1,343 @@
+//! Split-pane tree (Tabby `SplitTabComponent`): a binary tree of leaves identified by ids.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    /// Children side by side (split right/left).
+    Horizontal,
+    /// Children stacked (split bottom/top).
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaneTree {
+    Leaf(u64),
+    Split {
+        // The new leaf's ID at creation. The split keeps this identity even
+        // if that leaf is later removed from one of its nested branches.
+        id: u64,
+        axis: Axis,
+        ratio: f32,
+        first: Box<PaneTree>,
+        second: Box<PaneTree>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PaneTree {
+    pub fn leaves(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        self.collect(&mut v);
+        v
+    }
+    fn collect(&self, v: &mut Vec<u64>) {
+        match self {
+            PaneTree::Leaf(id) => v.push(*id),
+            PaneTree::Split { first, second, .. } => {
+                first.collect(v);
+                second.collect(v);
+            }
+        }
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        self.leaves().contains(&id)
+    }
+
+    /// Exchange two live leaf IDs without changing divider identity or geometry.
+    /// Failure leaves the tree unchanged.
+    pub fn swap_leaves(&mut self, source: u64, destination: u64) -> bool {
+        fn locate<'a>(
+            tree: &'a mut PaneTree,
+            source: u64,
+            destination: u64,
+            slots: &mut (Option<&'a mut u64>, Option<&'a mut u64>),
+        ) -> bool {
+            match tree {
+                PaneTree::Leaf(id) => {
+                    let slot = if *id == source {
+                        &mut slots.0
+                    } else if *id == destination {
+                        &mut slots.1
+                    } else {
+                        return true;
+                    };
+                    // Never pick one arbitrary leaf if an ID is ambiguous.
+                    if slot.is_some() {
+                        return false;
+                    }
+                    *slot = Some(id);
+                    true
+                }
+                PaneTree::Split { first, second, .. } => {
+                    locate(first, source, destination, slots)
+                        && locate(second, source, destination, slots)
+                }
+            }
+        }
+
+        let mut slots = (None, None);
+        if source == destination || !locate(self, source, destination, &mut slots) {
+            return false;
+        }
+        let (Some(a), Some(b)) = slots else {
+            return false;
+        };
+        std::mem::swap(a, b);
+        true
+    }
+
+    /// Split leaf `target`, placing `new` after it along `axis`. Returns false if not found.
+    pub fn split(&mut self, target: u64, axis: Axis, new: u64) -> bool {
+        match self {
+            PaneTree::Leaf(id) if *id == target => {
+                *self = PaneTree::Split {
+                    id: new,
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(target)),
+                    second: Box::new(PaneTree::Leaf(new)),
+                };
+                true
+            }
+            PaneTree::Leaf(_) => false,
+            PaneTree::Split { first, second, .. } => {
+                first.split(target, axis, new) || second.split(target, axis, new)
+            }
+        }
+    }
+
+    /// Change the size of one exact split without changing focus or topology.
+    pub fn set_ratio(&mut self, target: u64, value: f32) -> bool {
+        match self {
+            PaneTree::Leaf(_) => false,
+            PaneTree::Split { id, ratio, first, second, .. } => {
+                if *id == target {
+                    if !value.is_finite() || !(0.05..=0.95).contains(&value) || (*ratio - value).abs() < 1e-5 {
+                        return false;
+                    }
+                    *ratio = value;
+                    true
+                } else {
+                    first.set_ratio(target, value) || second.set_ratio(target, value)
+                }
+            }
+        }
+    }
+
+    /// Remove leaf `target`; its sibling takes the parent's place.
+    /// Returns None if the tree would become empty (the leaf was the root).
+    pub fn remove(self, target: u64) -> Option<PaneTree> {
+        match self {
+            PaneTree::Leaf(id) if id == target => None,
+            leaf @ PaneTree::Leaf(_) => Some(leaf),
+            PaneTree::Split { id, axis, ratio, first, second } => {
+                match (first.remove(target), second.remove(target)) {
+                    (Some(a), Some(b)) => Some(PaneTree::Split { id, axis, ratio, first: Box::new(a), second: Box::new(b) }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    /// Lay out leaves inside `area`.
+    pub fn layout(&self, area: Rect) -> Vec<(u64, Rect)> {
+        let mut out = Vec::new();
+        self.layout_into(area, &mut out);
+        out
+    }
+    fn layout_into(&self, a: Rect, out: &mut Vec<(u64, Rect)>) {
+        match self {
+            PaneTree::Leaf(id) => out.push((*id, a)),
+            PaneTree::Split { axis, ratio, first, second, .. } => {
+                let (r1, r2) = match axis {
+                    Axis::Horizontal => {
+                        let w1 = a.w * ratio;
+                        (Rect { w: w1, ..a }, Rect { x: a.x + w1, w: a.w - w1, ..a })
+                    }
+                    Axis::Vertical => {
+                        let h1 = a.h * ratio;
+                        (Rect { h: h1, ..a }, Rect { y: a.y + h1, h: a.h - h1, ..a })
+                    }
+                };
+                first.layout_into(r1, out);
+                second.layout_into(r2, out);
+            }
+        }
+    }
+
+    /// Spatial neighbor of `from` in direction `dir` (closest by center distance).
+    pub fn neighbor(&self, from: u64, dir: Direction) -> Option<u64> {
+        let rects = self.layout(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+        let (_, src) = rects.iter().find(|(id, _)| *id == from)?;
+        let c = |r: &Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (sx, sy) = c(src);
+        let eps = 1e-4;
+        rects
+            .iter()
+            .filter(|(id, r)| {
+                *id != from
+                    && match dir {
+                        Direction::Left => r.x + r.w <= src.x + eps,
+                        Direction::Right => r.x >= src.x + src.w - eps,
+                        Direction::Up => r.y + r.h <= src.y + eps,
+                        Direction::Down => r.y >= src.y + src.h - eps,
+                    }
+            })
+            .min_by(|(_, a), (_, b)| {
+                let d = |r: &Rect| {
+                    let (x, y) = c(r);
+                    (x - sx).powi(2) + (y - sy).powi(2)
+                };
+                d(a).partial_cmp(&d(b)).unwrap()
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Next/previous leaf in tree order, wrapping.
+    pub fn cycle(&self, from: u64, forward: bool) -> Option<u64> {
+        let l = self.leaves();
+        let i = l.iter().position(|x| *x == from)?;
+        let n = l.len();
+        Some(l[if forward { (i + 1) % n } else { (i + n - 1) % n }])
+    }
+}
+
+/// Map a drag delta to a split ratio. Leave a useful working area in each
+/// child, falling back to a proportional limit inside unusually small splits.
+pub fn divider_ratio(start: f32, delta: f32, available: f32) -> Option<f32> {
+    if !start.is_finite() || !delta.is_finite() || !available.is_finite() || available <= 0.0 {
+        return None;
+    }
+    let min = (80.0 / available).clamp(0.05, 0.4);
+    Some((start + delta / available).clamp(min, 1.0 - min))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_and_remove() {
+        let mut t = PaneTree::Leaf(1);
+        assert!(t.split(1, Axis::Horizontal, 2));
+        assert!(t.split(2, Axis::Vertical, 3));
+        assert!(!t.split(9, Axis::Vertical, 4));
+        assert_eq!(t.leaves(), vec![1, 2, 3]);
+        let t = t.remove(2).unwrap();
+        assert_eq!(t.leaves(), vec![1, 3]);
+        let t = t.remove(1).unwrap();
+        assert_eq!(t, PaneTree::Leaf(3));
+        assert_eq!(t.remove(3), None);
+    }
+
+    #[test]
+    fn divider_clamps_and_targets_exact_nested_split() {
+        assert_eq!(divider_ratio(0.5, 250.0, 1000.0), Some(0.75));
+        assert_eq!(divider_ratio(0.5, -1000.0, 1000.0), Some(0.08));
+        assert_eq!(divider_ratio(0.5, 1000.0, 100.0), Some(0.6));
+        assert_eq!(divider_ratio(0.5, 15.0, 0.0), None);
+        assert_eq!(divider_ratio(0.5, f32::NAN, 100.0), None);
+        let mut t = PaneTree::Leaf(1);
+        t.split(1, Axis::Horizontal, 2);
+        t.split(2, Axis::Vertical, 3);
+        assert!(t.set_ratio(3, 0.75));
+        assert!(!t.set_ratio(3, 0.75));
+        assert!(!t.set_ratio(99, 0.6));
+        assert!(!t.set_ratio(2, f32::NAN));
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        assert_eq!(t.layout(area)[0].1.w, 50.0);
+        assert_eq!(t.layout(area)[1].1.h, 75.0);
+        let mut t = t.remove(2).unwrap();
+        assert!(!t.set_ratio(3, 0.65)); // This divider is gone.
+        assert!(t.set_ratio(2, 0.6)); // Root divider ID survives even though leaf 2 is gone.
+        assert!((t.layout(area)[0].1.w - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn swap_follows_leaf_ids_and_keeps_nested_dividers() {
+        // [1 | 2/3], with larger left and upper-right positions.
+        let mut tree = PaneTree::Leaf(1);
+        assert!(tree.split(1, Axis::Horizontal, 2));
+        assert!(tree.split(2, Axis::Vertical, 3));
+        assert!(tree.set_ratio(2, 0.625));
+        assert!(tree.set_ratio(3, 0.75));
+
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        let original = tree.layout(area);
+        assert_ne!(original[0].1, original[2].1);
+        assert!(tree.swap_leaves(1, 3));
+        assert_eq!(tree.leaves(), vec![3, 2, 1]);
+        assert_eq!(tree.layout(area), vec![(3, original[0].1), original[1], (1, original[2].1)]);
+        assert_eq!(tree.neighbor(1, Direction::Up), Some(2));
+        assert_eq!(tree.cycle(1, true), Some(3));
+
+        // Divider 3 is still the upper/lower split even though pane 3 moved left.
+        assert!(tree.set_ratio(3, 0.25));
+        let nested = tree.layout(area);
+        assert_eq!(nested[0], (3, original[0].1));
+        assert_eq!(nested[1].1.h, 25.0);
+        assert_eq!(nested[2].1.h, 75.0);
+        assert!(tree.set_ratio(2, 0.5));
+        let outer = tree.layout(area);
+        assert_eq!(outer.iter().map(|(_, rect)| rect.w).collect::<Vec<_>>(), vec![50.0; 3]);
+        assert_eq!(outer[1].1.h, 25.0);
+    }
+
+    #[test]
+    fn swap_rejects_equal_absent_and_ambiguous_ids_without_mutation() {
+        let mut tree = PaneTree::Leaf(1);
+        assert!(tree.split(1, Axis::Horizontal, 2));
+        assert!(tree.split(2, Axis::Vertical, 3));
+        let original = tree.clone();
+        for (source, destination) in [(1, 1), (1, 99), (99, 3), (99, 100)] {
+            assert!(!tree.swap_leaves(source, destination));
+            assert_eq!(tree, original);
+        }
+
+        // Removing that leaf leaves divider 2 in the tree, not a valid target.
+        let mut tree = tree.remove(2).unwrap();
+        let original = tree.clone();
+        assert!(!tree.swap_leaves(1, 2));
+        assert_eq!(tree, original);
+
+        // Reject a malformed tree instead of choosing either duplicate.
+        assert!(tree.split(3, Axis::Vertical, 1));
+        let malformed = tree.clone();
+        assert!(!tree.swap_leaves(1, 3));
+        assert_eq!(tree, malformed);
+    }
+
+    #[test]
+    fn layout_and_neighbors() {
+        // [1 | 2/3]
+        let mut t = PaneTree::Leaf(1);
+        t.split(1, Axis::Horizontal, 2);
+        t.split(2, Axis::Vertical, 3);
+        let l = t.layout(Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 });
+        assert_eq!(l[0], (1, Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }));
+        assert_eq!(l[2], (3, Rect { x: 50.0, y: 25.0, w: 50.0, h: 25.0 }));
+        assert_eq!(t.neighbor(1, Direction::Right), Some(2));
+        assert_eq!(t.neighbor(3, Direction::Up), Some(2));
+        assert_eq!(t.neighbor(3, Direction::Left), Some(1));
+        assert_eq!(t.neighbor(1, Direction::Left), None);
+        assert_eq!(t.cycle(3, true), Some(1));
+        assert_eq!(t.cycle(1, false), Some(3));
+    }
+}

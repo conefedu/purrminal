@@ -1,0 +1,103 @@
+Third-party licenses and attribution
+====================================
+
+Purrminal is an independent project. It is not affiliated with, endorsed by,
+or an official product of Tabby or its authors.
+
+This file quotes upstream license notices that apply to materials checked
+into this repository. It is not a complete inventory of crate dependencies.
+
+
+Tabby (MIT)
+-----------
+
+Code, themes and keymaps in this repository are partly ported from Tabby
+by Eugeny, distributed under the MIT License. The community color scheme
+files in crates/purrminal-themes/schemes/ were copied unmodified from
+Eugeny/tabby tabby-community-color-schemes/schemes at commit
+4f0654da4b95ed5b68a34abd09e15d268535c82d. Default palettes come from
+tabby-terminal/src/colorSchemes.ts. crates/purrminal-keymap/src/defaults_data.rs
+is generated from Tabby's default hotkey tables.
+
+The Tabby MIT License (copied verbatim from
+https://github.com/Eugeny/tabby/blob/master/LICENSE):
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Tabby Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+iTerm2-Color-Schemes (MIT)
+--------------------------
+
+Most of the community schemes originate from
+https://github.com/mbadolato/iTerm2-Color-Schemes (MIT). Its collection
+license distinguishes the collection from individually authored themes;
+retain any theme-specific notices. The collection license text follows:
+
+MIT License
+
+Copyright (c) 2011 to Present Mark Badolato
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+This license covers the iTerm-Color-Schemes repository collection of themes.
+
+The copyright/license for each individual theme belongs to the author of that theme.
+
+
+GPUI 0.2.2 (Apache-2.0)
+-----------------------
+
+Optional Linux X11 focus and autorepeat preview patches live under patches/
+against the GPUI 0.2.2 crate (Apache-2.0). The complete Apache license text
+is preserved at patches/LICENSE-GPUI-APACHE-2.0.txt. The regular build does
+not apply these preview patches.
+
+
+xattr 0.2.3 (MIT OR Apache-2.0)
+-------------------------------
+
+The vendored copy in patches/xattr-0.2.3/ carries a Linux compatibility
+change (ENOATTR -> ENODATA). The original MIT and Apache-2.0 texts remain
+in that directory as LICENSE-MIT and LICENSE-APACHE.
+
+
+Fonts
+-----
+
+This repository does not vendor font files.

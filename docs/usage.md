@@ -1,0 +1,203 @@
+# Usage and Linux verification / 使用与 Linux 验收
+
+Start with the [README](../README.md) for setup and project status.
+
+## Daily use / 日常使用
+
+Profile IDs must be unique (display names may repeat). Duplicate IDs cannot be
+opened or made the default, and ambiguous SSH jump references are rejected
+before connecting. If the configured default ID is duplicated, startup, new
+tabs and splits use the built-in local shell and display a warning. A missing
+default still falls back to a unique local profile. These checks never rewrite
+your settings. To exercise the live Linux behavior using only disposable local
+profiles, run `tools/check-profile-identity.sh [OUT_DIR]` (same X11/OCR tools
+as the Settings check).
+
+Settings will not overwrite a config that changed since startup or the last
+successful Save. Restart Purrminal to load the new file. This also covers an
+editor creating the file during first run. Tabby writers share a sibling lock
+file; external editors are checked before saving but do not take that lock.
+
+### Roll back with a separate configuration / 回退时使用独立配置
+
+Keep a copy of your current `config.toml` before running an older build. Give
+that build its own writable copy with `PURRMINAL_CONFIG`; leave the file used
+by the newer build untouched. For example, on Linux or macOS, copy the file to
+`config.rollback.toml` and start the older executable with:
+
+```sh
+PURRMINAL_CONFIG="$PWD/config.rollback.toml" ./purrminal-old
+```
+
+The same `version = 1` does not guarantee a lossless round trip. When you
+click **Save changes**, a build can drop keys it does not recognize. A build
+from before interface-language support can remove `appearance.language` while
+saving a font change; a newer build reopening that file then uses English.
+When returning to the newer build, reopen the untouched original, not the
+copy saved by the older build.
+
+When saving a loaded config at the current schema, builds with this safeguard
+carry forward unrecognized top-level keys and direct keys under `[appearance]`.
+It does not preserve comments or formatting, merge profile arrays or other
+known tables, or fix older binaries. Keep a separate copy for rollback anyway.
+
+回退前先备份当前的 `config.toml`，用 `PURRMINAL_CONFIG` 让旧版只读写独立副本。
+即使两版都使用 `version = 1`，旧版保存时也可能丢弃不认识的配置项。
+例如，不支持界面语言设置的旧版保存字号后，可能移除 `appearance.language`，
+新版随后打开这份副本会退回英文。切回新版时，请使用未被旧版保存过的原文件。
+当前版本保存同一配置版本时会保留顶层及 `[appearance]` 下不认识的键，但不会保留注释和格式，
+也不会合并配置列表或其他已识别的子表。
+
+### Keyboard, panes and profiles / 键盘、分屏与配置
+
+The Settings shortcut (Ctrl+, on Linux/Windows, Cmd+, on macOS by default)
+opens and closes Settings. Esc also closes it and restores terminal focus.
+Terminal shortcuts do not act on hidden panes while Settings is open.
+Run `tools/check-settings-focus.sh [OUT_DIR]` to verify this on Linux/X11.
+Set `PURRMINAL_SETTINGS_TEST_HOLDS=1` and `BIN` to the preview binary to also check
+held keys on an X11 server with detectable autorepeat.
+
+Drag the separator between split panes to resize either side. Double-click
+that separator to return just that split to equal sizes. Nested splits and
+other tabs keep their own proportions; dragging does not change terminal focus.
+Run `tools/check-split-resize.sh [OUT_DIR]` for the native Linux/X11 check.
+
+When tabs overflow, scroll the tab strip with the mouse wheel or trackpad.
+Selection and window resizing bring the active tab into view, while New Tab,
+Open Profile and Settings stay visible on the right.
+Use `tools/check-tab-strip.sh [OUT_DIR]` for native Linux/X11 verification.
+
+The Open profile chooser shows group names beside profile IDs. Type to find
+saved profiles by name, group, or ID. Backspace removes the last character;
+**Clear** or Ctrl+Backspace clears the search. The left/right arrows filter
+by group independently; **Show all** clears only the group filter. Selecting a row
+(even by double-click) does not connect. Use **Open selected** or a fresh Enter
+to open a valid selection. Enter does nothing when there are no matches.
+Use F2 to review an offline connection plan; returning from preview restores the
+query, selection, and placement.
+The chooser defaults to **New tab**. Choose **Split right** (or press Tab to
+toggle placement) to open the selected profile beside the pane that opened
+the chooser, without replacing it. If that pane closes, the split will not
+start elsewhere. The ordinary split shortcuts still use the configured default.
+Duplicate IDs remain unavailable even if the filter hides the other row. Escape or the
+configured shortcut cancels and returns to the active terminal.
+Run `tools/check-profile-picker.sh [OUT_DIR]`,
+`tools/check-profile-search.sh [OUT_DIR]`, and
+`tools/check-profile-split.sh [OUT_DIR]` to test this on Linux/X11.
+Use `PURRMINAL_SEARCH_TEST_PINYIN=1` with Fcitx5 to check native Chinese input.
+On stock X11, finish or cancel an unfinished composition before leaving the
+chooser; use the opt-in X11 preview for focus changes during composition.
+
+If a profile cannot start, the chooser stays open on the attempted profile.
+A failed startup or toolbar launch displays a message and leaves **Open profile**
+available. Existing connection errors in running terminal panes are unchanged.
+Run `tools/check-launch-feedback.sh [OUT_DIR]` for the Linux/X11 recovery check.
+
+Use **Settings → Color scheme** to choose a Dark or Light palette for
+the terminal. The choice applies to open and new panes that do not have a
+profile-specific scheme. It does not change the application chrome. Choose
+**Save changes** to keep the choice after restart.
+**Auto** currently uses the configured Dark palette and does not follow system appearance.
+
+On the ordinary terminal screen, a paste containing line breaks asks for
+confirmation before sending. Esc cancels; choose **Paste** or use
+`Ctrl-Enter` to send the captured text to the same pane. Fullscreen
+alternate-screen applications skip the prompt. Under **Settings → Terminal →
+Multiline paste**, choose **Ask first** (default) or **Paste directly**. The
+choice takes effect immediately; use **Save changes** to keep it after a restart.
+It uses the existing `terminal.warn_on_multiline_paste` setting and does not
+change bracketed-paste encoding. Run `tools/check-paste-confirmation.sh [OUT_DIR]`
+for the Linux/X11 checks, including live changes and persistence.
+
+Open the **Deck** (Ctrl+Shift+P by default, Cmd+Shift+P on macOS) to search
+workspace actions by name, including the displayed Chinese titles and common aliases. Choose with the
+arrow keys, then click or press Ctrl+Enter (Cmd+Enter on macOS). Escape returns
+to the originating pane without resizing it. Choose **Open sessions** (Ctrl+J
+inside the deck) to jump to existing tabs or panes by title or position, without
+launching another shell. See [VECTOR Workbench](vector-workbench.md) for
+design and native acceptance steps.
+
+Use Ctrl+Shift+F (Cmd+F on macOS) to find literal text in the active pane
+and its scrollback. Search ignores case, highlights the current result, and
+wraps at both ends. Enter finds the next result, Shift+Enter the previous,
+and Esc closes the bar without typing into the terminal. If new output
+changes the buffer, press Enter to refresh. On stock X11, finish or cancel
+a pending IME composition before clicking away. Use
+`tools/check-terminal-find.sh` for the native Linux/X11 check.
+
+For a profile with `behavior_on_session_end = "keep"`, an ended pane
+keeps its output and scrollback read-only. Select or copy text as usual,
+and close the pane manually when done. Other end behaviors are unchanged.
+Run `tools/check-keep-ended-pane.sh [OUT_DIR]` for the Linux/X11 check.
+
+Under **Settings → Profiles & connections**, **Add local profile** creates a
+named local terminal with the platform shell or an executable you enter.
+Existing uniquely identified local profiles can be renamed without changing
+IDs or launch options. **Apply profile** updates the current session without
+launching anything; **Save changes** persists it. **Cancel** or Esc discards the
+draft. On stock X11, finish or cancel pending IME input before switching controls.
+Run `tools/check-local-profile-editor.sh [OUT_DIR]` for the native check.
+
+To inspect a source file before conversion, open **Settings → Profiles &
+connections → Preview Tabby YAML**. Choose a file or drop it onto the preview
+panel. It never saves, applies settings or opens any of the listed connections.
+
+The `purrminal-config-import` command preserves original Tabby's SSH host,
+username and port from the profile, then its exact group, then global SSH
+defaults, in that order. It warns about other inherited SSH settings; review
+the conversion before connecting. Passwords and vault secrets are not imported. To inspect the converted TOML
+without writing to a config file, pass `-` as the output:
+
+```sh
+cargo run --locked -p purrminal-config --bin purrminal-config-import -- ./config.yaml -
+```
+If source profile IDs are repeated, import stops and identifies the two rows;
+correct the source first. It never assigns a missing ID to one already used
+by a saved profile, default connection, SSH jump, or per-profile shortcut.
+
+## Tests / 测试
+
+The quick-start test in the README checks the app, startup CLI and config
+importer. For the full suite, run `cargo test --locked --workspace`.
+Some integration tests use local services or devices (such as OpenSSH and
+pseudo-terminals), so a restricted runner may not exercise that full suite.
+
+## Native Linux verification / 原生 Linux 验收
+
+Run these commands from the repository root.
+
+Native Linux screenshots under a private Xvfb display / 无显示器截图:
+`tools/screenshot.sh [OUT_DIR]` captures the terminal split and Settings.
+Build first and install Xvfb, xauth, xdotool, x11-utils, and ImageMagick.
+Use `BIN=/path/to/purrminal` to choose a different build.
+
+`tools/check-settings.sh [OUT_DIR]` verifies saving and reloading settings in a
+real Linux window, including protection for malformed and newer configuration
+files. It needs Tesseract and Python 3.11+ in addition to the screenshot tools.
+All settings files used by the check are temporary.
+
+`tools/check-linux-pinyin.sh [OUT_DIR]` verifies real Fcitx5 Pinyin input over
+X11/XIM using two disposable local terminal panes. Install Fcitx5, its Pinyin
+addon (e.g. `fcitx5-pinyin` on Debian), CJK fonts, a UTF-8 locale, and the
+screenshot dependencies above. The check types Pinyin with X11 keyboard events,
+checks the exact UTF-8 received by each pane, and saves screenshots before and
+after committing. Escape cancels without writing. This does not test Windows or
+Wayland. On the stock X11 path, cancel or finish an unfinished composition
+before switching panes: otherwise its candidate can commit into the newly
+focused pane.
+
+An opt-in Linux X11 preview builds with small patches to GPUI 0.2.2:
+`tools/build-linux-focus-preview.sh OUT_DIR`. This resets pending composition
+when the focused control changes. Where the X11 server supports detectable
+autorepeat, holding Esc or a Settings shortcut no longer repeats the overlay
+transition or leaks those repeats into the shell. The normal build still
+uses the stock X11 autorepeat path. The tool requires Git, Bash, Python 3, curl, GNU tar, patch and the normal Rust/Linux
+build dependencies. It builds the checked-out commit in a temporary directory
+and leaves its checksum-verified binary in `OUT_DIR`.
+To require focus-switch cancellation in the native input test:
+```sh
+PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=1 BIN=OUT_DIR/purrminal \
+  tools/check-linux-pinyin.sh PROOF_DIR
+```
+The stock Linux binary still requires the workaround above. The preview only
+changes the X11 path, not Wayland or Windows.

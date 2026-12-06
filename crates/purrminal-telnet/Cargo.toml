@@ -1,0 +1,10 @@
+[package]
+name = "purrminal-telnet"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Telnet sessions for purrminal with option negotiation (NAWS, TTYPE, ECHO, SGA)"
+
+[dependencies]
+purrminal-config = { path = "../purrminal-config" }
+purrminal-session = { path = "../purrminal-session" }

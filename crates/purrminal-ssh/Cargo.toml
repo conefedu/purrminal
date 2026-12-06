@@ -1,0 +1,18 @@
+[package]
+name = "purrminal-ssh"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "SSH sessions for purrminal (russh), exposed as a PTY-like byte stream"
+
+[dependencies]
+dirs = "6"
+purrminal-config = { path = "../purrminal-config" }
+purrminal-session = { path = "../purrminal-session" }
+log = "0.4.35"
+russh = "0.63.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

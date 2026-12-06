@@ -1,0 +1,16 @@
+# Demo config used by tools/screenshot.sh
+color_scheme = "Tabby Default"
+
+[terminal]
+font = "Liberation Mono"
+font_size = 14
+
+[[profiles]]
+name = "htop"
+type = "local"
+command = "htop"
+
+[[profiles]]
+name = "localhost (ssh)"
+type = "ssh"
+host = "localhost"

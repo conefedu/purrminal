@@ -1,0 +1,8 @@
+[package]
+name = "purrminal-session"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Reader/writer/control shape shared by purrminal sessions"
+
+[dependencies]

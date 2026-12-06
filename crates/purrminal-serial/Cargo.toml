@@ -1,0 +1,17 @@
+[package]
+name = "purrminal-serial"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Serial port sessions for purrminal"
+
+[dependencies]
+purrminal-config = { path = "../purrminal-config" }
+purrminal-session = { path = "../purrminal-session" }
+# No libudev: port enumeration falls back to /dev scanning, and nothing needs
+# a system library to build.
+serialport = { version = "4.10", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

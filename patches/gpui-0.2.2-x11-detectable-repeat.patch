@@ -1,0 +1,63 @@
+--- a/src/platform/linux/x11/client.rs
++++ b/src/platform/linux/x11/client.rs
+@@ -184,6 +184,7 @@
+     xkb_context: xkbc::Context,
+     pub(crate) xcb_connection: Rc<XCBConnection>,
+     xkb_device_id: i32,
++    detectable_auto_repeat: bool,
+     client_side_decorations_supported: bool,
+     pub(crate) x_root_index: usize,
+     pub(crate) _resource_database: Database,
+@@ -369,6 +370,23 @@
+         )?;
+         assert!(xkb.supported);
+
++        // A core X11 repeat may send a fake release followed by a press in a
++        // different poll batch. Ask XKB to send only the real release instead.
++        let repeat_flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
++        let detectable_auto_repeat = xcb_connection
++            .xkb_per_client_flags(
++                xkb::ID::USE_CORE_KBD.into(),
++                repeat_flag,
++                repeat_flag,
++                0u32.into(),
++                0u32.into(),
++                0u32.into(),
++            )
++            .ok()
++            .and_then(|cookie| cookie.reply().ok())
++            .is_some_and(|reply| u32::from(reply.value) & u32::from(repeat_flag) != 0);
++        log::debug!("x11: detectable autorepeat: {detectable_auto_repeat}");
++
+         let events = xkb::EventType::STATE_NOTIFY
+             | xkb::EventType::MAP_NOTIFY
+             | xkb::EventType::NEW_KEYBOARD_NOTIFY;
+@@ -488,6 +506,7 @@
+             xkb_context,
+             xcb_connection,
+             xkb_device_id,
++            detectable_auto_repeat,
+             client_side_decorations_supported,
+             x_root_index,
+             _resource_database: resource_database,
+@@ -521,6 +540,7 @@
+         &self,
+         xcb_connection: &XCBConnection,
+     ) -> Result<(), EventHandlerError> {
++        let detectable_auto_repeat = self.0.borrow().detectable_auto_repeat;
+         loop {
+             let mut events = Vec::new();
+             let mut windows_to_refresh = HashSet::new();
+@@ -548,7 +568,11 @@
+                                     events.push(last_keymap_change_event);
+                                 }
+
+-                                last_key_release = Some(event);
++                                if detectable_auto_repeat {
++                                    events.push(event);
++                                } else {
++                                    last_key_release = Some(event);
++                                }
+                             }
+                             Event::KeyPress(key_press) => {
+                                 if let Some(last_keymap_change_event) =

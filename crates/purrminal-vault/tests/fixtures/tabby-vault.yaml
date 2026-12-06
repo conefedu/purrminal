@@ -1,0 +1,8 @@
+# Tabby config.yaml excerpt: vault encrypted by Tabby's algorithm (Node crypto),
+# passphrase "tabby-test-passphrase" (test fixture, not a real secret).
+version: 8
+vault:
+  version: 1
+  contents: A3JbM3wJHRF+LnnfG4b9J98hUrkrM6HgdG7r61AZLvIt0altH5IhbNQo9xRpQgkEBIk3vEesfMbDBEI+eURWcKjtvnKoXiU2FxUpbfQS7VCcr30Zhq+DBOBhHgc+Dvzn+dHdIrh3APDaPejXeR4wrtIK3DkxwpCTaXAfZR1OqaU9WOgTJF0liOmTEr1q9iG6BhU7dgSZwV97mCME5Kcu6//Fusn64oJUOh7BWq9ynGsyoP8jUYeULRsa7dSWtkRmEGLAlSWi/jIo2fVKHqER/xbIXNu16UDOSnSnzTOWPwE=
+  keySalt: 18d7a98f1199e6f2
+  iv: 472de4f4c987c4dcd47362a76e9d0882

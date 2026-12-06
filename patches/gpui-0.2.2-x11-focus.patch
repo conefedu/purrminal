@@ -1,0 +1,76 @@
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -550,6 +550,8 @@
+ 
+     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
+ 
++    fn cancel_composition_on_focus_change(&self) {}
++
+     #[cfg(any(test, feature = "test-support"))]
+     fn as_test(&mut self) -> Option<&mut TestWindow> {
+         None
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1388,6 +1388,9 @@
+             return;
+         }
+ 
++        if self.focus.is_some() {
++            self.platform_window.cancel_composition_on_focus_change();
++        }
+         self.focus = Some(handle.id);
+         self.clear_pending_keystrokes();
+         self.refresh();
+@@ -1399,6 +1402,9 @@
+             return;
+         }
+ 
++        if self.focus.is_some() {
++            self.platform_window.cancel_composition_on_focus_change();
++        }
+         self.focus = None;
+         self.refresh();
+     }
+--- a/src/platform/linux/x11/window.rs
++++ b/src/platform/linux/x11/window.rs
+@@ -1657,6 +1657,11 @@
+         }
+     }
+ 
++    fn cancel_composition_on_focus_change(&self) {
++        let client = self.0.state.borrow().client.clone();
++        client.cancel_composition_on_focus_change(self.0.x_window);
++    }
++
+     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+         let mut state = self.0.state.borrow_mut();
+         let client = state.client.clone();
+--- a/src/platform/linux/x11/client.rs
++++ b/src/platform/linux/x11/client.rs
+@@ -226,6 +226,26 @@
+         self.0.upgrade().map(X11Client)
+     }
+ 
++    pub fn cancel_composition_on_focus_change(&self, x_window: u32) {
++        let Some(client) = self.get_client() else {
++            return;
++        };
++        let mut state = client.0.borrow_mut();
++        if state.keyboard_focused_window != Some(x_window) {
++            return;
++        }
++        if let Some(compose_state) = state.compose_state.as_mut() {
++            compose_state.reset();
++        }
++        state.pre_edit_text.take();
++        let xim_connected = state.xim_handler.as_ref().is_some_and(|h| h.connected);
++        drop(state);
++        if xim_connected {
++            // An off-the-spot server can retain preedit even when `composing` is false.
++            client.reset_ime();
++        }
++    }
++
+     pub fn drop_window(&self, x_window: u32) {
+         let Some(client) = self.get_client() else {
+             return;
