@@ -1,86 +1,48 @@
-//! Local visual tokens for the remote workflow views.
-//!
-//! Role names mirror the shared design system being built on lane/design
-//! (`design::tokens::Colors`), so switching to `crate::design::tk()` is a
-//! one-line change once it lands on main. The look: graphite instrument
-//! panels, hairline rules, one cool accent, a warm signal color for live
-//! data, small-caps data labels and chamfered "plate" corners.
+//! Remote-workflow view helpers on top of the shared design system
+//! (`crate::design`). Colors, fonts, chamfers, buttons, keycaps, toasts and
+//! input frames all come from `design::components`; this module only adds the
+//! small composites the connection views repeat (readouts, kind colors,
+//! LED meters sized to a column).
 
 use gpui::*;
 
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // full role set, matching the design system
-pub struct Colors {
-    pub canvas: u32,
-    pub chrome: u32,
-    pub surface: u32,
-    pub raised: u32,
-    pub sunken: u32,
-    pub hover: u32,
-    pub line: u32,
-    pub line_strong: u32,
-    pub text: u32,
-    pub text_muted: u32,
-    pub text_faint: u32,
-    pub accent: u32,
-    pub accent_wash: u32,
-    pub on_accent: u32,
-    pub signal: u32,
-    pub success: u32,
-    pub warning: u32,
-    pub danger: u32,
-    pub scrim: u32,
-}
+pub use crate::design::components::{self as dc, ButtonKind, Tone};
+pub use crate::design::tokens::{cut, elevation, mix, Colors, Cuts};
 
-pub const GRAPHITE: Colors = Colors {
-    canvas: 0x0b0e11,
-    chrome: 0x0f1317,
-    surface: 0x13181d,
-    raised: 0x192027,
-    sunken: 0x0a0d10,
-    hover: 0x1e262e,
-    line: 0x232c35,
-    line_strong: 0x34414d,
-    text: 0xd9e1e8,
-    text_muted: 0x8d9aa6,
-    text_faint: 0x56636f,
-    accent: 0x5ee0c8,
-    accent_wash: 0x12302c,
-    on_accent: 0x04130f,
-    signal: 0xffb547,
-    success: 0x7bd88f,
-    warning: 0xffcf5c,
-    danger: 0xff6b6b,
-    scrim: 0x05070a,
-};
-
+/// Theme-aware color roles (follows the user's UI theme).
 pub fn tk() -> &'static Colors {
-    &GRAPHITE
+    &crate::design::tk().c
 }
 
-pub const MONO: &str = "JetBrains Mono";
-pub const UI: &str = "Noto Sans CJK SC";
+pub const MONO: &str = crate::design::tokens::typ::MONO_FONT;
+pub const UI: &str = crate::design::tokens::typ::UI_FONT;
 
 pub fn hx(c: u32) -> Hsla {
-    rgb(c).into()
+    dc::hx(c)
 }
 
 pub fn hxa(c: u32, a: f32) -> Hsla {
-    let mut h: Hsla = rgb(c).into();
-    h.a = a;
-    h
+    dc::hx_a(c, a)
 }
 
-/// Upper-cased, letter-spaced data label.
+/// Upper-cased data label (design-system caps).
 pub fn caps(s: &str) -> SharedString {
-    let mut out = String::with_capacity(s.len() * 2);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && c != ' ' {
-            out.push('\u{2009}');
-        }
-        out.extend(c.to_uppercase());
-    }
-    out.into()
+    dc::caps(s)
+}
+
+/// Color behind the hub's modal plates: the scrim laid over the canvas.
+pub fn scrim_backdrop() -> u32 {
+    mix(tk().canvas, tk().scrim, 0.82)
+}
+
+/// A design-system cut-corner plate.
+pub fn plate(cuts: f32, fill: u32, backdrop: u32, elev: crate::design::tokens::Elevation) -> dc::Panel {
+    dc::panel(Cuts::diagonal(cuts), fill, backdrop, elev)
+}
+
+/// Chamfered design-system button.
+pub fn button(id: impl Into<ElementId>, text: &str, kind: ButtonKind, backdrop: u32) -> dc::Button {
+    dc::button(id, text.to_string(), kind).on(backdrop)
 }
 
 /// Tiny caps label (`LINK`, `LATENCY`).
@@ -98,30 +60,9 @@ pub fn readout(key: &str, value: impl Into<SharedString>, tone: u32) -> Div {
         .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tone)).child(value.into()))
 }
 
-/// Four L-shaped corner ticks, absolutely positioned inside a `relative()` parent.
+/// Corner registration brackets (design system), inside a `relative()` parent.
 pub fn brackets(color: u32, arm: f32) -> impl IntoElement {
-    let c = hx(color);
-    let w = px(1.);
-    let a = px(arm);
-    let tick = move || div().absolute().border_color(c);
-    div()
-        .absolute()
-        .inset_0()
-        .child(tick().top_0().left_0().w(a).h(a).border_t(w).border_l(w))
-        .child(tick().top_0().right_0().w(a).h(a).border_t(w).border_r(w))
-        .child(tick().bottom_0().left_0().w(a).h(a).border_b(w).border_l(w))
-        .child(tick().bottom_0().right_0().w(a).h(a).border_b(w).border_r(w))
-}
-
-/// A 45° chamfer cut into the top-left corner: a stair of 1px rows in the
-/// backdrop color with a hairline along the diagonal. Place inside a
-/// `relative()` parent.
-pub fn notch(backdrop: u32, size: f32) -> impl IntoElement {
-    let n = size.max(2.) as usize;
-    div().absolute().top_0().left_0().flex().flex_col().children((0..n).map(move |i| {
-        let w = (n - i) as f32;
-        div().h(px(1.)).w(px(w)).flex().child(div().h_full().flex_1().bg(hx(backdrop))).child(div().h_full().w(px(1.)).bg(hx(tk().line_strong)))
-    }))
+    dc::brackets(color, arm, 1.)
 }
 
 /// Segmented meter (LED bar). `fraction` 0..=1.
@@ -148,21 +89,9 @@ pub fn badge(text: &str, color: u32) -> Div {
         .child(caps(text))
 }
 
-/// A keycap hint (`↵`, `Esc`, `Ctrl+N`).
+/// Keycap (design system).
 pub fn kbd(key: &str) -> Div {
-    div()
-        .px(px(4.))
-        .min_w(px(16.))
-        .flex()
-        .justify_center()
-        .border_1()
-        .border_color(hx(tk().line_strong))
-        .border_b_2()
-        .bg(hx(tk().raised))
-        .text_color(hx(tk().text_muted))
-        .font_family(MONO)
-        .text_size(px(10.))
-        .child(key.to_string())
+    dc::kbd(key.to_string())
 }
 
 /// A row of keyboard hints for the footer.
@@ -176,7 +105,7 @@ pub fn kind_color(kind: purrminal_remote::catalog::Kind) -> u32 {
     match kind {
         Kind::Ssh => tk().accent,
         Kind::Serial => tk().signal,
-        Kind::Telnet => 0x9fa8ff,
+        Kind::Telnet => tk().info,
     }
 }
 
@@ -203,6 +132,6 @@ mod tests {
         assert_eq!(parse_color("#ff8800"), Some(0xff8800));
         assert_eq!(parse_color("#f80"), Some(0xff8800));
         assert_eq!(parse_color("red"), None);
-        assert_eq!(caps("ab").to_string(), "A\u{2009}B");
+        assert_eq!(caps("ab").to_string(), "AB");
     }
 }

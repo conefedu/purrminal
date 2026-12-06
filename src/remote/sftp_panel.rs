@@ -107,7 +107,9 @@ impl SftpPanel {
                 Msg::Opened(Ok((s, home))) => {
                     self.sftp = Some(s);
                     self.home = Some(home.clone());
-                    self.navigate(&home, cx);
+                    // Start where the shell already is, when the title says.
+                    let start = if self.follow { cwd_from_title(&self.title, Some(home.as_str())) } else { None };
+                    self.navigate(&start.unwrap_or(home), cx);
                 }
                 Msg::Opened(Err(e)) => {
                     self.loading = false;
@@ -479,8 +481,9 @@ impl Render for SftpPanel {
                     .font_family(MONO)
                     .text_size(px(10.))
                     .text_color(hx(t.text_faint))
-                    .child(format!("{} items", vis.len()))
-                    .when(hidden > 0, |d| d.child(format!("+{hidden} hidden")))
+                    .child(dc::status_segment("Items", format!("{:02}", vis.len()), None))
+                    .when(hidden > 0, |d| d.child(dc::status_segment("Hidden", format!("{hidden:02}"), None)))
+                    .when(self.follow, |d| d.child(dc::status_segment("Follow", "cwd", Some(Tone::Accent))))
                     .child(div().flex_1())
                     .child(caps("drop files to upload")),
             )

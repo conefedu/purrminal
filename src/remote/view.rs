@@ -24,36 +24,21 @@ fn caret() -> impl IntoElement {
         .with_animation("caret", Animation::new(Duration::from_millis(1000)).repeat(), |el, t| el.opacity(if t < 0.55 { 1. } else { 0.15 }))
 }
 
-/// A sunken input well with a caps label notch and caret.
+/// Design-system input frame with a caps label, placeholder and caret.
 fn input_well(id: &'static str, glyph: &str, text: &str, placeholder: &str, focused: bool, invalid: bool) -> Stateful<Div> {
     let t = tk();
-    let border = if invalid { t.danger } else if focused { t.accent } else { t.line };
-    div()
-        .id(id)
-        .relative()
+    let content = div()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .h(px(34.))
-        .px(px(10.))
-        .bg(hx(t.sunken))
-        .border_1()
-        .border_color(hx(border))
-        .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(if focused { t.accent } else { t.text_faint })).child(glyph.to_string()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .font_family(MONO)
-                .text_size(px(13.))
-                .when(text.is_empty(), |d| d.child(div().text_color(hx(t.text_faint)).child(placeholder.to_string())))
-                .when(!text.is_empty(), |d| d.child(div().text_color(hx(t.text)).child(text.to_string())))
-                .when(focused, |d| d.child(caret())),
-        )
-        .when(focused, |d| d.child(brackets(t.accent, 5.)))
+        .gap(px(1.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family(MONO)
+        .text_size(px(13.))
+        .when(text.is_empty(), |d| d.child(div().text_color(hx(t.text_faint)).child(placeholder.to_string())))
+        .when(!text.is_empty(), |d| d.child(div().text_color(hx(t.text)).child(text.to_string())))
+        .when(focused, |d| d.child(caret()));
+    dc::input_frame(id, glyph, content, focused, invalid).h(px(34.))
 }
 
 fn highlighted(name: &str, hl: &[usize], base: u32) -> Div {
@@ -543,16 +528,11 @@ impl RemoteHub {
             .gap(px(14.))
             .p(px(18.))
             .child(
-                div()
-                    .relative()
+                plate(cut::MD, t.raised, t.surface, elevation::RAISED)
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .p(px(14.))
-                    .bg(hx(t.raised))
-                    .border_1()
-                    .border_color(hx(t.line))
-                    .child(notch(t.surface, 12.))
                     .child(div().flex().items_center().gap(px(8.)).child(badge(e.kind.label(), kc)).when(e.favorite, |d| d.child(badge("pinned", t.signal))).child(div().flex_1()).child(label(&e.id)))
                     .child(div().text_size(px(20.)).text_color(hx(t.text)).child(e.name.clone()))
                     .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kc)).child(e.target()))
@@ -879,7 +859,7 @@ impl RemoteHub {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(input_well("secret", if is_pw { "⚿" } else { "⌘" }, &card.secret.masked(), if is_pw { "Password" } else { "Passphrase" }, true, error.is_some()))
+                    .child(input_well("secret", if is_pw { "Pass" } else { "Key" }, &card.secret.masked(), if is_pw { "Password" } else { "Passphrase" }, true, error.is_some()))
                     .child(
                         div()
                             .flex()
@@ -983,18 +963,13 @@ impl RemoteHub {
             .items_center()
             .justify_center()
             .child(
-                div()
-                    .relative()
+                plate(cut::LG, t.surface, scrim_backdrop(), elevation::MODAL)
                     .w(px(640.))
                     .flex()
                     .flex_col()
                     .gap(px(18.))
                     .p(px(26.))
-                    .bg(hx(t.surface))
-                    .border_1()
-                    .border_color(hx(t.line_strong))
-                    .child(notch(t.canvas, 18.))
-                    .child(brackets(tone, 10.))
+                    .child(div().absolute().top(px(-6.)).left(px(-6.)).right(px(-6.)).bottom(px(-6.)).child(brackets(tone, 12.)))
                     .child(
                         div()
                             .flex()
@@ -1021,22 +996,13 @@ impl RemoteHub {
     }
 
     fn action_button(&self, id: &'static str, text: &str, key: &str, primary: bool, on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
-        let t = tk();
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(14.))
-            .h(px(32.))
-            .when(primary, |d| d.bg(hx(t.accent)).text_color(hx(t.on_accent)))
-            .when(!primary, |d| d.border_1().border_color(hx(t.line_strong)).text_color(hx(t.text_muted)).hover(|d| d.border_color(hx(t.accent))))
-            .font_family(MONO)
-            .text_size(px(11.))
-            .cursor_pointer()
-            .child(caps(text))
-            .child(div().opacity(0.7).child(key.to_string()))
-            .on_click(on)
+        self.action_button_on(id, text, key, if primary { ButtonKind::Primary } else { ButtonKind::Secondary }, tk().surface, on)
+    }
+
+    fn action_button_on(&self, id: &'static str, text: &str, key: &str, kind: ButtonKind, backdrop: u32, on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+        let b = button(id, text, kind, backdrop);
+        let b = if key.is_empty() { b } else { b.shortcut(key.to_string()) };
+        b.build().on_click(on)
     }
 
     // ---------------------------------------------------------------- editor
@@ -1202,16 +1168,11 @@ impl RemoteHub {
                             .child(label("Preview"))
                             .when_some(entry, |d, e| {
                                 d.child(
-                                    div()
-                                        .relative()
+                                    plate(cut::MD, t.raised, t.surface, elevation::RAISED)
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.))
                                         .p(px(14.))
-                                        .bg(hx(t.raised))
-                                        .border_1()
-                                        .border_color(hx(t.line))
-                                        .child(notch(t.surface, 12.))
                                         .child(div().flex().gap(px(6.)).child(badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(badge("pinned", t.signal))).children(e.tags.iter().map(|tg| badge(&format!("#{tg}"), t.text_muted))))
                                         .child(div().text_size(px(18.)).text_color(hx(t.text)).child(if e.name.is_empty() { "Untitled".to_string() } else { e.name.clone() }))
                                         .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target()))
@@ -1268,16 +1229,13 @@ impl RemoteHub {
                 _ => continue,
             };
             cards.push(
-                div()
-                    .relative()
+                plate(cut::MD, t.surface, t.canvas, elevation::OVERLAY)
                     .w(px(330.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .p(px(12.))
-                    .bg(hx(t.surface))
-                    .border_1()
-                    .border_color(hxa(tone, 0.6))
+                    .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(hx(tone)))
                     .child(brackets(tone, 6.))
                     .child(div().flex().items_center().gap(px(8.)).child(div().w(px(6.)).h(px(6.)).bg(hx(tone))).child(div().font_family(MONO).text_size(px(11.)).text_color(hx(tone)).child(caps(&title))))
                     .child(div().text_size(px(13.)).text_color(hx(t.text)).child(l.profile.name.clone()))
@@ -1287,14 +1245,16 @@ impl RemoteHub {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(self.action_button(if pane % 2 == 0 { "rc-now-a" } else { "rc-now-b" }, "Retry now", "", true, cx.listener(move |this, _, _, cx| this.reconnect_now(pane, cx))))
-                            .child(self.action_button(if pane % 2 == 0 { "rc-stop-a" } else { "rc-stop-b" }, "Stop", "", false, cx.listener(move |this, _, _, cx| this.stop_reconnect(pane, cx)))),
+                            .child(self.action_button_on(if pane % 2 == 0 { "rc-now-a" } else { "rc-now-b" }, "Retry now", "", ButtonKind::Primary, t.surface, cx.listener(move |this, _, _, cx| this.reconnect_now(pane, cx))))
+                            .child(self.action_button_on(if pane % 2 == 0 { "rc-stop-a" } else { "rc-stop-b" }, "Stop", "", ButtonKind::Ghost, t.surface, cx.listener(move |this, _, _, cx| this.stop_reconnect(pane, cx)))),
                     )
                     .into_any_element(),
             );
         }
         if let Some((m, _)) = &self.toast {
-            cards.push(div().px(px(12.)).py(px(8.)).bg(hx(t.raised)).border_1().border_color(hx(t.line_strong)).font_family(MONO).text_size(px(11.)).text_color(hx(t.signal)).child(m.clone()).into_any_element());
+            let tone = if m.contains("fail") || m.contains("error") { Tone::Danger } else if m.contains("reconnected") || m.contains("saved") { Tone::Success } else { Tone::Info };
+            let (title, body) = m.split_once(" · ").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (m.clone(), String::new()));
+            cards.push(dc::toast(ElementId::Name(format!("remote-toast-{}", m.len()).into()), tone, title, body, Duration::from_secs(4)).into_any_element());
         }
         if cards.is_empty() {
             return None;
@@ -1342,20 +1302,15 @@ impl Render for RemoteHub {
             .text_color(hx(t.text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(if connect {
-                div().size_full().child(content)
+                div().size_full().child(content).into_any_element()
             } else {
-                div()
-                    .relative()
+                plate(cut::XL, t.surface, scrim_backdrop(), elevation::MODAL)
                     .w(relative(0.92))
                     .max_w(px(1080.))
                     .h(relative(0.9))
                     .max_h(px(720.))
-                    .bg(hx(t.surface))
-                    .border_1()
-                    .border_color(hx(t.line_strong))
-                    .shadow_lg()
-                    .child(notch(t.scrim, 16.))
                     .child(content)
+                    .into_any_element()
             })
             .when_some(self.render_alerts(cx), |d, a| d.child(a))
             .into_any_element()

@@ -218,8 +218,11 @@ key Return;                                shot 06-connected 2.0
 typ "cd $tmp/remote/deploy && printf '\\033]0;$me@box: %s\\007' \"\$PWD\" && ls -la"; key Return
 sleep 0.8
 key ctrl+shift+b;                          shot 07-sftp 1.8
-key Down; key Down; key Return; sleep 0.5; key Down; key Down; key Return
-sleep 0.4; key BackSpace; sleep 0.6; key Down; key Down; key Down; key Return
+key Down; key Down; key Return; sleep 0.6   # releases/
+key Down; key Return; sleep 0.6              # 2026.12.06/
+key Down; key Return; sleep 0.1              # download app.tar.zst (48 MiB)
+key BackSpace; sleep 0.4; key BackSpace; sleep 0.6
+key Down; key Down; key Down; key Return     # download backup-2026-11.sql.gz
 shot 08-sftp-transfers 0.3
 shot 09-sftp-transfers-done 2.5
 key Escape
@@ -244,7 +247,7 @@ key Escape; sleep 0.3; key Escape; sleep 0.3; key Escape
 key ctrl+shift+o;                          shot 17-manager-recents 1.0
 key Escape; sleep 0.3
 # Take the server down: live links drop, reconnect attempts fail with backoff.
-kill "$sshd_pid"; pkill -f "$d/sshd_config" || true; wait "$sshd_pid" 2>/dev/null || true
+pkill -P "$sshd_pid" || true; kill "$sshd_pid"; wait "$sshd_pid" 2>/dev/null || true
 shot 18-reconnecting 2.5
 shot 19-reconnect-backoff 3.0
 /usr/sbin/sshd -D -e -f "$d/sshd_config" 2>> "$out/sshd.log" &
