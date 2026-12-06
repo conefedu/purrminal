@@ -5102,8 +5102,10 @@ dependencies = [
  "portable-pty",
  "purrminal-config",
  "purrminal-keymap",
+ "purrminal-remote",
  "purrminal-serial",
  "purrminal-session",
+ "purrminal-sftp",
  "purrminal-ssh",
  "purrminal-telnet",
  "purrminal-themes",
@@ -5130,6 +5132,18 @@ dependencies = [
 [[package]]
 name = "purrminal-keymap"
 version = "0.1.0"
+
+[[package]]
+name = "purrminal-remote"
+version = "0.1.0"
+dependencies = [
+ "purrminal-config",
+ "purrminal-sftp",
+ "purrminal-ssh",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
 
 [[package]]
 name = "purrminal-serial"
