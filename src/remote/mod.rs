@@ -194,9 +194,9 @@ impl RemoteHub {
         if !matches!(self.mode, Mode::Connect(_)) {
             self.mode = Mode::Browse;
         }
-        if let Some(q) = query {
-            self.query = TextField::new(q);
-        }
+        // A fresh open starts from an empty filter so stale searches never
+        // hide profiles; callers can still seed one (e.g. `type:ssh`).
+        self.query = TextField::new(query.unwrap_or(""));
         self.pane = Pane::Search;
         self.catalog = Catalog::new(&self.config);
         self.refresh_rows();

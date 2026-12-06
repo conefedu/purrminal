@@ -287,7 +287,7 @@ impl Focusable for SftpPanel {
 impl Render for SftpPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tk();
-        let crumbs = breadcrumbs(&self.cwd, 6, self.home.as_deref());
+        let crumbs = breadcrumbs(&self.cwd, 4, self.home.as_deref());
         let vis: Vec<(usize, Entry)> = self.visible().into_iter().map(|(i, e)| (i, e.clone())).collect();
         let hidden = self.entries.len() - vis.len();
         let active = self.queue.active();
@@ -369,6 +369,7 @@ impl Render for SftpPanel {
             .w(px(320.))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .bg(hx(t.surface))
             .border_l_1()
             .border_color(hx(t.line_strong))
@@ -390,7 +391,7 @@ impl Render for SftpPanel {
                     .border_color(hx(t.line))
                     .child(div().w(px(6.)).h(px(6.)).bg(hx(if self.sftp.is_some() { t.accent } else { t.signal })))
                     .child(div().font_family(MONO).text_size(px(11.)).child(caps("SFTP")))
-                    .child(div().flex_1().min_w_0().overflow_hidden().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_faint)).child(self.title.clone()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(10.)).text_color(hx(t.text_faint)).child(self.title.split(':').next().unwrap_or_default().trim().to_string()))
                     .child(
                         div()
                             .id("sftp-follow")
@@ -414,7 +415,8 @@ impl Render for SftpPanel {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .items_center()
                     .gap(px(2.))
                     .px(px(10.))

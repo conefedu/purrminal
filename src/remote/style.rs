@@ -196,7 +196,7 @@ pub fn parse_color(s: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{caps, parse_color};
 
     #[test]
     fn colors_and_caps() {

@@ -544,6 +544,8 @@ impl Workspace {
                 cx.notify();
             }
         });
+        let handle = panel.read(cx).focus_handle(cx);
+        window.focus(&handle);
         self.sftp = Some(panel);
         self._sftp_events = Some(sub);
         cx.notify();
@@ -2524,8 +2526,8 @@ mod keymap_tests {
     #[test]
     fn unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone() {
         let mut config = Config::default();
-        config.hotkeys.insert("open-sftp".into(), chord(&["a", "b"]));
-        config.hotkeys.insert("open-sftp.profile".into(), chord(&["F8", "F9"]));
+        config.hotkeys.insert("restart-ssh-session".into(), chord(&["a", "b"]));
+        config.hotkeys.insert("restart-ssh-session.profile".into(), chord(&["F8", "F9"]));
         config.hotkeys.insert("aaa.unavailable".into(), chord(&["F10"]));
         config.hotkeys.insert("new-tab".into(), chord(&["F8"]));
         config.hotkeys.insert("split-right".into(), chord(&["F10"]));
