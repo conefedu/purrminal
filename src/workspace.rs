@@ -170,6 +170,8 @@ pub struct Workspace {
     /// Normal window or the dropdown (Quake) window.
     flavor: Flavor,
     _window_activation: Subscription,
+    /// Moving or resizing the window re-saves the session (debounced).
+    _window_bounds: Subscription,
     /// Connection manager / connect flow / reconnect watch (lane/ssh-ux).
     remote: Entity<RemoteHub>,
     sftp: Option<Entity<SftpPanel>>,
@@ -215,6 +217,7 @@ impl Workspace {
             }
             ws.queue_protocol_focus_sync(window, cx);
         });
+        let window_bounds = cx.observe_window_bounds(window, |ws, _window, cx| ws.schedule_session_save(cx));
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
         let remote = cx.new(|cx| RemoteHub::new(config.clone(), config_file.clone(), vault.clone(), cx));
         let remote_events = cx.subscribe_in(&remote, window, Self::on_remote_event);
@@ -287,6 +290,7 @@ impl Workspace {
             ix,
             flavor,
             _window_activation: window_activation,
+            _window_bounds: window_bounds,
             remote,
             sftp: None,
             _remote_events: remote_events,
@@ -302,37 +306,9 @@ impl Workspace {
         ws
     }
 
-    /// Tabby's platform defaults + user overrides, plus a few extra scroll keys
-    /// (`Shift-PageUp/PageDown`) unless the user rebinds those actions.
+    /// What the app really listens to; see [`crate::actions::effective_keymap`].
     fn keymap_for(config: &Config) -> purrminal_keymap::Keymap {
-        let mut km = config.keymap(Platform::current());
-        for (action, key) in [
-            ("scroll-page-up", "Shift-PageUp"),
-            ("scroll-page-down", "Shift-PageDown"),
-            ("open-sftp", "Ctrl-Shift-B"),
-        ] {
-            if !config.hotkeys.contains_key(action) {
-                if let Ok(seq) = purrminal_keymap::KeySequence::parse(key) {
-                    km.bind(action, seq);
-                }
-            }
-        }
-        for (action, keys) in crate::actions::EXTENSION_DEFAULTS {
-            if !config.hotkeys.contains_key(*action) {
-                for key in *keys {
-                    if let Ok(seq) = purrminal_keymap::KeySequence::parse(key) {
-                        km.bind(action, seq);
-                    }
-                }
-            }
-        }
-        // Imported bindings stay in Config, but an action we cannot run must
-        // not reserve a chord prefix or win a duplicate match over a live one.
-        km.bindings.retain(|id, _| {
-            Action::from_id(id)
-                .is_some_and(|action| action != Action::Settings || cfg!(feature = "settings-ui"))
-        });
-        km
+        crate::actions::effective_keymap(config)
     }
 
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
@@ -344,7 +320,20 @@ impl Workspace {
             self.bell_context_since = Instant::now();
         }
         self.copy_drag.set_preference(config.terminal.copy_on_select);
-        self.ix.motion = crate::motion::Motion::new(config.appearance.reduced_motion);
+        if config.appearance.quake_hotkey != self.config.appearance.quake_hotkey && self.flavor == Flavor::Normal {
+            // Rebind the global grab live (outside this update: it touches the Hub).
+            let hotkey = config.appearance.quake_hotkey.clone();
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let live = workspace_windows::set_quake_hotkey(cx, hotkey.as_deref());
+                if hotkey.is_some() && !live {
+                    let _ = weak.update(cx, |ws, cx| {
+                        ws.toast(ws.tr("Dropdown hotkey unavailable").to_string(), Some(ws.tr("Another program may hold it, or this display cannot grab keys.").to_string()), ToastTone::Warning, cx);
+                    });
+                }
+            });
+        }
+        self.ix.motion = crate::motion::Motion::new(crate::motion::reduced(&config));
         self.matcher.set_keymap(Self::keymap_for(&config));
         let configured_font = config.appearance.effective_font_size();
         // Keep temporary keyboard zoom for an unrelated settings edit.
@@ -1585,6 +1574,19 @@ impl Workspace {
             }
             view.update(cx, |editor, cx| editor.on_record_key(ev, cx));
             return;
+        }
+        #[cfg(feature = "settings-ui")]
+        if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).search_has_focus(window)).cloned() {
+            // Typing in the keybinding search box: text keys stay here, but
+            // shortcuts and Tab/Enter fall through to the normal handling.
+            let taken = view.update(cx, |editor, cx| editor.on_search_key(ev, window, cx));
+            if taken {
+                self.matcher.reset();
+                if !ev.is_held && key == "escape" {
+                    self.overlay_transition_keys.insert(key);
+                }
+                return;
+            }
         }
         #[cfg(feature = "settings-ui")]
         if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).editing_local_profile()).cloned() {

@@ -149,10 +149,17 @@ type MouseCell = (usize, usize);
 impl Metrics {
     /// Coordinates are one-based cells on the live viewport, not scrollback points.
     fn report_cell(self, pos: Point<Pixels>, size: GridSize) -> Option<MouseCell> {
+        self.glided_cell(pos, size, 0.0)
+    }
+
+    /// Like [`Self::report_cell`] while the grid is painted `shift` lines
+    /// lower than its resting place (smooth-scroll glide): the pointer is
+    /// over the cell that is drawn there, not the one at rest.
+    fn glided_cell(self, pos: Point<Pixels>, size: GridSize, shift: f32) -> Option<MouseCell> {
         let x = f32::from(pos.x - self.bounds.origin.x);
-        let y = f32::from(pos.y - self.bounds.origin.y);
+        let y = f32::from(pos.y - self.bounds.origin.y) - shift * self.line_h;
         if !(x >= 0.0 && x < f32::from(self.bounds.size.width)
-            && y >= 0.0 && y < f32::from(self.bounds.size.height)
+            && y >= 0.0 && y < f32::from(self.bounds.size.height) - shift.max(0.0) * self.line_h
             && self.cell_w.is_finite() && self.cell_w > 0.0
             && self.line_h.is_finite() && self.line_h > 0.0)
         {
@@ -269,6 +276,7 @@ pub struct TerminalView {
     cursor_blink: bool,
     cursor_motion: purrminal_config::CursorMotion,
     reduced_motion: bool,
+    smooth_scroll: bool,
     smooth: crate::smooth_scroll::SmoothScroll,
     _events: Task<()>,
 }
@@ -381,7 +389,8 @@ impl TerminalView {
             cursor_last: None,
             cursor_blink: config.appearance.cursor_blink,
             cursor_motion: config.appearance.cursor_motion,
-            reduced_motion: config.appearance.reduced_motion,
+            reduced_motion: crate::motion::reduced(config),
+            smooth_scroll: config.appearance.smooth_scroll,
             smooth: Default::default(),
             _events: task,
         }
@@ -453,7 +462,8 @@ impl TerminalView {
         self.font_family = config.appearance.font.clone().into();
         self.cursor_blink = config.appearance.cursor_blink;
         self.cursor_motion = config.appearance.cursor_motion;
-        self.reduced_motion = config.appearance.reduced_motion;
+        self.reduced_motion = crate::motion::reduced(config);
+        self.smooth_scroll = config.appearance.smooth_scroll;
         self.blink_task = None;
         if !self.exited {
             self.session.term.lock().unwrap().set_default_cursor_shape(preferred_cursor_shape(config));
@@ -702,7 +712,8 @@ impl TerminalView {
         let m = self.metrics.get();
         let size = self.session.size();
         let x = f32::from(pos.x - m.bounds.origin.x).max(0.0);
-        let y = f32::from(pos.y - m.bounds.origin.y).max(0.0);
+        // Content is painted `shift` lines off its resting row while gliding.
+        let y = (f32::from(pos.y - m.bounds.origin.y) - self.smooth.shift() * m.line_h).max(0.0);
         let cw = m.cell_w.max(1.0);
         let col = ((x / cw) as usize).min(size.cols.saturating_sub(1));
         let row = ((y / m.line_h.max(1.0)) as usize).min(size.rows.saturating_sub(1));
@@ -815,7 +826,7 @@ impl TerminalView {
     }
 
     fn link_under(&self, pos: Point<Pixels>) -> Option<HoverLink> {
-        let cell = self.metrics.get().report_cell(pos, self.session.size())?;
+        let cell = self.metrics.get().glided_cell(pos, self.session.size(), self.smooth.shift())?;
         let term = self.session.term.lock().unwrap();
         link_at(&term, cell.1.checked_sub(1)?, cell.0.checked_sub(1)?)
     }
@@ -944,7 +955,7 @@ impl TerminalView {
 
     /// Smooth scrolling follows the reduced-motion switch.
     fn smooth_enabled(&self) -> bool {
-        !self.reduced_motion
+        !self.reduced_motion && self.smooth_scroll
     }
 
     /// Advance the scroll glide/coast one frame; returns the visual offset
@@ -1085,6 +1096,26 @@ mod wheel_route_tests {
 mod mouse_report_tests {
     use super::{GridSize, Metrics, sgr_button, sgr_click};
     use gpui::{Bounds, Modifiers, MouseButton, point, px, size};
+
+    #[test]
+    fn a_gliding_grid_maps_the_pointer_to_the_row_drawn_under_it() {
+        let metrics = Metrics {
+            bounds: Bounds::new(point(px(10.), px(20.)), size(px(200.), px(100.))),
+            cell_w: 10.0, line_h: 20.0,
+        };
+        let grid = GridSize { cols: 20, rows: 5 };
+        let at = |y| metrics.glided_cell(point(px(15.), px(y)), grid, -1.5);
+        // Resting: y=20+25 is row 1 (0-based). Shifted up 1.5 lines it is row 2.
+        assert_eq!(metrics.report_cell(point(px(15.), px(45.)), grid), Some((1, 2)));
+        assert_eq!(at(45.), Some((1, 3)));
+        // Shifted down 0.5 line: the top half-line is empty margin, below it row 0.
+        let down = |y| metrics.glided_cell(point(px(15.), px(y)), grid, 0.5);
+        assert_eq!(down(25.), None);
+        assert_eq!(down(35.), Some((1, 1)));
+        assert_eq!(down(35. + 20.), Some((1, 2)));
+        // The strip freed at the bottom is margin too.
+        assert_eq!(down(20. + 99.), Some((1, 5)));
+    }
 
     #[test]
     fn mouse_cells_are_one_based_and_ignore_padding() {
@@ -1422,7 +1453,7 @@ impl Render for TerminalView {
                         );
                         if let Some((link, armed)) = &hover {
                             let o = point(bounds.origin.x + px(link.start as f32 * cell_w),
-                                bounds.origin.y + px((link.row + 1) as f32 * line_h - 2.));
+                                bounds.origin.y + px((link.row as f32 + 1.0 + scroll_shift) * line_h - 2.));
                             let w = px((link.end - link.start) as f32 * cell_w);
                             let mut c = hsla(link_color);
                             c.a = if *armed { 0.95 } else { 0.45 };

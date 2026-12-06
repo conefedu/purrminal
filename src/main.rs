@@ -97,7 +97,12 @@ fn main() {
         if let Some((file, note)) = restore.clone() {
             for (i, w) in file.windows.into_iter().enumerate() {
                 let note = (i == 0).then_some(note);
-                opened |= windows::open_window(cx, args.clone(), Seed::Restore(w, note), Flavor::Normal, None).is_some();
+                // Where the window was last time (clamped onto the current displays).
+                let bounds = w.geometry.and_then(|g| g.sane()).map(|g| {
+                    let b = gpui::Bounds::new(gpui::point(gpui::px(g.x), gpui::px(g.y)), gpui::size(gpui::px(g.w), gpui::px(g.h)));
+                    if g.maximized { gpui::WindowBounds::Maximized(b) } else { gpui::WindowBounds::Windowed(b) }
+                });
+                opened |= windows::open_window(cx, args.clone(), Seed::Restore(w, note), Flavor::Normal, bounds).is_some();
             }
         }
         if !opened {

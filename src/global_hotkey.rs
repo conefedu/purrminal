@@ -46,19 +46,49 @@ pub fn parse(hotkey: &str) -> Option<(u32, u16)> {
     Some((sym, modmask(&ks)))
 }
 
-/// Start the grab. Returns a receiver that yields once per hotkey press, or
-/// `None` without an X display or when the key cannot be grabbed.
+/// A global grab can only safely take function keys or a chord with a
+/// modifier: grabbing a bare letter would stop it from being typed anywhere.
+pub fn is_safe(hotkey: &str) -> bool {
+    let Ok(ks) = Keystroke::parse(hotkey) else { return false };
+    let Some(key) = ks.key.as_ref() else { return false };
+    keysym(key).is_some() && (matches!(key, Key::F(_)) || modmask(&ks) & !1 != 0)
+}
+
+/// A live grab. Dropping it releases the key (the listener thread notices
+/// within ~50 ms and ungrabs), so the hotkey can be rebound at runtime.
+pub struct Grab {
+    pub events: flume::Receiver<()>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Grab {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Start the grab. `None` without an X display or when the key cannot be grabbed.
 #[cfg(target_os = "linux")]
-pub fn spawn(hotkey: &str) -> Option<flume::Receiver<()>> {
+pub fn spawn(hotkey: &str) -> Option<Grab> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 
+    if !is_safe(hotkey) {
+        return None;
+    }
     let (sym, mods) = parse(hotkey)?;
     std::env::var_os("DISPLAY")?;
     let (tx, rx) = flume::unbounded();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
-    std::thread::Builder::new().name("quake-hotkey".into()).spawn(move || {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let thread = std::thread::Builder::new().name("quake-hotkey".into()).spawn(move || {
         let Ok((conn, screen)) = x11rb::connect(None) else { let _ = ready_tx.send(false); return };
         let root = conn.setup().roots[screen].root;
         let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
@@ -79,25 +109,36 @@ pub fn spawn(hotkey: &str) -> Option<flume::Receiver<()>> {
         if !ok {
             return;
         }
-        while let Ok(event) = conn.wait_for_event() {
-            if let Event::KeyPress(_) = event
-                && tx.send(()).is_err()
-            {
-                break;
+        while !stop_thread.load(Ordering::Relaxed) {
+            match conn.poll_for_event() {
+                Ok(Some(Event::KeyPress(_))) => {
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                Err(_) => break,
             }
         }
+        for extra in LOCK_VARIANTS {
+            let _ = conn.ungrab_key(keycode, root, ModMask::from(mods | extra));
+        }
+        let _ = conn.flush();
     }).ok()?;
     match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-        Ok(true) => Some(rx),
+        Ok(true) => Some(Grab { events: rx, stop, thread: Some(thread) }),
         _ => {
             log::warn!("quake hotkey {hotkey:?}: global grab unavailable");
+            stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
             None
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn spawn(_hotkey: &str) -> Option<flume::Receiver<()>> {
+pub fn spawn(_hotkey: &str) -> Option<Grab> {
     None
 }
 
@@ -118,5 +159,16 @@ mod tests {
     fn rejects_modifier_only_and_garbage() {
         assert_eq!(parse("Ctrl"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn only_function_keys_and_modified_chords_are_safe_to_grab_globally() {
+        assert!(is_safe("F12"));
+        assert!(is_safe("Ctrl-`"));
+        assert!(is_safe("Alt-Space"));
+        assert!(!is_safe("T"), "a bare letter would be stolen from every app");
+        assert!(!is_safe("Shift-A"), "Shift alone still types a letter");
+        assert!(!is_safe("Enter"));
+        assert!(!is_safe("garbage-"));
     }
 }

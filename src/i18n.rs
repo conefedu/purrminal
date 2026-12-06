@@ -79,6 +79,29 @@ impl Locale {
         }
         match english {
             "Language" => "语言",
+            "Conflicts" => "冲突项",
+            "Custom" => "自定义",
+            "Debug" => "调试",
+            "Done" => "完成",
+            "Find" => "查找",
+            "Dropdown terminal hotkey" => "下拉终端快捷键",
+            "Slides a terminal down from the top of the screen, from any app" => "在任意应用中从屏幕顶部滑下一个终端",
+            "Global hotkeys work on X11. On Wayland, use the palette command instead." => "全局快捷键仅在 X11 下可用；Wayland 请改用命令面板。",
+            "No matching actions." => "没有匹配的操作。",
+            "Not set" => "未设置",
+            "Press the keys in order…" => "请依次按下按键…",
+            "Record captures one shortcut; Sequence captures several presses in a row (Ctrl-K Ctrl-C). Esc cancels." => "“录制”记录单个快捷键；“序列”记录连续多次按键（如 Ctrl-K Ctrl-C）。Esc 取消。",
+            "Sequence" => "序列",
+            "Restore session" => "恢复会话",
+            "Reopen the last tabs, splits, folders and window positions" => "重新打开上次的标签页、分屏、目录与窗口位置",
+            "Only local shells come back, with their folders; no secrets are saved." => "只恢复本地 shell 及其目录，不保存任何密钥。",
+            "Smooth scrolling" => "平滑滚动",
+            "Glide and coast through history; off when motion is reduced" => "滚动历史时平滑滑行并带惯性；减少动态效果时关闭",
+            "Use a function key, or add Ctrl, Alt or Super" => "请使用功能键，或加上 Ctrl、Alt 或 Super",
+            "Windows & session" => "窗口与会话",
+            "Dropdown hotkey unavailable" => "下拉终端快捷键不可用",
+            "Another program may hold it, or this display cannot grab keys." => "可能已被其他程序占用，或当前显示环境无法抓取按键。",
+            "name, id or keys, e.g. ctrl+shift+t" => "名称、标识或按键，如 ctrl+shift+t",
             "Home" => "主页",
             "New terminal" => "新终端",
             "Default profile in a new tab" => "在新标签页打开默认配置",
@@ -685,6 +708,9 @@ mod design_text_tests {
     fn home_and_gallery_text_is_translated() {
         let zh = Locale::SimplifiedChinese;
         for english in ["Home", "New terminal", "Component gallery", "Session console", "Interface theme", "Next interface theme"] {
+            assert_ne!(zh.text(english), english, "{english}");
+        }
+        for english in ["Windows & session", "Restore session", "Smooth scrolling", "Sequence", "Find", "Not set", "Dropdown terminal hotkey", "Conflicts", "Custom"] {
             assert_ne!(zh.text(english), english, "{english}");
         }
         assert_eq!(Locale::English.text("Home"), "Home");

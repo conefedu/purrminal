@@ -21,7 +21,7 @@ use crate::settings_local_profile::{Draft, DraftProblem, Field};
 use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc};
+use std::{cell::{Cell, OnceCell}, ops::Range, path::PathBuf, rc::Rc, time::Duration};
 use purrminal_config::{CursorMotion, 
     Bell, ColorSchemeMode, Config, CursorShape, Issue, Profile, ProfileKind, Severity, TabsLocation,
     step_font_size, step_scrollback_lines,
@@ -34,17 +34,19 @@ pub enum Section {
     ColorScheme,
     Profiles,
     Hotkeys,
+    Windows,
     Problems,
     Language,
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Appearance,
         Section::Terminal,
         Section::ColorScheme,
         Section::Profiles,
         Section::Hotkeys,
+        Section::Windows,
         Section::Problems,
         Section::Language,
     ];
@@ -54,6 +56,7 @@ impl Section {
             Section::ColorScheme => "Color scheme",
             Section::Profiles => "Profiles & connections",
             Section::Hotkeys => "Hotkeys",
+            Section::Windows => "Windows & session",
             Section::Problems => "Problems",
             Section::Terminal => "Terminal",
             Section::Language => "Language",
@@ -111,9 +114,17 @@ pub struct SettingsView {
     recording: Option<Recording>,
     /// The action whose binding just changed (row flash).
     rebound: Option<String>,
-    /// Keybinding editor: list only actions in conflict.
-    conflicts_only: bool,
+    /// Keybinding editor: which rows are listed.
+    filter: crate::keybind_edit::Filter,
+    /// Keybinding editor: the search box.
+    hk_search: crate::line_edit::Entry,
+    search_focus: FocusHandle,
+    /// Why the last recorded chord was refused (dropdown hotkey recorder).
+    rec_error: Option<&'static str>,
 }
+
+/// `Recording::action` for the dropdown hotkey recorder (Windows section).
+const QUAKE_REC: &str = "@dropdown-hotkey";
 
 /// A keybinding being recorded. `captured` waits for a decision only when
 /// it clashes with another action; a clean chord is applied at once.
@@ -121,6 +132,25 @@ struct Recording {
     action: String,
     captured: Option<purrminal_keymap::KeySequence>,
     clashes: Vec<crate::keybind_edit::Clash>,
+    /// Multi-press mode: presses pile up until Done, the limit, or a pause.
+    sequence: bool,
+    strokes: crate::keybind_edit::Strokes,
+    /// Bumped on every press so a stale idle timer does nothing.
+    epoch: u64,
+}
+
+/// Plain facts about the editor, for `PURRMINAL_UI_PROBE` scripted checks.
+pub struct SettingsProbe {
+    pub filter: &'static str,
+    pub search: String,
+    /// Rows the keybinding list shows right now.
+    pub listed: usize,
+    /// Presses captured so far in a sequence recording.
+    pub strokes: usize,
+    pub restore_session: bool,
+    pub smooth_scroll: bool,
+    pub quake_hotkey: String,
+    pub rec_error: bool,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -197,7 +227,10 @@ impl SettingsView {
             program_focus: cx.focus_handle(),
             recording: None,
             rebound: None,
-            conflicts_only: false,
+            filter: Default::default(),
+            hk_search: Default::default(),
+            search_focus: cx.focus_handle(),
+            rec_error: None,
         }
     }
 
@@ -218,45 +251,119 @@ impl SettingsView {
         self.recording.as_ref().map(|r| r.clashes.iter().map(|c| c.action.clone()).collect()).unwrap_or_default()
     }
 
-    /// The keybinding editor is capturing keys; route raw key presses here.
+    /// The keybinding (or dropdown hotkey) recorder is capturing keys; route
+    /// raw key presses here.
     pub fn recording_hotkey(&self) -> bool {
-        self.recording.as_ref().is_some_and(|r| r.captured.is_none()) && self.section == Section::Hotkeys
+        self.recording.as_ref().is_some_and(|r| r.captured.is_none())
+    }
+
+    /// Current dropdown hotkey, as shown (for scripted checks).
+    pub fn quake_hotkey(&self) -> String {
+        self.config.appearance.quake_hotkey.clone().unwrap_or_default()
+    }
+
+    pub fn probe_state(&self) -> SettingsProbe {
+        let km = crate::actions::editor_keymap(&self.config);
+        let conflicted = crate::keybind_edit::conflicted_actions(&km);
+        SettingsProbe {
+            filter: self.filter.name(),
+            search: self.hk_search.text().to_string(),
+            listed: self.hotkey_rows(&km, &conflicted).len(),
+            strokes: self.recording.as_ref().map_or(0, |r| r.strokes.len()),
+            restore_session: self.config.appearance.restore_session,
+            smooth_scroll: self.config.appearance.smooth_scroll,
+            quake_hotkey: self.quake_hotkey(),
+            rec_error: self.rec_error.is_some(),
+        }
     }
 
     pub(crate) fn on_record_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        use crate::keybind_edit::{Capture, capture};
         cx.stop_propagation();
         if ev.is_held {
             return;
         }
-        let Some(rec) = self.recording.as_mut() else { return };
         let m = ev.keystroke.modifiers;
         let key = normalize_key(&ev.keystroke.key);
-        match crate::keybind_edit::capture(m.control, m.alt, m.shift, m.platform, &key) {
-            crate::keybind_edit::Capture::Wait => {}
-            crate::keybind_edit::Capture::Cancel => {
+        match capture(m.control, m.alt, m.shift, m.platform, &key) {
+            Capture::Wait => {}
+            Capture::Cancel => {
                 self.recording = None;
+                self.rec_error = None;
                 cx.notify();
             }
-            crate::keybind_edit::Capture::Chord(text) => {
-                let Ok(seq) = purrminal_keymap::KeySequence::parse(&text) else { return };
-                let km = self.config.keymap(purrminal_keymap::Platform::current());
-                let clashes = crate::keybind_edit::clashes(&km, &rec.action, &seq);
-                if clashes.is_empty() {
-                    let action = rec.action.clone();
-                    self.recording = None;
-                    self.bind_hotkey(&action, &seq, false, cx);
-                } else {
-                    rec.captured = Some(seq);
-                    rec.clashes = clashes;
+            Capture::Chord(text) => {
+                let Some(rec) = self.recording.as_mut() else { return };
+                if rec.action == QUAKE_REC {
+                    return self.finish_quake_record(text, cx);
+                }
+                if rec.sequence {
+                    rec.strokes.push(&text);
+                    rec.epoch += 1;
+                    let epoch = rec.epoch;
+                    if rec.strokes.len() >= crate::keybind_edit::MAX_STROKES {
+                        return self.finish_sequence(epoch, cx);
+                    }
+                    // A pause after a press ends the sequence.
+                    let timer = cx.background_executor().timer(Duration::from_millis(1500));
+                    cx.spawn(async move |this, cx| {
+                        timer.await;
+                        let _ = this.update(cx, |t, cx| t.finish_sequence(epoch, cx));
+                    })
+                    .detach();
                     cx.notify();
+                    return;
+                }
+                if let Ok(seq) = purrminal_keymap::KeySequence::parse(&text) {
+                    self.propose(seq, cx);
                 }
             }
         }
     }
 
+    /// The idle timer or Done button: the pressed keys are the new sequence.
+    fn finish_sequence(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let Some(rec) = self.recording.as_ref() else { return };
+        if rec.epoch != epoch || rec.captured.is_some() {
+            return;
+        }
+        match rec.strokes.sequence() {
+            Some(seq) => self.propose(seq, cx),
+            None => {}
+        }
+    }
+
+    /// Apply a recorded binding, or hold it for a decision when it clashes.
+    fn propose(&mut self, seq: purrminal_keymap::KeySequence, cx: &mut Context<Self>) {
+        let km = crate::actions::editor_keymap(&self.config);
+        let Some(rec) = self.recording.as_mut() else { return };
+        let clashes = crate::keybind_edit::clashes(&km, &rec.action, &seq);
+        if clashes.is_empty() {
+            let action = rec.action.clone();
+            self.recording = None;
+            self.bind_hotkey(&action, &seq, false, cx);
+        } else {
+            rec.captured = Some(seq);
+            rec.clashes = clashes;
+            cx.notify();
+        }
+    }
+
+    fn finish_quake_record(&mut self, chord: String, cx: &mut Context<Self>) {
+        if !crate::global_hotkey::is_safe(&chord) {
+            // Keep recording: a bare letter would be stolen from every app.
+            self.rec_error = Some("Use a function key, or add Ctrl, Alt or Super");
+            cx.notify();
+            return;
+        }
+        self.recording = None;
+        self.rec_error = None;
+        self.edit(cx, move |c| c.appearance.quake_hotkey = Some(chord));
+    }
+
     /// Assign `seq` to `action`; `take` also removes it from clashing actions.
     fn bind_hotkey(&mut self, action: &str, seq: &purrminal_keymap::KeySequence, take: bool, cx: &mut Context<Self>) {
-        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let km = crate::actions::editor_keymap(&self.config);
         let losers: Vec<String> = if take {
             crate::keybind_edit::clashes(&km, action, seq).into_iter().map(|c| c.action).collect()
         } else {
@@ -272,8 +379,89 @@ impl SettingsView {
         });
     }
 
-    fn start_recording(&mut self, action: &str, cx: &mut Context<Self>) {
-        self.recording = Some(Recording { action: action.to_string(), captured: None, clashes: Vec::new() });
+    fn start_recording(&mut self, action: &str, sequence: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = Some(Recording {
+            action: action.to_string(),
+            captured: None,
+            clashes: Vec::new(),
+            sequence,
+            strokes: Default::default(),
+            epoch: 0,
+        });
+        self.rebound = None;
+        self.rec_error = None;
+        // The recorder owns the keyboard; leave the search box.
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    // ── keybinding search box ──
+
+    pub fn search_has_focus(&self, window: &Window) -> bool {
+        self.section == Section::Hotkeys && self.search_focus.is_focused(window)
+    }
+
+    /// Keys typed into the search box. Returns false for keys it does not use
+    /// (shortcuts, Tab, Enter...), which the workspace then handles normally.
+    pub(crate) fn on_search_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = normalize_key(&ev.keystroke.key);
+        let m = ev.keystroke.modifiers;
+        if self.hk_search.composition.active() && !m.control && !m.platform && !m.alt {
+            return true; // The platform owns the pending IME candidate.
+        }
+        let chorded = m.control || m.platform || m.alt;
+        if chorded {
+            match key.as_str() {
+                "a" if (m.control || m.platform) && !m.alt && !m.shift => self.hk_search.select_all(),
+                "v" if (m.control || m.platform) && !m.alt && !m.shift => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && self.hk_search.insert(text.lines().next().unwrap_or(""))
+                    {
+                        self.search_changed(cx);
+                    }
+                }
+                _ => return false,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if defer_key_to_platform(cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref()) {
+            return true;
+        }
+        match key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                if !self.hk_search.text().is_empty() {
+                    self.hk_search = Default::default();
+                    self.search_changed(cx);
+                } else {
+                    window.focus(&self.settings_focus);
+                }
+                cx.notify();
+                return true;
+            }
+            "left" | "right" | "home" | "end" => self.hk_search.move_to(&key, m.shift),
+            "backspace" | "delete" => {
+                if self.hk_search.delete(key == "delete") {
+                    self.search_changed(cx);
+                }
+            }
+            _ => match ev.keystroke.key_char.as_deref() {
+                Some(text) if !text.is_empty() => {
+                    if self.hk_search.insert(text) {
+                        self.search_changed(cx);
+                    }
+                }
+                _ => return false,
+            },
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
         self.rebound = None;
         cx.notify();
     }
@@ -284,6 +472,8 @@ impl SettingsView {
             self.clear_preview(cx);
         }
         self.section = s;
+        self.recording = None;
+        self.rec_error = None;
         cx.notify();
     }
 
@@ -660,6 +850,11 @@ impl SettingsView {
                 ("Reduce motion", "Make every animation an instant change"),
                 "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
                 |c, v| c.appearance.reduced_motion = v,
+            ))
+            .child(self.choice_row(
+                ("Smooth scrolling", "Glide and coast through history; off when motion is reduced"),
+                "smooth-scroll", a.smooth_scroll, &[(true, "On"), (false, "Off")], cx,
+                |c, v| c.appearance.smooth_scroll = v,
             ))
             .child(self.choice_row(
                 ("Tabs location", "Where the tab bar is shown"),
@@ -1096,16 +1291,49 @@ impl SettingsView {
         out
     }
 
-    fn hotkeys(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Every action the editor can rebind: Tabby's table plus Purrminal's own.
+    fn editor_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        purrminal_keymap::ACTIONS.iter().chain(crate::actions::EXTENSION_ACTIONS.iter())
+    }
+
+    /// Rows that pass the filter and the search, in table order.
+    fn hotkey_rows(&self, km: &purrminal_keymap::Keymap, conflicted: &std::collections::BTreeSet<String>) -> Vec<(&'static str, &'static str)> {
+        let query = self.hk_search.text();
+        Self::editor_actions()
+            .filter(|(id, desc)| self.row_listed(id, desc, self.filter, query, km, conflicted))
+            .copied()
+            .collect()
+    }
+
+    fn row_listed(
+        &self, id: &str, desc: &str, filter: crate::keybind_edit::Filter, query: &str,
+        km: &purrminal_keymap::Keymap, conflicted: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let keys: Vec<String> = km.get(id).iter().map(|k| k.to_string()).collect();
+        let shown = crate::keybind_edit::display_name(id, desc);
+        let translated = self.tr(desc);
+        let translated = crate::keybind_edit::display_name(id, translated);
+        let names = [desc, shown.as_str(), translated.as_str()];
+        crate::keybind_edit::listed(filter, query, &crate::keybind_edit::RowFacts {
+            id, names: &names, keys: &keys,
+            custom: self.config.hotkeys.contains_key(id),
+            conflicted: conflicted.contains(id),
+        })
+    }
+
+    fn hotkeys(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         use crate::design::components::{self as dc, ButtonKind, ButtonSize, Tone};
         use crate::design::tokens::{typ, Cuts, cut, elevation};
+        use crate::keybind_edit::{Category, Filter};
         let c = crate::design::tk().c;
-        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let km = crate::actions::editor_keymap(&self.config);
         let conflicted = crate::keybind_edit::conflicted_actions(&km);
         let describe = |id: &str| -> String {
-            purrminal_keymap::ACTIONS.iter().find(|(a, _)| *a == id)
-                .map(|(_, d)| self.tr(d).to_string()).unwrap_or_else(|| id.to_string())
+            Self::editor_actions().find(|(a, _)| *a == id)
+                .map(|(a, d)| crate::keybind_edit::display_name(a, self.tr(d))).unwrap_or_else(|| id.to_string())
         };
+        let total = Self::editor_actions().count();
+        let rows = self.hotkey_rows(&km, &conflicted);
         let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll();
 
         // Header: what to do, and the keymap's health at a glance.
@@ -1114,37 +1342,91 @@ impl SettingsView {
         } else {
             dc::badge(format!("{} {}", conflicted.len(), self.tr("in conflict")), Tone::Warning)
         };
+        // Search box: a design input frame over a line-edit entry (IME aware).
+        let searching = self.search_focus.is_focused(window);
+        let entry = &self.hk_search;
+        let content = if entry.text().is_empty() && !entry.composition.active() {
+            if searching {
+                div().flex().items_center().child(entry_run(entry, ACCENT(), c.accent_wash, 15.))
+                    .child(div().ml_2().text_color(rgb(c.text_faint)).child(self.tr("name, id or keys, e.g. ctrl+shift+t")))
+            } else {
+                div().text_color(rgb(c.text_faint)).child(self.tr("name, id or keys, e.g. ctrl+shift+t"))
+            }
+        } else if searching {
+            entry_run(entry, ACCENT(), c.accent_wash, 15.)
+        } else {
+            div().truncate().child(entry.text().to_owned())
+        };
+        let ime_focus = self.search_focus.clone();
+        let ime_entity = cx.entity().downgrade();
+        let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false)
+            .track_focus(&self.search_focus)
+            .cursor_text()
+            .flex_1()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.recording = None;
+                window.focus(&this.search_focus);
+                cx.notify();
+            }))
+            .child(canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
+                if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
+                    bounds.origin.x += px(80.);
+                    bounds.size.width = px(1.);
+                    window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
+                }
+            }).absolute().top_0().left_0().size_full());
+
+        let mut chips = div().flex().flex_row().flex_wrap().gap(px(6.));
+        let filters: Vec<Filter> = std::iter::once(Filter::All)
+            .chain(Category::ALL.into_iter().map(Filter::Category))
+            .chain([Filter::Custom, Filter::Conflicts])
+            .collect();
+        for (i, f) in filters.into_iter().enumerate() {
+            let n = Self::editor_actions()
+                .filter(|(id, desc)| self.row_listed(id, desc, f, self.hk_search.text(), &km, &conflicted))
+                .count();
+            if n == 0 && f != self.filter && !matches!(f, Filter::All) {
+                continue;
+            }
+            let active = self.filter == f;
+            chips = chips.child(
+                dc::button(("hk-chip", i), format!("{} {n}", self.tr(f.label())), if active { ButtonKind::Primary } else { ButtonKind::Ghost })
+                    .size(ButtonSize::Small).on(c.raised).build()
+                    .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| { t.filter = f; cx.notify(); })),
+            );
+        }
         out = out.child(
             dc::panel(Cuts::diagonal(cut::MD), c.raised, c.surface, elevation::RAISED)
-                .flex().flex_col().gap(px(6.)).px(px(14.)).py(px(10.))
-                .child(dc::section_header("K/01", self.tr("Keybindings"), format!("{} {}", purrminal_keymap::ACTIONS.len(), self.tr("actions"))))
-                .child(div().flex().flex_row().items_center().justify_between().gap(px(12.))
-                    .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
-                        .child(self.tr("Record a shortcut, then press the keys. Esc cancels. Conflicts are checked before saving.")))
-                    .child(div().flex().flex_row().items_center().gap(px(8.))
-                        .when(!conflicted.is_empty() || self.conflicts_only, |d| d.child(
-                            dc::button("hk-filter", self.tr(if self.conflicts_only { "Show all" } else { "Show conflicts" }), ButtonKind::Ghost)
-                                .size(ButtonSize::Small).on(c.raised).build()
-                                .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.conflicts_only = !t.conflicts_only; cx.notify(); }))))
-                        .child(health))),
+                .flex().flex_col().gap(px(8.)).px(px(14.)).py(px(10.))
+                .child(dc::section_header("K/01", self.tr("Keybindings"), format!("{} / {total} {}", rows.len(), self.tr("actions"))))
+                .child(div().flex().flex_row().items_center().gap(px(10.)).child(search).child(health))
+                .child(chips)
+                .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                    .child(self.tr("Record captures one shortcut; Sequence captures several presses in a row (Ctrl-K Ctrl-C). Esc cancels."))),
         );
 
-        for (idx, (id, desc)) in purrminal_keymap::ACTIONS.iter().enumerate() {
+        if rows.is_empty() {
+            out = out.child(div().px(px(14.)).py(px(18.)).text_color(rgb(c.text_muted)).child(self.tr("No matching actions.")));
+        }
+        for (idx, (id, desc)) in rows.iter().enumerate() {
             let id: &'static str = id;
+            let name = crate::keybind_edit::display_name(id, self.tr(desc));
             let seqs = km.get(id);
             let overridden = self.config.hotkeys.contains_key(id);
             let in_conflict = conflicted.contains(id);
             let rec = self.recording.as_ref().filter(|r| r.action == id);
             let flash = self.rebound.as_deref() == Some(id);
-            if self.conflicts_only && !in_conflict && rec.is_none() && !flash {
-                continue;
-            }
 
             let mut keys = div().flex().flex_row().items_center().gap(px(8.));
             match rec {
-                Some(Recording { captured: None, .. }) => {
-                    keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent))
-                        .child(self.tr("Press a shortcut…")));
+                Some(Recording { captured: None, sequence, strokes, .. }) => {
+                    if let Some(seq) = strokes.sequence() {
+                        keys = keys.child(sequence_caps(&seq, Some(c.accent)))
+                            .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent)).child("…"));
+                    } else {
+                        keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent))
+                            .child(self.tr(if *sequence { "Press the keys in order…" } else { "Press a shortcut…" })));
+                    }
                 }
                 Some(Recording { captured: Some(seq), .. }) => {
                     keys = keys.child(sequence_caps(seq, Some(c.warning)));
@@ -1153,19 +1435,27 @@ impl SettingsView {
                     keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(self.tr("Unbound")));
                 }
                 None => {
-                    for s in seqs {
-                        keys = keys.child(sequence_caps(s, in_conflict.then_some(c.danger)));
+                    for sq in seqs {
+                        keys = keys.child(sequence_caps(sq, in_conflict.then_some(c.danger)));
                     }
                 }
             }
 
             let mut actions = div().flex().flex_row().items_center().gap(px(6.));
-            if rec.is_some() {
+            if let Some(r) = rec {
+                if r.captured.is_none() && !r.strokes.is_empty() {
+                    let epoch = r.epoch;
+                    actions = actions.child(dc::button(("hk-done", idx), self.tr("Done"), ButtonKind::Primary).size(ButtonSize::Small).on(c.raised).build()
+                        .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.finish_sequence(epoch, cx))));
+                }
                 actions = actions.child(dc::button(("hk-cancel", idx), self.tr("Cancel"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
                     .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.recording = None; cx.notify(); })));
             } else {
-                actions = actions.child(dc::button(("hk-record", idx), self.tr("Record"), ButtonKind::Secondary).size(ButtonSize::Small).leading("●").on(c.raised).build()
-                    .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.start_recording(id, cx))));
+                actions = actions
+                    .child(dc::button(("hk-record", idx), self.tr("Record"), ButtonKind::Secondary).size(ButtonSize::Small).leading("●").on(c.raised).build()
+                        .on_click(cx.listener(move |t, _: &ClickEvent, window, cx| t.start_recording(id, false, window, cx))))
+                    .child(dc::button(("hk-seq", idx), self.tr("Sequence"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                        .on_click(cx.listener(move |t, _: &ClickEvent, window, cx| t.start_recording(id, true, window, cx))));
                 if overridden {
                     actions = actions.child(dc::button(("hk-reset", idx), self.tr("Reset"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
                         .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
@@ -1184,7 +1474,7 @@ impl SettingsView {
 
             let stroke = if rec.is_some() { c.accent } else if in_conflict { c.warning } else if flash { c.success } else { c.line };
             let mut title = div().flex().flex_row().items_center().gap(px(8.))
-                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(self.tr(desc)));
+                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(name));
             if overridden {
                 title = title.child(dc::badge_on(self.tr("custom"), Tone::Accent, c.raised));
             }
@@ -1221,6 +1511,7 @@ impl SettingsView {
                 }
                 let take_seq = seq.clone();
                 let keep_seq = seq.clone();
+                let again_seq = rec.map(|r| r.sequence).unwrap_or(false);
                 out = out.child(
                     dc::panel(Cuts::diagonal(cut::SM), dc::Tone::Warning.wash(c.surface), c.surface, elevation::FLAT)
                         .flex().flex_col().gap(px(8.)).ml(px(18.)).px(px(12.)).py(px(9.))
@@ -1242,11 +1533,52 @@ impl SettingsView {
                                     t.bind_hotkey(id, &keep_seq, false, cx);
                                 })))
                             .child(dc::button(("hk-again", idx), self.tr("Try another"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.surface).build()
-                                .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.start_recording(id, cx))))),
+                                .on_click(cx.listener(move |t, _: &ClickEvent, window, cx| t.start_recording(id, again_seq, window, cx))))),
                 );
             }
         }
         out
+    }
+
+    /// Windows & session: the dropdown hotkey (with its own recorder) and
+    /// whether the last session comes back.
+    fn windows_section(&self, cx: &mut Context<Self>) -> Div {
+        use crate::design::components::{self as dc, ButtonKind, ButtonSize};
+        use crate::design::tokens::typ;
+        let c = crate::design::tk().c;
+        let a = &self.config.appearance;
+        let rec = self.recording.as_ref().filter(|r| r.action == QUAKE_REC);
+        let mut control = div().flex().flex_row().items_center().gap(px(10.));
+        control = match (rec, a.quake_hotkey.as_deref().and_then(|h| purrminal_keymap::KeySequence::parse(h).ok())) {
+            (Some(_), _) => control.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent)).child(self.tr("Press a shortcut…"))),
+            (None, Some(seq)) => control.child(sequence_caps(&seq, None)),
+            (None, None) => control.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(self.tr("Not set"))),
+        };
+        if rec.is_some() {
+            control = control.child(dc::button("quake-cancel", self.tr("Cancel"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.recording = None; t.rec_error = None; cx.notify(); })));
+        } else {
+            control = control.child(dc::button("quake-record", self.tr("Record"), ButtonKind::Secondary).size(ButtonSize::Small).leading("●").on(c.raised).build()
+                .on_click(cx.listener(|t, _: &ClickEvent, window, cx| t.start_recording(QUAKE_REC, false, window, cx))));
+            if a.quake_hotkey.is_some() {
+                control = control.child(dc::button("quake-clear", self.tr("Clear"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
+                    .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.edit(cx, |c| c.appearance.quake_hotkey = None))));
+            }
+        }
+        div().flex().flex_col().gap_2()
+            .child(self.row("Dropdown terminal hotkey", "Slides a terminal down from the top of the screen, from any app", control))
+            .when(self.rec_error.is_some(), |d| d.child(
+                div().px_4().text_xs().text_color(rgb(WARN())).child(self.tr(self.rec_error.unwrap_or(""))),
+            ))
+            .child(div().px_4().pb_2().text_xs().text_color(rgb(DIM()))
+                .child(self.tr("Global hotkeys work on X11. On Wayland, use the palette command instead.")))
+            .child(self.choice_row(
+                ("Restore session", "Reopen the last tabs, splits, folders and window positions"),
+                "restore-session", a.restore_session, &[(true, "On"), (false, "Off")], cx,
+                |c, v| c.appearance.restore_session = v,
+            ))
+            .child(div().px_4().pb_2().text_xs().text_color(rgb(DIM()))
+                .child(self.tr("Only local shells come back, with their folders; no secrets are saved.")))
     }
 
     fn problems(&self) -> Stateful<Div> {
@@ -1277,11 +1609,43 @@ impl SettingsView {
     }
 }
 
+/// Which text field the platform input method is typing into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImeTarget {
+    Draft,
+    Search,
+}
+
+impl SettingsView {
+    fn ime_target(&self, window: &Window) -> Option<ImeTarget> {
+        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)) {
+            Some(ImeTarget::Draft)
+        } else if self.search_has_focus(window) {
+            Some(ImeTarget::Search)
+        } else {
+            None
+        }
+    }
+
+    fn ime_entry(&self, window: &Window) -> Option<&crate::line_edit::Entry> {
+        match self.ime_target(window)? {
+            ImeTarget::Draft => self.local_draft.as_ref().map(|d| d.entry()),
+            ImeTarget::Search => Some(&self.hk_search),
+        }
+    }
+
+    fn ime_entry_mut(&mut self, window: &Window) -> Option<&mut crate::line_edit::Entry> {
+        match self.ime_target(window)? {
+            ImeTarget::Draft => self.local_draft.as_mut().map(|d| d.entry_mut()),
+            ImeTarget::Search => Some(&mut self.hk_search),
+        }
+    }
+}
+
 impl EntityInputHandler for SettingsView {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>,
         window: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        let display = draft.entry().presented();
+        let display = self.ime_entry(window)?.presented();
         let range = valid_range(&display, range);
         let start = byte_at_utf16(&display, range.start).0;
         let end = byte_at_utf16(&display, range.end).0;
@@ -1290,20 +1654,17 @@ impl EntityInputHandler for SettingsView {
     }
 
     fn selected_text_range(&mut self, _: bool, window: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        let (range, reversed) = draft.entry().selected_utf16();
+        let (range, reversed) = self.ime_entry(window)?.selected_utf16();
         Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let draft = self.local_draft.as_ref().filter(|d| self.entry_focus(d.active).is_focused(window))?;
-        draft.entry().marked_utf16()
+        self.ime_entry(window)?.marked_utf16()
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
-            && draft.entry_mut().composition.clear()
+        if let Some(entry) = self.ime_entry_mut(window)
+            && entry.composition.clear()
         {
             cx.notify();
         }
@@ -1311,28 +1672,32 @@ impl EntityInputHandler for SettingsView {
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str,
         window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
-        {
-            draft.entry_mut().commit(range, text);
-            draft.problem = None;
+        let target = self.ime_target(window);
+        if let Some(entry) = self.ime_entry_mut(window) {
+            entry.commit(range, text);
+            match target {
+                Some(ImeTarget::Draft) => {
+                    if let Some(draft) = &mut self.local_draft {
+                        draft.problem = None;
+                    }
+                }
+                _ => self.search_changed(cx),
+            }
             cx.notify();
         }
     }
 
     fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str,
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window))
-            && let Some(draft) = &mut self.local_draft
-        {
-            draft.entry_mut().composition.mark(text, selection);
+        if let Some(entry) = self.ime_entry_mut(window) {
+            entry.composition.mark(text, selection);
             cx.notify();
         }
     }
 
     fn bounds_for_range(&mut self, _: Range<usize>, bounds: Bounds<Pixels>, window: &mut Window,
         _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)).then_some(bounds)
+        self.ime_target(window).is_some().then_some(bounds)
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -1402,7 +1767,8 @@ impl Render for SettingsView {
                 Some(draft) => self.local_editor(draft, cx).into_any_element(),
                 None => self.profiles(cx).into_any_element(),
             },
-            Section::Hotkeys => self.hotkeys(cx).into_any_element(),
+            Section::Hotkeys => self.hotkeys(window, cx).into_any_element(),
+            Section::Windows => self.windows_section(cx).into_any_element(),
             Section::Problems => self.problems().into_any_element(),
             Section::Terminal => self.terminal(cx).into_any_element(),
             Section::Language => self.language(window.viewport_size().width < px(840.), cx).into_any_element(),

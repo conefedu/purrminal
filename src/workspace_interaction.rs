@@ -209,7 +209,7 @@ impl Interaction {
         let recent_path = Recent::default_path();
         let recent = recent_path.as_deref().map(Recent::load).unwrap_or_default();
         Self {
-            motion: Motion::new(config.appearance.reduced_motion),
+            motion: Motion::new(crate::motion::reduced(config)),
             palette: None,
             palette_focus: cx.focus_handle(),
             toasts: Vec::new(),

@@ -15,6 +15,19 @@ pub struct Probe {
     pub palette: Option<ProbePalette>,
     pub settings: Option<String>,
     pub recording_hotkey: bool,
+    /// Keybinding editor view state.
+    pub hotkey_filter: String,
+    pub hotkey_search: String,
+    pub hotkey_listed: usize,
+    /// Presses captured so far while recording a sequence.
+    pub hotkey_strokes: usize,
+    /// Settings values behind the Windows & session rows.
+    pub restore_session: bool,
+    pub smooth_scroll: bool,
+    pub quake_hotkey: String,
+    pub hotkey_refused: bool,
+    /// Window position and size, `[x, y, w, h]` in screen pixels.
+    pub window_bounds: Vec<i32>,
     /// Actions the keybinding being recorded clashes with.
     pub hotkey_clashes: Vec<String>,
     /// Effective custom bindings, `action=Ctrl-Shift-X` (empty = unbound).
@@ -83,6 +96,15 @@ mod tests {
             }),
             settings: None,
             recording_hotkey: false,
+            hotkey_filter: "all".into(),
+            hotkey_search: String::new(),
+            hotkey_listed: 112,
+            hotkey_strokes: 0,
+            restore_session: true,
+            smooth_scroll: true,
+            quake_hotkey: "F12".into(),
+            hotkey_refused: false,
+            window_bounds: vec![10, 20, 900, 600],
             hotkey_clashes: vec![],
             hotkey_overrides: vec!["clear=Ctrl-Alt-K".into()],
             menu_open: false,
@@ -95,5 +117,7 @@ mod tests {
         assert_eq!(v["tabs"][1]["title"].as_str(), Some("ops \"prod\""));
         assert_eq!(v["palette"]["results"][0].as_str(), Some("Split right"));
         assert!(v.get("settings").is_none(), "None fields are omitted");
+        assert_eq!(v["window_bounds"].as_array().unwrap().len(), 4);
+        assert_eq!(v["quake_hotkey"].as_str(), Some("F12"));
     }
 }

@@ -20,10 +20,32 @@ pub struct SessionFile {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
+    /// Screen position and size when saved; absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<Geometry>,
     #[serde(default)]
     pub active: usize,
     #[serde(default)]
     pub tabs: Vec<TabState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Geometry {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Maximized windows restore maximized, with `x/y/w/h` as the unmaximized size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
+}
+
+impl Geometry {
+    /// Rejects NaN/absurd values from a hand-edited file.
+    pub fn sane(self) -> Option<Self> {
+        let ok = [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite() && v.abs() < 100_000.) && self.w >= 1. && self.h >= 1.;
+        ok.then_some(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,7 +147,7 @@ impl SessionFile {
             }
             if !tabs.is_empty() {
                 let active = active.min(tabs.len() - 1);
-                windows.push(WindowState { active, tabs });
+                windows.push(WindowState { geometry: w.geometry.and_then(Geometry::sane), active, tabs });
             }
         }
         (SessionFile { version: VERSION, windows }, skipped)
@@ -177,6 +199,7 @@ mod tests {
         SessionFile {
             version: VERSION,
             windows: vec![WindowState {
+                geometry: Some(Geometry { x: 40., y: 60., w: 900., h: 600., maximized: false }),
                 active: 2,
                 tabs: vec![
                     TabState { name: Some("build".into()), pinned: true, focused: 1,
@@ -233,5 +256,25 @@ mod tests {
         save(&path, &sample()).unwrap();
         assert_eq!(load(&path), Some(sample()));
         assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn geometry_round_trips_and_old_files_without_it_still_load() {
+        let s = sample();
+        let back = SessionFile::parse(&s.serialize()).unwrap();
+        assert_eq!(back.windows[0].geometry, s.windows[0].geometry);
+        let old = "version = 1\n[[windows]]\nactive = 0\n[[windows.tabs]]\n[windows.tabs.layout]\nkind = \"leaf\"\nprofile = \"local:a\"\n";
+        let f = SessionFile::parse(old).unwrap();
+        assert_eq!(f.windows[0].geometry, None);
+    }
+
+    #[test]
+    fn insane_geometry_is_dropped_on_restore() {
+        let mut s = sample();
+        s.windows[0].geometry = Some(Geometry { x: f32::NAN, y: 0., w: 10., h: 10., maximized: false });
+        let (clean, _) = s.restorable(&|_| true);
+        assert_eq!(clean.windows[0].geometry, None);
+        let g = Geometry { x: 0., y: 0., w: 0., h: 10., maximized: false };
+        assert_eq!(g.sane(), None);
     }
 }

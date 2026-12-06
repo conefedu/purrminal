@@ -50,6 +50,50 @@ pub fn new_window_origin(x: f32, y: f32, grab_dx: f32) -> (f32, f32) {
     ((x - grab_dx - 12.).max(0.), (y - 16.).max(0.))
 }
 
+impl Rect {
+    pub fn area(&self) -> f32 {
+        self.w.max(0.) * self.h.max(0.)
+    }
+
+    fn overlap(&self, o: &Rect) -> f32 {
+        let w = (self.x + self.w).min(o.x + o.w) - self.x.max(o.x);
+        let h = (self.y + self.h).min(o.y + o.h) - self.y.max(o.y);
+        w.max(0.) * h.max(0.)
+    }
+
+    fn center_distance2(&self, o: &Rect) -> f32 {
+        let (ax, ay) = (self.x + self.w / 2., self.y + self.h / 2.);
+        let (bx, by) = (o.x + o.w / 2., o.y + o.h / 2.);
+        (ax - bx).powi(2) + (ay - by).powi(2)
+    }
+}
+
+/// Smallest window we will restore or place.
+pub const MIN_W: f32 = 360.;
+pub const MIN_H: f32 = 220.;
+
+/// Put `win` fully on one display. It goes to the display it overlaps most
+/// (or the nearest one if it overlaps none, e.g. a monitor that was unplugged),
+/// shrinks to fit that display, then slides inside it. With no display
+/// information the window is returned unchanged.
+pub fn fit_on_screen(win: Rect, displays: &[Rect]) -> Rect {
+    let Some(d) = displays
+        .iter()
+        .filter(|d| d.area() > 0.)
+        .max_by(|a, b| {
+            let (oa, ob) = (win.overlap(a), win.overlap(b));
+            oa.partial_cmp(&ob)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.center_distance2(&win).partial_cmp(&a.center_distance2(&win)).unwrap_or(std::cmp::Ordering::Equal))
+        })
+    else {
+        return win;
+    };
+    let w = win.w.clamp(MIN_W.min(d.w), d.w);
+    let h = win.h.clamp(MIN_H.min(d.h), d.h);
+    Rect { x: win.x.clamp(d.x, d.x + d.w - w), y: win.y.clamp(d.y, d.y + d.h - h), w, h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +133,51 @@ mod tests {
     fn new_window_origin_keeps_the_tab_under_the_pointer_and_on_screen() {
         assert_eq!(new_window_origin(500., 400., 40.), (448., 384.));
         assert_eq!(new_window_origin(10., 5., 40.), (0., 0.));
+    }
+
+    const SCREEN: Rect = Rect { x: 0., y: 0., w: 1920., h: 1080. };
+    const SECOND: Rect = Rect { x: 1920., y: 0., w: 1280., h: 1024. };
+
+    #[test]
+    fn a_window_that_fits_is_left_alone() {
+        let w = Rect { x: 100., y: 80., w: 900., h: 600. };
+        assert_eq!(fit_on_screen(w, &[SCREEN]), w);
+    }
+
+    #[test]
+    fn a_window_hanging_off_an_edge_slides_back_in() {
+        let w = Rect { x: 1700., y: 900., w: 900., h: 600. };
+        let f = fit_on_screen(w, &[SCREEN]);
+        assert_eq!((f.x, f.y, f.w, f.h), (1020., 480., 900., 600.));
+        let f = fit_on_screen(Rect { x: -300., y: -50., ..w }, &[SCREEN]);
+        assert_eq!((f.x, f.y), (0., 0.));
+    }
+
+    #[test]
+    fn an_oversized_window_shrinks_to_the_display() {
+        let f = fit_on_screen(Rect { x: 0., y: 0., w: 4000., h: 3000. }, &[SCREEN]);
+        assert_eq!((f.w, f.h), (1920., 1080.));
+    }
+
+    #[test]
+    fn the_display_with_most_overlap_wins() {
+        let w = Rect { x: 1800., y: 100., w: 800., h: 500. }; // mostly on SECOND
+        let f = fit_on_screen(w, &[SCREEN, SECOND]);
+        assert!(f.x >= 1920. && f.x + f.w <= 3200., "{f:?}");
+    }
+
+    #[test]
+    fn a_window_from_an_unplugged_monitor_lands_on_the_nearest_display() {
+        let w = Rect { x: 5000., y: 200., w: 800., h: 500. };
+        let f = fit_on_screen(w, &[SCREEN, SECOND]);
+        assert_eq!((f.x, f.y), (2400., 200.));
+    }
+
+    #[test]
+    fn tiny_saved_sizes_grow_to_the_minimum_and_no_displays_is_a_no_op() {
+        let f = fit_on_screen(Rect { x: 10., y: 10., w: 50., h: 50. }, &[SCREEN]);
+        assert_eq!((f.w, f.h), (MIN_W, MIN_H));
+        let w = Rect { x: -9., y: 9., w: 50., h: 50. };
+        assert_eq!(fit_on_screen(w, &[]), w);
     }
 }

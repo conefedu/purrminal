@@ -3,7 +3,7 @@ use super::*;
 use crate::ui_probe::{Probe, ProbePalette, ProbeTab};
 
 impl Workspace {
-    pub(super) fn probe(&self, cx: &App) -> Probe {
+    pub(super) fn probe(&self, window: &Window, cx: &App) -> Probe {
         let tabs = self
             .tabs
             .iter()
@@ -26,16 +26,17 @@ impl Workspace {
             results: p.model.hits().iter().take(10).filter_map(|h| p.model.items().get(h.item)).map(|i| i.title.clone()).collect(),
         });
         #[cfg(feature = "settings-ui")]
-        let (settings, recording_hotkey, hotkey_clashes) = match &self.settings {
+        let (settings, recording_hotkey, hotkey_clashes, sp) = match &self.settings {
             Some(view) => {
                 let v = view.read(cx);
-                (Some(v.section_label().to_string()), v.recording_hotkey(), v.pending_clashes())
+                (Some(v.section_label().to_string()), v.recording_hotkey(), v.pending_clashes(), Some(v.probe_state()))
             }
-            None => (None, false, Vec::new()),
+            None => (None, false, Vec::new(), None),
         };
         #[cfg(not(feature = "settings-ui"))]
-        let (settings, recording_hotkey, hotkey_clashes) = (None, false, Vec::new());
-        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let (settings, recording_hotkey, hotkey_clashes, sp): (_, _, Vec<String>, Option<()>) = (None, false, Vec::new(), None);
+        let km = crate::actions::editor_keymap(&self.config);
+        let b = window.bounds();
         let hotkey_overrides = self
             .config
             .hotkeys
@@ -52,6 +53,15 @@ impl Workspace {
             palette,
             settings,
             recording_hotkey,
+            hotkey_filter: sp.as_ref().map(|s| s.filter.to_string()).unwrap_or_default(),
+            hotkey_search: sp.as_ref().map(|s| s.search.clone()).unwrap_or_default(),
+            hotkey_listed: sp.as_ref().map_or(0, |s| s.listed),
+            hotkey_strokes: sp.as_ref().map_or(0, |s| s.strokes),
+            restore_session: self.config.appearance.restore_session,
+            smooth_scroll: self.config.appearance.smooth_scroll,
+            quake_hotkey: self.config.appearance.quake_hotkey.clone().unwrap_or_default(),
+            hotkey_refused: sp.as_ref().is_some_and(|s| s.rec_error),
+            window_bounds: vec![f32::from(b.origin.x) as i32, f32::from(b.origin.y) as i32, f32::from(b.size.width) as i32, f32::from(b.size.height) as i32],
             hotkey_clashes,
             hotkey_overrides,
             menu_open: self.ix.menu.is_some(),
@@ -67,7 +77,7 @@ impl Workspace {
         if !window.is_window_active() && path.exists() {
             return;
         }
-        let text = self.probe(cx).to_toml();
+        let text = self.probe(window, cx).to_toml();
         if text != self.ix.probe_last {
             Probe::write(&text, &path);
             self.ix.probe_last = text;

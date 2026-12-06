@@ -61,6 +61,8 @@ pub struct Hub {
     quake_stash: Vec<TabTransfer>,
     args: Option<OpenArgs>,
     save_pending: bool,
+    /// The live global hotkey grab and the chord it holds.
+    quake_grab: Option<(String, crate::global_hotkey::Grab)>,
 }
 
 impl Global for Hub {}
@@ -91,18 +93,35 @@ fn live(cx: &mut App) -> Vec<(WindowHandle<Workspace>, Flavor)> {
     hub.windows.clone()
 }
 
-pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed, flavor: Flavor, bounds: Option<Bounds<Pixels>>) -> Option<WindowHandle<Workspace>> {
-    let bounds = match (bounds, flavor) {
+/// Every connected display, in screen coordinates.
+fn display_rects(cx: &App) -> Vec<Rect> {
+    cx.displays().iter().map(|d| rect(d.bounds())).collect()
+}
+
+fn unrect(r: Rect) -> Bounds<Pixels> {
+    Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)))
+}
+
+/// A window rectangle moved and shrunk so it is fully visible.
+pub fn on_screen(cx: &App, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    unrect(tearoff::fit_on_screen(rect(b), &display_rects(cx)))
+}
+
+pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed, flavor: Flavor, bounds: Option<WindowBounds>) -> Option<WindowHandle<Workspace>> {
+    let window_bounds = match (bounds, flavor) {
+        // Remembered or torn-off placement: never leave it off screen.
+        (Some(WindowBounds::Windowed(b)), Flavor::Normal) => WindowBounds::Windowed(on_screen(cx, b)),
+        (Some(WindowBounds::Maximized(b)), Flavor::Normal) => WindowBounds::Maximized(on_screen(cx, b)),
         (Some(b), _) => b,
-        (None, Flavor::Quake) => quake_bounds(cx),
+        (None, Flavor::Quake) => WindowBounds::Windowed(quake_bounds(cx)),
         (None, Flavor::Normal) => {
             let n = live(cx).iter().filter(|(_, f)| *f == Flavor::Normal).count() as f32;
             let b = Bounds::centered(None, default_size(), cx);
-            Bounds::new(point(b.origin.x + px(32. * n), b.origin.y + px(32. * n)), b.size)
+            WindowBounds::Windowed(on_screen(cx, Bounds::new(point(b.origin.x + px(32. * n), b.origin.y + px(32. * n)), b.size)))
         }
     };
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         app_id: Some("purrminal".into()),
         titlebar: Some(TitlebarOptions { title: Some("Purrminal".into()), ..Default::default() }),
         is_movable: flavor == Flavor::Normal,
@@ -162,7 +181,7 @@ pub fn move_tab(cx: &mut App, from: WindowHandle<Workspace>, tab_id: u64, to: Ta
             }
         }
         Target::NewWindow(origin) => {
-            let bounds = origin.map(|o| Bounds::new(o, size));
+            let bounds = origin.map(|o| WindowBounds::Windowed(Bounds::new(o, size)));
             open_window(cx, args, Seed::Adopt(vec![transfer]), Flavor::Normal, bounds);
         }
     }
@@ -193,6 +212,15 @@ fn finish_tab_drop(cx: &mut App, from: WindowHandle<Workspace>, tab_id: u64, at:
     }
 }
 
+fn geometry_of(window: &Window) -> sr::Geometry {
+    let (b, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) => (b, true),
+        WindowBounds::Fullscreen(b) => (b, false),
+    };
+    sr::Geometry { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height), maximized }
+}
+
 fn rect(b: Bounds<Pixels>) -> Rect {
     Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
 }
@@ -215,9 +243,25 @@ pub fn toggle_quake(cx: &mut App) {
 
 /// Start the X11 global hotkey listener, if configured.
 pub fn start_quake_hotkey(cx: &mut App, config: &Config) {
-    let Some(hotkey) = config.appearance.quake_hotkey.clone() else { return };
-    let Some(rx) = crate::global_hotkey::spawn(&hotkey) else { return };
+    set_quake_hotkey(cx, config.appearance.quake_hotkey.as_deref());
+}
+
+/// Bind (or with `None`, release) the global dropdown hotkey. Rebinding the
+/// chord that is already held does nothing; a chord that cannot be grabbed
+/// leaves no grab. Returns whether the hotkey is live afterwards.
+pub fn set_quake_hotkey(cx: &mut App, hotkey: Option<&str>) -> bool {
+    let hub = cx.default_global::<Hub>();
+    if hub.quake_grab.as_ref().map(|(h, _)| h.as_str()) == hotkey {
+        return hotkey.is_some();
+    }
+    // Release first: the old grab must be gone before the same key is regrabbed.
+    hub.quake_grab = None;
+    let Some(hotkey) = hotkey else { return false };
+    let Some(grab) = crate::global_hotkey::spawn(hotkey) else { return false };
+    let rx = grab.events.clone();
+    cx.default_global::<Hub>().quake_grab = Some((hotkey.to_string(), grab));
     cx.spawn(async move |cx: &mut AsyncApp| {
+        // Ends by itself when the grab is dropped (its sender goes away).
         while rx.recv_async().await.is_ok() {
             if cx.update(toggle_quake).is_err() {
                 break;
@@ -225,6 +269,7 @@ pub fn start_quake_hotkey(cx: &mut App, config: &Config) {
         }
     })
     .detach();
+    true
 }
 
 // ───────────────────────────── session save ─────────────────────────────
@@ -254,7 +299,13 @@ pub fn save_now(cx: &mut App) {
         if flavor != Flavor::Normal {
             continue;
         }
-        if let Ok((on, state)) = h.read_with(cx, |ws, cx| (ws.config.appearance.restore_session, ws.snapshot(cx))) {
+        if let Ok((on, state)) = h.update(cx, |ws, window, cx| {
+            let mut state = ws.snapshot(cx);
+            if let Some(s) = state.as_mut() {
+                s.geometry = Some(geometry_of(window));
+            }
+            (ws.config.appearance.restore_session, state)
+        }) {
             enabled &= on;
             file.windows.extend(state);
         }
@@ -439,7 +490,7 @@ impl Workspace {
             tabs.push(TabState { name: tab.name.clone(), pinned: self.tabs.is_pinned(i), focused, layout });
         }
         let active = self.tabs.active_index().unwrap_or(0).min(tabs.len().saturating_sub(1));
-        (!tabs.is_empty()).then_some(WindowState { active, tabs })
+        (!tabs.is_empty()).then_some(WindowState { geometry: None, active, tabs })
     }
 
     fn layout_of(&self, tree: &PaneTree, cx: &App) -> Option<Layout> {

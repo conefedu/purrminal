@@ -172,6 +172,10 @@ pub struct Appearance {
     /// (Purrminal extension).
     #[serde(skip_serializing_if = "is_true")]
     pub restore_session: bool,
+    /// Glide and coast when scrolling history (Purrminal extension). Reduced
+    /// motion turns it off regardless.
+    #[serde(skip_serializing_if = "is_true")]
+    pub smooth_scroll: bool,
 }
 
 fn is_true(v: &bool) -> bool {
@@ -214,6 +218,7 @@ impl Default for Appearance {
             reduced_motion: false,
             quake_hotkey: None,
             restore_session: true,
+            smooth_scroll: true,
             cursor_motion: CursorMotion::Smooth,
         }
     }

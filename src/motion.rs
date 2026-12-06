@@ -37,6 +37,17 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// The one place interaction code asks whether motion is reduced.
+///
+/// TODO(lane/design): `design::motion_enabled()` (commit dfb6603 on
+/// origin/lane/design: Settings, then `PURRMINAL_REDUCE_MOTION`, then the
+/// desktop preference) has not landed on main yet. When it does, make this
+/// `!crate::design::motion_enabled()` and drop the `config` argument; every
+/// caller already goes through here.
+pub fn reduced(config: &purrminal_config::Config) -> bool {
+    config.appearance.reduced_motion
+}
+
 /// A damped harmonic spring integrated with semi-implicit Euler at a fixed
 /// 240 Hz sub-step, so results do not depend on the frame rate.
 #[derive(Clone, Copy, Debug, PartialEq)]

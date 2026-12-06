@@ -174,6 +174,57 @@ pub const ALL: &[Action] = &[
 /// Purrminal-only actions (not in Tabby's hotkey table) and their default keys.
 pub const EXTENSION_DEFAULTS: &[(&str, &[&str])] = &[("purrminal-command-palette", &["F1", "Ctrl-Shift-K"]), (CONNECTIONS_ID, &["Ctrl-Shift-O"])];
 
+/// Purrminal-only actions the keybinding editor lists next to Tabby's table
+/// (id, English description).
+pub const EXTENSION_ACTIONS: &[(&str, &str)] = &[
+    ("purrminal-command-palette", "Command palette"),
+    (CONNECTIONS_ID, "Connections…"),
+    ("purrminal-quake", "Toggle dropdown terminal (in-app)"),
+    ("purrminal-tab-new-window", "Move tab to new window"),
+];
+
+/// Tabby's platform defaults + user overrides, plus the Purrminal extras
+/// (`Shift-PageUp/PageDown`, SFTP, palette, connections) unless the user
+/// rebinds those actions. This is what the app listens to, and so what the
+/// keybinding editor checks conflicts against.
+pub fn effective_keymap(config: &purrminal_config::Config) -> purrminal_keymap::Keymap {
+    let mut km = editor_keymap(config);
+    // Imported bindings stay in Config, but an action we cannot run must
+    // not reserve a chord prefix or win a duplicate match over a live one.
+    km.bindings.retain(|id, _| {
+        Action::from_id(id).is_some_and(|action| action != Action::Settings || cfg!(feature = "settings-ui"))
+    });
+    km
+}
+
+/// [`effective_keymap`] before dropping actions this build cannot run: what
+/// the keybinding editor lists, so every action in the table shows its keys.
+pub fn editor_keymap(config: &purrminal_config::Config) -> purrminal_keymap::Keymap {
+    use purrminal_keymap::{KeySequence, Platform};
+    let mut km = config.keymap(Platform::current());
+    for (action, key) in [
+        ("scroll-page-up", "Shift-PageUp"),
+        ("scroll-page-down", "Shift-PageDown"),
+        ("open-sftp", "Ctrl-Shift-B"),
+    ] {
+        if !config.hotkeys.contains_key(action) {
+            if let Ok(seq) = KeySequence::parse(key) {
+                km.bind(action, seq);
+            }
+        }
+    }
+    for (action, keys) in EXTENSION_DEFAULTS {
+        if !config.hotkeys.contains_key(*action) {
+            for key in *keys {
+                if let Ok(seq) = KeySequence::parse(key) {
+                    km.bind(action, seq);
+                }
+            }
+        }
+    }
+    km
+}
+
 impl Action {
     /// Palette title and search aliases (English + 中文).
     pub fn palette_entry(&self) -> (&'static str, &'static str, &'static str) {
