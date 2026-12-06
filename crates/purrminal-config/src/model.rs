@@ -354,6 +354,12 @@ pub struct Profile {
     /// Per-profile color scheme override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
+    /// Free-form labels for the connection manager (`prod`, `db`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Pinned to the top of the connection manager.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     #[serde(flatten)]
     pub kind: ProfileKind,
 }
@@ -378,6 +384,8 @@ impl Profile {
             behavior_on_session_end: SessionEndBehavior::Auto,
             weight: 0,
             color_scheme: None,
+            tags: vec![],
+            favorite: false,
             kind,
         }
     }

@@ -278,7 +278,7 @@ fn compact_notice_bounds(bounds: Bounds<Pixels>) -> bool {
     bounds.size.width < px(200.) || bounds.size.height < px(100.)
 }
 
-fn preferred_cursor_shape(config: &Config) -> CursorShape {
+pub(crate) fn preferred_cursor_shape(config: &Config) -> CursorShape {
     match config.appearance.cursor {
         CursorPreference::Block => CursorShape::Block,
         CursorPreference::Beam => CursorShape::Beam,

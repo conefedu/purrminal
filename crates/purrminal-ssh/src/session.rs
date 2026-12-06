@@ -183,6 +183,53 @@ impl SshControl {
         g.closed
     }
 
+    /// Opens a new session channel on the same connection and starts
+    /// `subsystem` on it (e.g. `"sftp"`), returning the raw byte stream.
+    /// Tasks driving the stream live on [`crate::runtime()`].
+    pub async fn open_subsystem_async(&self, subsystem: &str) -> Result<BoxedIo, SshError> {
+        let h = self.forwards.handle.clone();
+        let name = subsystem.to_string();
+        on_runtime(async move {
+            let mut ch = h.channel_open_session().await?;
+            ch.request_subsystem(true, name.as_str()).await?;
+            loop {
+                match ch.wait().await {
+                    Some(ChannelMsg::Success) => break,
+                    Some(ChannelMsg::Failure) | Some(ChannelMsg::Close) | None => {
+                        return Err(SshError::Refused("subsystem"))
+                    }
+                    Some(_) => continue,
+                }
+            }
+            Ok(Box::new(ch.into_stream()) as BoxedIo)
+        })
+        .await
+    }
+
+    /// Runs `command` on the same connection without a PTY and returns its
+    /// stdout and exit status (for small helpers such as `realpath`).
+    pub async fn exec_async(&self, command: &str) -> Result<(Vec<u8>, Option<u32>), SshError> {
+        let h = self.forwards.handle.clone();
+        let cmd = command.to_string();
+        on_runtime(async move {
+            let mut ch = h.channel_open_session().await?;
+            ch.exec(true, cmd.as_bytes()).await?;
+            let mut out = vec![];
+            let mut status = None;
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                    ChannelMsg::Failure => return Err(SshError::Refused("exec")),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            Ok((out, status))
+        })
+        .await
+    }
+
     /// Active port forwards.
     pub fn forwards(&self) -> Vec<ActiveForward> {
         self.forwards.list()
@@ -294,10 +341,12 @@ pub(crate) fn connect_authenticated(
                         "cannot reach {addr} from the jump host: {e}"
                     ))),
                 })?;
+            cfg.report(crate::ConnectStep::Transport { host: cfg.host.clone(), port: cfg.port });
             jumps = jc.jumps;
             jumps.push(jc.handle);
             Box::new(ch.into_stream())
         } else {
+            cfg.report(crate::ConnectStep::Transport { host: cfg.host.clone(), port: cfg.port });
             tokio::time::timeout(
                 cfg.connect_timeout,
                 proxy::open(&cfg.transport, &cfg.host, cfg.port, &cfg.proxy_env_remove),
@@ -338,6 +387,7 @@ pub(crate) fn connect_authenticated(
             rc.keepalive_max = cfg.keepalive_max;
         }
         rc.nodelay = true;
+        cfg.report(crate::ConnectStep::Handshake { host: cfg.host.clone() });
         let handshake = tokio::time::timeout(
             cfg.connect_timeout,
             client::connect_stream(Arc::new(rc), io, handler),
@@ -353,6 +403,10 @@ pub(crate) fn connect_authenticated(
         if let Some(e) = verdict_error(&cfg, verdict.lock().unwrap().take()) {
             return Err(e);
         }
+        cfg.report(crate::ConnectStep::Authenticating {
+            host: cfg.host.clone(),
+            methods: cfg.auth.iter().map(|m| m.label()).collect(),
+        });
         auth::authenticate(&mut handle, &cfg.user, &cfg.auth, agent_sock.as_deref()).await?;
         let server_key = server_key.lock().unwrap().clone();
         let banner = banner.lock().unwrap().clone();
@@ -403,6 +457,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
                 forward_errors.push(e.to_string());
             }
         }
+        cfg.report(crate::ConnectStep::OpeningShell);
         let channel = handle.channel_open_session().await?;
         let (mut read, write) = channel.split();
         async fn expect_reply(

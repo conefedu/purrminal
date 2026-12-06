@@ -26,6 +26,8 @@ purrminal-session = { path = "crates/purrminal-session" }
 purrminal-serial = { path = "crates/purrminal-serial" }
 purrminal-telnet = { path = "crates/purrminal-telnet" }
 purrminal-vault = { path = "crates/purrminal-vault" }
+purrminal-sftp = { path = "crates/purrminal-sftp" }
+purrminal-remote = { path = "crates/purrminal-remote" }
 anyhow = "1"
 flume = "0.11"
 dirs = "6"
