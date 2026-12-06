@@ -66,7 +66,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    design::init_from_env();
+    design::apply_appearance(&config.appearance, true);
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
     let (w, h) = std::env::var("PURRMINAL_SIZE")
         .ok()

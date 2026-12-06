@@ -309,6 +309,12 @@ impl Workspace {
         if configured_font != self.config.appearance.effective_font_size() {
             self.set_font_size(configured_font, cx);
         }
+        if self.config.appearance.ui_theme != config.appearance.ui_theme
+            || self.config.appearance.reduce_motion != config.appearance.reduce_motion
+        {
+            crate::design::apply_appearance(&config.appearance, false);
+            cx.refresh_windows();
+        }
         if self.config.appearance.tabs_location != config.appearance.tabs_location {
             // An active drag's origin belongs to the old content geometry.
             self.divider_drag = None;
@@ -1557,7 +1563,7 @@ impl Workspace {
         )
     }
 
-    fn render_workbench_status(&self, width: Pixels, window: &Window, cx: &App) -> impl IntoElement + use<> {
+    fn render_workbench_status(&self, width: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (location, layout, bell, warning) = if let Some(tab) = self.tabs.active() {
             let ids = tab.panes.leaves();
             let bell = self.bell_cue.and_then(|(pane, until)| {
@@ -1642,10 +1648,7 @@ impl Workspace {
                     .child(div().w(px(6.)).h(px(10.)).bg(rgb(c.accent)))
                     .child(format!("{} {}", ui_theme.code(), ui_theme.name().to_uppercase()))
                     .tooltip(crate::design::components::tooltip(self.tr("Next interface theme"), None))
-                    .on_click(|_, _, cx| {
-                        crate::design::set_theme(crate::design::theme().next());
-                        cx.refresh_windows();
-                    })))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_ui_theme(crate::design::theme().next(), cx)))))
     }
 
     fn render_find(&self, find: &FindBar, cx: &mut Context<Self>) -> impl IntoElement + use<> {

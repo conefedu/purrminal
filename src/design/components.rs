@@ -15,6 +15,22 @@ use gpui::*;
 use super::tk;
 use super::tokens::{Cuts, Elevation, Spring, TypeStyle, cut, easing, mix, motion, typ};
 
+/// Animate `el` unless the user reduced motion; then render `animator(el, still)`.
+/// Use `still = 1.` for transitions (final frame) and a calm phase for loops.
+pub fn animated<E: IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    animation: Animation,
+    still: f32,
+    animator: impl Fn(E, f32) -> E + 'static,
+) -> AnyElement {
+    if super::motion_enabled() {
+        el.with_animation(id, animation, animator).into_any_element()
+    } else {
+        animator(el, still).into_any_element()
+    }
+}
+
 pub fn hx(c: u32) -> Hsla {
     rgb(c).into()
 }
@@ -250,22 +266,24 @@ pub fn brackets(color: u32, arm: f32, weight: f32) -> impl IntoElement {
 /// restarts the animation each time it reappears.
 pub fn focus_ring(id: impl Into<ElementId>) -> impl IntoElement {
     let accent = tk().c.accent;
-    div()
+    let ring = div()
         .absolute()
         .top(px(-3.))
         .left(px(-3.))
         .right(px(-3.))
         .bottom(px(-3.))
-        .child(brackets(accent, 7., 1.5))
-        .with_animation(
-            id,
-            Animation::new(Spring::SNAPPY.settle_time()),
-            |el, t| {
+        .child(brackets(accent, 7., 1.5));
+    animated(
+        ring,
+        id,
+        Animation::new(Spring::SNAPPY.settle_time()),
+        1.,
+        |el, t| {
                 let d = Spring::SNAPPY.easing()(t);
                 let out = px(-3. - 5. * (1. - d));
                 el.top(out).left(out).right(out).bottom(out).opacity(d.clamp(0., 1.))
             },
-        )
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,24 +569,18 @@ pub fn toast(id: impl Into<ElementId>, tone: Tone, title: impl Into<SharedString
                 .child(text_style(div(), typ::BODY).text_color(rgb(c.text)).font_weight(FontWeight::MEDIUM).child(title.into()))
                 .child(text_style(div(), typ::SMALL).text_color(rgb(c.text_muted)).child(body.into())),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(3.))
-                .bottom_0()
-                .h(px(2.))
-                .w_full()
-                .bg(rgb(tone_c))
-                .opacity(0.55)
-                .with_animation(
-                    ElementId::Name(format!("{id:?}-countdown").into()),
-                    Animation::new(lifetime),
-                    |el, d| el.w(relative(1. - d)),
-                ),
-        );
-    div().child(card).with_animation(
+        .child(animated(
+            div().absolute().left(px(3.)).bottom_0().h(px(2.)).w_full().bg(rgb(tone_c)).opacity(0.55),
+            ElementId::Name(format!("{id:?}-countdown").into()),
+            Animation::new(lifetime),
+            0.,
+            |el, d| el.w(relative(1. - d)),
+        ));
+    animated(
+        div().child(card),
         id,
         Animation::new(motion::SLOW).with_easing(easing::enter),
+        1.,
         |el, d| el.ml(px(40. * (1. - d))).opacity(d),
     )
 }
@@ -599,9 +611,11 @@ pub fn input_frame(id: impl Into<ElementId>, label: impl AsRef<str>, content: im
 
 /// A blinking block caret for input demos and prompts.
 pub fn caret(id: impl Into<ElementId>) -> impl IntoElement {
-    div().w(px(7.)).h(px(15.)).bg(rgb(tk().c.accent)).with_animation(
+    animated(
+        div().w(px(7.)).h(px(15.)).bg(rgb(tk().c.accent)),
         id,
         Animation::new(Duration::from_millis(1100)).repeat(),
+        0.,
         |el, d| el.opacity(if d < 0.55 { 1. } else { 0.15 }),
     )
 }
@@ -718,23 +732,17 @@ pub fn toggle(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .bg(rgb(if on { c.accent_wash } else { c.sunken }))
         .border_1()
         .border_color(rgb(if on { c.accent } else { c.line_strong }))
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .w(px(12.))
-                .h(px(12.))
-                .bg(rgb(if on { c.accent } else { c.text_faint }))
-                .with_animation(
-                    ElementId::Name(format!("{id:?}-{on}").into()),
-                    Animation::new(Spring::SNAPPY.settle_time()),
-                    move |el, t| {
-                        let d = Spring::SNAPPY.easing()(t);
-                        let (a, b) = if on { (2., 18.) } else { (18., 2.) };
-                        el.left(px(a + (b - a) * d))
-                    },
-                ),
-        )
+        .child(animated(
+            div().absolute().top(px(2.)).w(px(12.)).h(px(12.)).bg(rgb(if on { c.accent } else { c.text_faint })),
+            ElementId::Name(format!("{id:?}-{on}").into()),
+            Animation::new(Spring::SNAPPY.settle_time()),
+            1.,
+            move |el, t| {
+                let d = Spring::SNAPPY.easing()(t);
+                let (a, b) = if on { (2., 18.) } else { (18., 2.) };
+                el.left(px(a + (b - a) * d))
+            },
+        ))
 }
 
 /// Segmented meter, e.g. for throughput or scrollback fill.

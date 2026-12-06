@@ -1100,3 +1100,35 @@ fn opaque_preservation_does_not_graft_fields_into_migrations_or_unguarded_writes
     config.save(&path).unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), config.to_toml_string().unwrap());
 }
+
+#[test]
+fn ui_theme_and_reduce_motion_are_optional_and_round_trip() {
+    let base = Config::from_toml_str("version = 1").unwrap();
+    assert_eq!(base.appearance.ui_theme, None);
+    assert_eq!(base.appearance.reduce_motion, None);
+    let text = base.to_toml_string().unwrap();
+    assert!(!text.contains("ui_theme") && !text.contains("reduce_motion"));
+    for theme in ["graphite", "Halcyon", "future-theme"] {
+        let raw = format!("version = 1\n[appearance]\nui_theme = {theme:?}\nreduce_motion = true\n");
+        let config = Config::from_toml_str(&raw).unwrap();
+        let decoded = Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+        assert_eq!(decoded.appearance.ui_theme.as_deref(), Some(theme));
+        assert_eq!(decoded.appearance.reduce_motion, Some(true));
+    }
+}
+
+#[test]
+fn guarded_save_clears_ui_theme_without_touching_opaque_appearance_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = "version = 1\n[appearance]\nui_theme = \"ember\"\nfuture_key = 7\n";
+    std::fs::write(&path, text).unwrap();
+    let (mut config, snapshot) = Config::load_with_snapshot(&path).unwrap();
+    assert_eq!(config.appearance.ui_theme.as_deref(), Some("ember"));
+    config.appearance.ui_theme = None;
+    let saved = config.save_if_unchanged(&path, snapshot.as_deref()).unwrap();
+    let table: toml::Table = saved.parse().unwrap();
+    let appearance = table["appearance"].as_table().unwrap();
+    assert!(!appearance.contains_key("ui_theme"));
+    assert_eq!(appearance["future_key"].as_integer(), Some(7));
+}

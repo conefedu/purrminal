@@ -73,11 +73,34 @@ impl Workspace {
         if self.home { self.close_home(window, cx) } else { self.open_home(cx) }
     }
 
+    /// Quick theme switch (status chip, Home, gallery, onboarding). Saved right
+    /// away unless Settings has unsaved edits, which then carry it on Save.
+    pub(super) fn set_ui_theme(&mut self, t: UiTheme, cx: &mut Context<Self>) {
+        set_theme(t);
+        self.config.appearance.ui_theme = Some(t.name().to_ascii_lowercase());
+        self.persist_quick_setting();
+        cx.refresh_windows();
+    }
+
+    pub(super) fn persist_quick_setting(&mut self) {
+        #[cfg(feature = "settings-ui")]
+        if matches!(self.settings_save_state.get(),
+            crate::settings_view::SaveIndicator::Edited | crate::settings_view::SaveIndicator::Failed(_))
+        {
+            return;
+        }
+        if self.config_file.save_blocker().is_none() && let Err(e) = self.config_file.save(&self.config) {
+            log::warn!("could not save the interface theme: {e:?}");
+        }
+    }
+
     pub(super) fn open_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "settings-ui")]
+        self.dismiss_settings();
         let gallery = cx.new(Gallery::new);
         self.gallery_subscription = Some(cx.subscribe_in(&gallery, window, |this, _, ev, window, cx| match ev {
             crate::design::gallery::GalleryEvent::Close => this.close_gallery(window, cx),
-            crate::design::gallery::GalleryEvent::ThemeChanged => cx.notify(),
+            crate::design::gallery::GalleryEvent::ThemeChanged => this.set_ui_theme(theme(), cx),
         }));
         gallery.read(cx).focus(window);
         self.gallery = Some(gallery);
@@ -178,10 +201,7 @@ impl Workspace {
                     .child(text_style(div(), typ::MICRO).text_color(rgb(if active { c.accent } else { c.text_faint })).child(t.code())),
             )
             .child(chamfer(Cuts::tab(cut::SM), Some(c.surface), Some(if active { c.accent } else { c.line }), Some(c.line_strong)))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                set_theme(t);
-                cx.refresh_windows();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_ui_theme(t, cx)))
     }
 
     pub(super) fn render_welcome(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -118,6 +118,15 @@ pub struct Appearance {
     /// Interface language tag. Unknown tags are preserved; the UI falls back to English.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Purrminal interface (chrome) theme: `graphite`, `vellum`, `ember` or
+    /// `halcyon`. Independent of the terminal color scheme. Unknown names are
+    /// preserved; the UI falls back to its default theme.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_theme: Option<String>,
+    /// Reduce interface motion (ambient loops, parallax, slide-ins). `None`
+    /// follows `PURRMINAL_REDUCE_MOTION` and the desktop setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
     pub font: String,
     pub fallback_font: Option<String>,
     pub font_size: f32,
@@ -156,6 +165,8 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             language: None,
+            ui_theme: None,
+            reduce_motion: None,
             font: default_font().into(),
             fallback_font: None,
             font_size: DEFAULT_FONT_SIZE,

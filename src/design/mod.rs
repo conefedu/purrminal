@@ -10,9 +10,10 @@
 pub mod components;
 pub mod gallery;
 pub mod mark;
+pub mod preview;
 pub mod tokens;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub use tokens::{Tokens, UiTheme};
 
@@ -39,14 +40,84 @@ pub fn tk() -> &'static Tokens {
 
 /// Apply `PURRMINAL_UI_THEME` if set and valid.
 pub fn init_from_env() {
-    if let Some(t) = std::env::var(THEME_ENV).ok().as_deref().and_then(UiTheme::parse) {
+    if let Some(t) = env_theme() {
         set_theme(t);
     }
+}
+
+fn env_theme() -> Option<UiTheme> {
+    std::env::var(THEME_ENV).ok().as_deref().and_then(UiTheme::parse)
+}
+
+/// `1`/`true` reduces motion, `0`/`false` forces full motion.
+pub const REDUCE_MOTION_ENV: &str = "PURRMINAL_REDUCE_MOTION";
+
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// False when the user asked for reduced motion. Builders render the final
+/// (or a calm, static) frame instead of animating.
+pub fn motion_enabled() -> bool {
+    !REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn set_reduce_motion(reduce: bool) {
+    REDUCE_MOTION.store(reduce, Ordering::Relaxed);
+}
+
+fn parse_flag(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// The desktop's reduced-motion preference. Linux: GNOME/GTK
+/// `enable-animations = false`; other platforms are not queried yet.
+fn desktop_reduces_motion() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
+    })
+}
+
+/// Resolve reduced motion: config, then `PURRMINAL_REDUCE_MOTION`, then the desktop.
+pub fn resolve_reduce_motion(config: Option<bool>, env: Option<&str>, desktop: impl FnOnce() -> bool) -> bool {
+    config.or_else(|| env.and_then(parse_flag)).unwrap_or_else(desktop)
+}
+
+/// Apply the interface theme and motion preference from settings. At startup
+/// `PURRMINAL_UI_THEME` wins over the saved theme; later edits always apply.
+pub fn apply_appearance(a: &purrminal_config::Appearance, startup: bool) {
+    let saved = a.ui_theme.as_deref().and_then(UiTheme::parse);
+    let theme = if startup { env_theme().or(saved) } else { saved };
+    set_theme(theme.unwrap_or(UiTheme::Graphite));
+    let env = std::env::var(REDUCE_MOTION_ENV).ok();
+    set_reduce_motion(resolve_reduce_motion(a.reduce_motion, env.as_deref(), desktop_reduces_motion));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduce_motion_precedence_is_config_env_desktop() {
+        assert!(resolve_reduce_motion(Some(true), Some("0"), || false));
+        assert!(!resolve_reduce_motion(Some(false), Some("1"), || true));
+        assert!(resolve_reduce_motion(None, Some("yes"), || false));
+        assert!(!resolve_reduce_motion(None, Some("off"), || true));
+        assert!(resolve_reduce_motion(None, Some("maybe"), || true));
+        assert!(!resolve_reduce_motion(None, None, || false));
+    }
 
     #[test]
     fn theme_switch_round_trips() {
