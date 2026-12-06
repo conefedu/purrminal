@@ -319,19 +319,19 @@ impl Workspace {
             self.bell_context_since = Instant::now();
         }
         self.copy_drag.set_preference(config.terminal.copy_on_select);
-        self.ix.motion = crate::motion::Motion::new(config.appearance.reduced_motion);
         self.matcher.set_keymap(Self::keymap_for(&config));
         let configured_font = config.appearance.effective_font_size();
         // Keep temporary keyboard zoom for an unrelated settings edit.
         if configured_font != self.config.appearance.effective_font_size() {
             self.set_font_size(configured_font, cx);
         }
-        if self.config.appearance.ui_theme != config.appearance.ui_theme
-            || self.config.appearance.reduce_motion != config.appearance.reduce_motion
-        {
-            crate::design::apply_appearance(&config.appearance, false);
+        if self.config.appearance.ui_theme != config.appearance.ui_theme {
+            crate::design::set_theme(crate::design::saved_theme(&config.appearance));
             cx.refresh_windows();
         }
+        // One reduced-motion switch for design-system and interaction motion.
+        crate::design::apply_motion(&config.appearance);
+        self.ix.motion = crate::motion::Motion::new(!crate::design::motion_enabled());
         if self.config.appearance.tabs_location != config.appearance.tabs_location {
             // An active drag's origin belongs to the old content geometry.
             self.divider_drag = None;

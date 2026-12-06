@@ -90,9 +90,10 @@ fn desktop_reduces_motion() -> bool {
     })
 }
 
-/// Resolve reduced motion: config, then `PURRMINAL_REDUCE_MOTION`, then the desktop.
-pub fn resolve_reduce_motion(config: Option<bool>, env: Option<&str>, desktop: impl FnOnce() -> bool) -> bool {
-    config.or_else(|| env.and_then(parse_flag)).unwrap_or_else(desktop)
+/// Resolve reduced motion. The Settings switch (`appearance.reduced_motion`)
+/// always wins when on; otherwise `PURRMINAL_REDUCE_MOTION`, then the desktop.
+pub fn resolve_reduce_motion(config: bool, env: Option<&str>, desktop: impl FnOnce() -> bool) -> bool {
+    config || env.and_then(parse_flag).unwrap_or_else(desktop)
 }
 
 /// Apply the interface theme and motion preference from settings. At startup
@@ -101,8 +102,18 @@ pub fn apply_appearance(a: &purrminal_config::Appearance, startup: bool) {
     let saved = a.ui_theme.as_deref().and_then(UiTheme::parse);
     let theme = if startup { env_theme().or(saved) } else { saved };
     set_theme(theme.unwrap_or(UiTheme::Graphite));
+    apply_motion(a);
+}
+
+/// The saved interface theme, or the default for a missing/unknown name.
+pub fn saved_theme(a: &purrminal_config::Appearance) -> UiTheme {
+    a.ui_theme.as_deref().and_then(UiTheme::parse).unwrap_or(UiTheme::Graphite)
+}
+
+/// The central reduced-motion switch: Settings, then env, then desktop.
+pub fn apply_motion(a: &purrminal_config::Appearance) {
     let env = std::env::var(REDUCE_MOTION_ENV).ok();
-    set_reduce_motion(resolve_reduce_motion(a.reduce_motion, env.as_deref(), desktop_reduces_motion));
+    set_reduce_motion(resolve_reduce_motion(a.reduced_motion, env.as_deref(), desktop_reduces_motion));
 }
 
 #[cfg(test)]
@@ -110,13 +121,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reduce_motion_precedence_is_config_env_desktop() {
-        assert!(resolve_reduce_motion(Some(true), Some("0"), || false));
-        assert!(!resolve_reduce_motion(Some(false), Some("1"), || true));
-        assert!(resolve_reduce_motion(None, Some("yes"), || false));
-        assert!(!resolve_reduce_motion(None, Some("off"), || true));
-        assert!(resolve_reduce_motion(None, Some("maybe"), || true));
-        assert!(!resolve_reduce_motion(None, None, || false));
+    fn reduced_motion_precedence_is_setting_env_desktop() {
+        assert!(resolve_reduce_motion(true, Some("0"), || false));
+        assert!(resolve_reduce_motion(false, Some("yes"), || false));
+        assert!(!resolve_reduce_motion(false, Some("off"), || true));
+        assert!(resolve_reduce_motion(false, Some("maybe"), || true));
+        assert!(!resolve_reduce_motion(false, None, || false));
     }
 
     #[test]

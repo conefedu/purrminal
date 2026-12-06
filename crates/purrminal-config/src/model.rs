@@ -142,10 +142,6 @@ pub struct Appearance {
     /// preserved; the UI falls back to its default theme.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_theme: Option<String>,
-    /// Reduce interface motion (ambient loops, parallax, slide-ins). `None`
-    /// follows `PURRMINAL_REDUCE_MOTION` and the desktop setting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reduce_motion: Option<bool>,
     pub font: String,
     pub fallback_font: Option<String>,
     pub font_size: f32,
@@ -191,7 +187,6 @@ impl Default for Appearance {
         Self {
             language: None,
             ui_theme: None,
-            reduce_motion: None,
             font: default_font().into(),
             fallback_font: None,
             font_size: DEFAULT_FONT_SIZE,
