@@ -1,0 +1,76 @@
+//! UI probe for scripted checks (see `crate::ui_probe`).
+use super::*;
+use crate::ui_probe::{Probe, ProbePalette, ProbeTab};
+
+impl Workspace {
+    pub(super) fn probe(&self, cx: &App) -> Probe {
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| ProbeTab {
+                title: tab
+                    .name
+                    .clone()
+                    .or_else(|| self.terminals.get(&tab.focused).map(|t| t.read(cx).title.clone()))
+                    .unwrap_or_default(),
+                pinned: self.tabs.is_pinned(i),
+                panes: tab.panes.leaves().len(),
+            })
+            .collect();
+        let palette = self.ix.palette.as_ref().map(|p| ProbePalette {
+            query: p.entry.text().to_string(),
+            scope: p.model.scope().map(|s| s.label().to_string()),
+            selected: p.model.selected().map(|i| i.title.clone()),
+            total: p.model.hits().len(),
+            results: p.model.hits().iter().take(10).filter_map(|h| p.model.items().get(h.item)).map(|i| i.title.clone()).collect(),
+        });
+        #[cfg(feature = "settings-ui")]
+        let (settings, recording_hotkey, hotkey_clashes) = match &self.settings {
+            Some(view) => {
+                let v = view.read(cx);
+                (Some(v.section_label().to_string()), v.recording_hotkey(), v.pending_clashes())
+            }
+            None => (None, false, Vec::new()),
+        };
+        #[cfg(not(feature = "settings-ui"))]
+        let (settings, recording_hotkey, hotkey_clashes) = (None, false, Vec::new());
+        let km = self.config.keymap(purrminal_keymap::Platform::current());
+        let hotkey_overrides = self
+            .config
+            .hotkeys
+            .keys()
+            .map(|a| format!("{a}={}", km.get(a).iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")))
+            .collect();
+        Probe {
+            flavor: match self.flavor {
+                Flavor::Normal => "normal".into(),
+                Flavor::Quake => "quake".into(),
+            },
+            active_tab: self.tabs.active_index(),
+            tabs,
+            palette,
+            settings,
+            recording_hotkey,
+            hotkey_clashes,
+            hotkey_overrides,
+            menu_open: self.ix.menu.is_some(),
+            renaming: self.ix.rename.is_some(),
+            toasts: self.ix.toasts.iter().map(|t| t.title.clone()).collect(),
+        }
+    }
+
+    /// Write the probe when probing is on, this window has focus, and the
+    /// state changed since the last write.
+    pub(super) fn write_probe(&mut self, window: &Window, cx: &App) {
+        let Some(path) = crate::ui_probe::path() else { return };
+        if !window.is_window_active() && path.exists() {
+            return;
+        }
+        let text = self.probe(cx).to_toml();
+        if text != self.ix.probe_last {
+            Probe::write(&text, &path);
+            self.ix.probe_last = text;
+        }
+    }
+}

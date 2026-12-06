@@ -536,6 +536,14 @@ pub fn tooltip(title: impl Into<SharedString>, shortcut: Option<&str>) -> impl F
     move |_, cx| cx.new(|_| TooltipView { title: title.clone(), shortcut: shortcut.clone(), detail: None }).into()
 }
 
+/// [`tooltip`] with a secondary detail line.
+pub fn tooltip_detail(title: impl Into<SharedString>, shortcut: Option<&str>, detail: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let title = title.into();
+    let detail: SharedString = detail.into();
+    let shortcut: Option<SharedString> = shortcut.map(|s| s.to_string().into());
+    move |_, cx| cx.new(|_| TooltipView { title: title.clone(), shortcut: shortcut.clone(), detail: Some(detail.clone()) }).into()
+}
+
 /// A toast: tone strip, title, body, auto-dismiss progress. `elapsed` in 0..=1
 /// draws the countdown bar; the enter motion slides from the right.
 pub fn toast(id: impl Into<ElementId>, tone: Tone, title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration) -> impl IntoElement {

@@ -38,6 +38,12 @@ pub enum Action {
     ClosePane,
     ToggleFullscreen,
     Settings,
+    /// Connection manager (Purrminal-only id).
+    Connections,
+    /// Tabby's "Show Serial connections": the manager filtered to serial.
+    SerialConnections,
+    /// SFTP side panel for the focused SSH pane.
+    OpenSftp,
     /// Purrminal: fuzzy command palette over actions, profiles, themes and recent hosts.
     CommandPalette,
     /// Tabby `pane-focus-all`: broadcast typed input to every pane in the tab.
@@ -47,6 +53,10 @@ pub enum Action {
     ReopenTab,
     /// Clear the active pane's scrollback.
     Clear,
+    /// Purrminal: show or hide the dropdown (Quake) terminal.
+    QuakeToggle,
+    /// Purrminal: move the active tab into a new window.
+    TearOffTab,
 }
 
 impl Action {
@@ -87,12 +97,17 @@ impl Action {
             Action::ClosePane => "close-pane".into(),
             Action::ToggleFullscreen => "toggle-fullscreen".into(),
             Action::Settings => "settings".into(),
+            Action::Connections => CONNECTIONS_ID.into(),
+            Action::SerialConnections => "serial".into(),
+            Action::OpenSftp => "open-sftp".into(),
             Action::CommandPalette => "purrminal-command-palette".into(),
             Action::PaneFocusAll => "pane-focus-all".into(),
             Action::PinTab => "pin-tab".into(),
             Action::RenameTab => "rename-tab".into(),
             Action::ReopenTab => "reopen-tab".into(),
             Action::Clear => "clear".into(),
+            Action::QuakeToggle => "purrminal-quake".into(),
+            Action::TearOffTab => "purrminal-tab-new-window".into(),
         }
     }
 
@@ -104,6 +119,9 @@ impl Action {
         ALL.iter().copied().find(|a| a.id() == id)
     }
 }
+
+/// Purrminal's own action id for the connection manager (Tabby has none).
+pub const CONNECTIONS_ID: &str = "purrminal-connections";
 
 /// All actions except `SelectTab(n)`.
 pub const ALL: &[Action] = &[
@@ -140,16 +158,21 @@ pub const ALL: &[Action] = &[
     Action::ClosePane,
     Action::ToggleFullscreen,
     Action::Settings,
+    Action::Connections,
+    Action::SerialConnections,
+    Action::OpenSftp,
     Action::CommandPalette,
     Action::PaneFocusAll,
     Action::PinTab,
     Action::RenameTab,
     Action::ReopenTab,
     Action::Clear,
+    Action::QuakeToggle,
+    Action::TearOffTab,
 ];
 
 /// Purrminal-only actions (not in Tabby's hotkey table) and their default keys.
-pub const EXTENSION_DEFAULTS: &[(&str, &[&str])] = &[("purrminal-command-palette", &["F1", "Ctrl-Shift-K"])];
+pub const EXTENSION_DEFAULTS: &[(&str, &[&str])] = &[("purrminal-command-palette", &["F1", "Ctrl-Shift-K"]), (CONNECTIONS_ID, &["Ctrl-Shift-O"])];
 
 impl Action {
     /// Palette title and search aliases (English + 中文).
@@ -157,6 +180,9 @@ impl Action {
         // (title, group, keywords)
         match self {
             Action::NewTab => ("New tab", "Tabs", "create open terminal 新建 标签 终端"),
+            Action::Connections => ("Connections…", "Connections", "ssh serial telnet hosts manager quick connect 连接 管理 主机 远程"),
+            Action::SerialConnections => ("Serial connections", "Connections", "serial uart tty baud com 串口 连接"),
+            Action::OpenSftp => ("Open SFTP panel", "Connections", "sftp files upload download transfer 文件 上传 下载 传输"),
             Action::ProfileSelector => ("Open profile…", "Connections", "connect ssh host profile picker 连接 配置 主机"),
             Action::Workbench => ("Open VECTOR deck", "Workspace", "deck workbench sessions 工作台"),
             Action::CloseTab => ("Close tab", "Tabs", "close remove 关闭 标签"),
@@ -196,6 +222,8 @@ impl Action {
             Action::RenameTab => ("Rename tab", "Tabs", "title label name 重命名 标签"),
             Action::ReopenTab => ("Reopen closed tab", "Tabs", "undo restore 恢复 重新打开 标签"),
             Action::Clear => ("Clear scrollback", "Edit", "reset history clean 清屏 清除"),
+            Action::QuakeToggle => ("Toggle dropdown terminal", "Windows", "quake guake dropdown hotkey 下拉 终端"),
+            Action::TearOffTab => ("Move tab to new window", "Windows", "tear off detach window 拆分 新窗口 移动"),
         }
     }
 }
@@ -219,8 +247,7 @@ mod tests {
         let ids: Vec<&str> = purrminal_keymap::ACTIONS.iter().map(|(id, _)| *id).collect();
         for a in ALL {
             let id = a.id();
-            if EXTENSION_DEFAULTS.iter().any(|(ext, _)| *ext == id) {
-                assert!(id.starts_with("purrminal-"), "{id}");
+            if id.starts_with("purrminal-") {
                 continue;
             }
             assert!(ids.contains(&id.as_str()), "{} not a Tabby action", a.id());

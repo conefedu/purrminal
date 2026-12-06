@@ -1130,3 +1130,19 @@ fn guarded_save_clears_ui_theme_without_touching_opaque_appearance_keys() {
     assert!(!appearance.contains_key("ui_theme"));
     assert_eq!(appearance["future_key"].as_integer(), Some(7));
 }
+
+#[test]
+fn tags_and_favorite_roundtrip_and_stay_optional() {
+    let mut c = Config::default();
+    let mut p = Profile::new("ssh:x", "X", ProfileKind::Ssh(SshOptions { host: "x".into(), ..Default::default() }));
+    p.tags = vec!["prod".into(), "db".into()];
+    p.favorite = true;
+    c.profiles.push(p);
+    let text = c.to_toml_string().unwrap();
+    assert!(text.contains("favorite = true"), "{text}");
+    let back = Config::from_toml_str(&text).unwrap();
+    assert_eq!(back, c);
+    // Profiles without the keys keep serializing without them.
+    let plain = Config::default().to_toml_string().unwrap();
+    assert!(!plain.contains("tags") && !plain.contains("favorite"));
+}

@@ -169,6 +169,18 @@ pub struct Appearance {
     /// Cursor blink and movement style (Purrminal extension).
     #[serde(skip_serializing_if = "CursorMotion::is_default")]
     pub cursor_motion: CursorMotion,
+    /// System-wide hotkey for the dropdown (Quake) terminal, Tabby notation
+    /// (`Ctrl-Alt-T`, `F12`). Unset = no global grab (Purrminal extension).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quake_hotkey: Option<String>,
+    /// Reopen the last tabs, splits and working directories on launch
+    /// (Purrminal extension).
+    #[serde(skip_serializing_if = "is_true")]
+    pub restore_session: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl Appearance {
@@ -206,6 +218,8 @@ impl Default for Appearance {
             hide_tab_index: false,
             hide_close_button: false,
             reduced_motion: false,
+            quake_hotkey: None,
+            restore_session: true,
             cursor_motion: CursorMotion::Smooth,
         }
     }
@@ -360,6 +374,12 @@ pub struct Profile {
     /// Per-profile color scheme override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
+    /// Free-form labels for the connection manager (`prod`, `db`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Pinned to the top of the connection manager.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
     #[serde(flatten)]
     pub kind: ProfileKind,
 }
@@ -384,6 +404,8 @@ impl Profile {
             behavior_on_session_end: SessionEndBehavior::Auto,
             weight: 0,
             color_scheme: None,
+            tags: vec![],
+            favorite: false,
             kind,
         }
     }
