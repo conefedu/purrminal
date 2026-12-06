@@ -49,7 +49,7 @@ pub fn segments(s: &LinkStats, width: Pixels) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{latency_tone, short_cipher, Tone};
 
     #[test]
     fn cipher_and_latency_formatting() {

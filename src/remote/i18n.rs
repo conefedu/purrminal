@@ -33,6 +33,23 @@ pub fn t(en: &str) -> &str {
     zh(en).unwrap_or(en)
 }
 
+/// For runtime strings from the model crates (error titles, field and stage
+/// labels): exact match, else `"<title> (via host)"` translated piecewise.
+pub fn td(s: &str) -> String {
+    if !is_chinese() {
+        return s.to_string();
+    }
+    if let Some(z) = zh(s) {
+        return z.to_string();
+    }
+    if let Some((head, via)) = s.split_once(" (via ") {
+        if let Some(z) = zh(head) {
+            return format!("{z}（经由 {}", via.replace(')', "）"));
+        }
+    }
+    s.to_string()
+}
+
 pub fn tf(template: &str, args: &[&dyn Display]) -> String {
     let mut out = String::new();
     let mut parts = t(template).split("{}");
@@ -46,6 +63,17 @@ pub fn tf(template: &str, args: &[&dyn Display]) -> String {
         out.push_str(part);
     }
     out
+}
+
+/// Quick-connect parse errors.
+pub fn quick_error(e: &purrminal_remote::quick::QuickError) -> String {
+    use purrminal_remote::quick::QuickError as Q;
+    match e {
+        Q::Empty => t("type user@host:port").to_string(),
+        Q::BadPort(p) => tf("port \"{}\" must be 1-65535", &[p]),
+        Q::BadHost(h) => tf("\"{}\" is not a valid host", &[h]),
+        Q::BadBaud(b) => tf("baud rate \"{}\" is not a number", &[b]),
+    }
 }
 
 /// "3m ago" / "3 分钟前".
@@ -70,7 +98,7 @@ mod tests {
 
     fn literals(src: &str) -> Vec<String> {
         let mut out = vec![];
-        for pat in ["t(\"", "tf(\""] {
+        for pat in ["t(\"", "tf(\"", "caps(\"", "label(\"", "badge(\"", "readout(\"", "counter(\""] {
             let mut rest = src;
             while let Some(i) = rest.find(pat) {
                 let ok_prefix = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric() && rest.as_bytes()[i - 1] != b'_';
@@ -110,6 +138,42 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "untranslated: {missing:#?}");
+    }
+
+    /// Strings produced at runtime by `purrminal-remote` (catalog sections,
+    /// editor fields, flow stages, error titles and hints).
+    const RUNTIME: &[&str] = &[
+        "Results", "Favorites", "Recent", "Ungrouped", "From ~/.ssh/config",
+        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Parity",
+        "LINK", "KEX", "TRUST", "AUTH", "SHELL", "SERIAL", "TELNET",
+        "Session ended", "Connection refused", "Host did not answer", "Host not found", "Network unreachable", "Timed out", "No known_hosts file",
+        "Unverified host", "Host key changed", "Host key rejected", "Authentication failed", "Key is locked", "Cannot load key", "ssh-agent unavailable",
+        "Server refused request", "Connection dropped", "known_hosts unreadable", "Forward failed", "Profile problem",
+        "Nothing is listening on that port. Check the port and that sshd is running.",
+        "A firewall may be dropping packets. Check the address or try a jump host.",
+        "The name did not resolve. Check spelling or DNS.",
+        "Check the address, VPN and proxy settings.",
+        "Raise the ready timeout in the profile, or check the network path.",
+        "Verify the fingerprint with the server owner, then trust it.",
+        "This can mean someone is intercepting the connection. If the server was reinstalled, remove the old line from known_hosts.",
+        "Check the user name, or add a key / password to the profile.",
+        "Check the key path in the profile.",
+        "Start ssh-agent or pick another auth method.",
+        "Owner", "Other", "Read", "Write", "Execute",
+        "Name can't be empty", "Name can't contain /", "Name can't be . or ..", "Something with that name already exists here", "Same name as before",
+        "give the connection a name", "group no longer exists", "required", "host only — put the user in the User field", "1-65535",
+        "required, e.g. /dev/ttyUSB0 or COM3", "a positive number", "5, 6, 7 or 8", "a profile cannot jump through itself",
+        "would create a jump loop or is not an SSH profile",
+        "no agent (SSH_AUTH_SOCK unset)",
+    ];
+
+    #[test]
+    fn runtime_strings_have_translations() {
+        let missing: Vec<_> = RUNTIME.iter().filter(|s| zh(s).is_none()).collect();
+        assert!(missing.is_empty(), "untranslated: {missing:#?}");
+        set_chinese(true);
+        assert_eq!(td("Connection refused (via j@b:22)"), "连接被拒绝（经由 j@b:22）");
+        set_chinese(false);
     }
 
     #[test]

@@ -409,7 +409,7 @@ impl RemoteHub {
         let fav = p.favorite;
         let name = p.name.clone();
         if self.persist(config, cx).is_ok() {
-            self.flash(if fav { format!("★ {name} pinned") } else { format!("{name} unpinned") });
+            self.flash(if fav { i18n::tf("★ {} pinned", &[&name]) } else { i18n::tf("{} unpinned", &[&name]) });
         }
     }
 
@@ -422,10 +422,10 @@ impl RemoteHub {
             Ok(_) => Ok(()),
             Err(e) => {
                 let msg = match e {
-                    crate::config_file::SaveFailure::Blocked => "Saved for this session only (settings file is read-only)",
-                    crate::config_file::SaveFailure::Changed => "Settings file changed on disk; change kept for this session",
-                    crate::config_file::SaveFailure::Busy => "Settings are being saved elsewhere; try again",
-                    crate::config_file::SaveFailure::Other => "Could not write the settings file",
+                    crate::config_file::SaveFailure::Blocked => i18n::t("Saved for this session only (settings file is read-only)"),
+                    crate::config_file::SaveFailure::Changed => i18n::t("Settings file changed on disk; change kept for this session"),
+                    crate::config_file::SaveFailure::Busy => i18n::t("Settings are being saved elsewhere; try again"),
+                    crate::config_file::SaveFailure::Other => i18n::t("Could not write the settings file"),
                 };
                 self.flash(msg);
                 Err(msg.into())
@@ -442,7 +442,7 @@ impl RemoteHub {
                 self.connect(profile, window, cx);
             }
             Err(e) => {
-                self.quick_error = Some(e.to_string());
+                self.quick_error = Some(i18n::quick_error(&e));
                 cx.notify();
             }
         }
@@ -580,7 +580,7 @@ impl RemoteHub {
         let profile = card.profile.clone();
         let secrets = card.secrets.clone();
         for e in &session.forward_errors {
-            self.toast = Some((format!("forward failed: {e}"), Instant::now()));
+            self.toast = Some((i18n::tf("forward failed: {}", &[&e]), Instant::now()));
         }
         let control = session.control();
         let description = match &profile.kind {
@@ -749,7 +749,7 @@ impl RemoteHub {
             }
         }
         for (pane, profile, link) in respawn {
-            self.flash(format!("{} reconnected", profile.name));
+            self.flash(i18n::tf("{} reconnected", &[&profile.name]));
             cx.emit(RemoteEvent::Respawn { pane, profile, link: Rc::new(RefCell::new(Some(link))) });
             dirty = true;
         }
@@ -881,7 +881,7 @@ impl RemoteHub {
             self.selected = Some(i);
             self.scroll.scroll_to_item(i);
         }
-        self.flash(format!("{} saved", profile.name));
+        self.flash(i18n::tf("{} saved", &[&profile.name]));
         if connect_after {
             self.connect(profile, window, cx);
         }
@@ -894,7 +894,7 @@ impl RemoteHub {
         let Some(i) = next.profiles.iter().position(|p| p.id == id) else { return };
         let gone = next.profiles.remove(i);
         let _ = self.persist(next, cx);
-        self.flash(format!("{} deleted", gone.name));
+        self.flash(i18n::tf("{} deleted", &[&gone.name]));
     }
 }
 

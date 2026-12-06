@@ -613,11 +613,11 @@ impl Render for SftpPanel {
         let transfers = self.queue.items.iter().rev().take(6).map(|tr| {
             let id = tr.id;
             let (tone, status) = match &tr.state {
-                TransferState::Queued => (tc.text_faint, "queued".to_string()),
+                TransferState::Queued => (tc.text_faint, t("queued").to_string()),
                 TransferState::Running => (tc.signal, format!("{} · {}", humanize::rate(tr.rate), tr.eta_secs().map(humanize::eta).unwrap_or_else(|| "…".into()))),
-                TransferState::Done { elapsed_ms } => (tc.success, format!("done · {:.1}s", *elapsed_ms as f32 / 1000.)),
+                TransferState::Done { elapsed_ms } => (tc.success, tf("done · {}s", &[&format!("{:.1}", *elapsed_ms as f32 / 1000.)])),
                 TransferState::Failed(e) => (tc.danger, e.clone()),
-                TransferState::Cancelled => (tc.text_faint, "cancelled".into()),
+                TransferState::Cancelled => (tc.text_faint, t("cancelled").into()),
             };
             let running = !tr.state.finished();
             div()
@@ -749,7 +749,7 @@ impl Render for SftpPanel {
                         })))
                     })
                     .children(rows)
-                    .when(self.loading, |d| d.child(div().p(px(10.)).font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child("reading…")))
+                    .when(self.loading, |d| d.child(div().p(px(10.)).font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child(t("reading…"))))
                     .when_some(self.error.clone(), |d, e| d.child(div().m(px(10.)).p(px(8.)).border_l_2().border_color(hx(tc.danger)).bg(hxa(tc.danger, 0.08)).text_size(px(12.)).text_color(hx(tc.danger)).child(e))),
             )
             .child(
@@ -764,9 +764,9 @@ impl Render for SftpPanel {
                     .font_family(MONO)
                     .text_size(px(10.))
                     .text_color(hx(tc.text_faint))
-                    .child(dc::status_segment("Items", format!("{:02}", vis.len()), None))
-                    .when(hidden > 0, |d| d.child(dc::status_segment("Hidden", format!("{hidden:02}"), None)))
-                    .when(self.follow, |d| d.child(dc::status_segment("Follow", "cwd", Some(Tone::Accent))))
+                    .child(dc::status_segment(t("Items"), format!("{:02}", vis.len()), None))
+                    .when(hidden > 0, |d| d.child(dc::status_segment(t("Hidden"), format!("{hidden:02}"), None)))
+                    .when(self.follow, |d| d.child(dc::status_segment(t("Follow"), "cwd", Some(Tone::Accent))))
                     .child(div().flex_1())
                     .child(caps("drop files to upload")),
             )
@@ -784,7 +784,7 @@ impl Render for SftpPanel {
                                 .px(px(10.))
                                 .h(px(26.))
                                 .child(label("Transfers"))
-                                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.signal)).child(if active > 0 { format!("{active} active") } else { "idle".into() }))
+                                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.signal)).child(if active > 0 { tf("{} active", &[&active]) } else { t("idle").into() }))
                                 .child(div().flex_1())
                                 .when_some(overall, |d, f| d.child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted)).child(format!("{:.0}%", f * 100.))))
                                 .child(div().id("tx-clear").font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).cursor_pointer().hover(|d| d.text_color(hx(tc.text))).child(caps("clear")).on_click(cx.listener(|this, _, _, cx| {

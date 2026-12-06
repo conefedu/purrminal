@@ -10,6 +10,7 @@ use purrminal_remote::editor::{DraftKind, Field};
 use purrminal_remote::flow::{ErrorClass, FlowState, HostKeyView, Secret, Stage};
 use purrminal_remote::humanize;
 
+use super::i18n::{t, tf};
 use super::style::*;
 use super::text_field::TextField;
 use super::{ConnectCard, EditState, Mode, Pane, RemoteHub};
@@ -135,6 +136,15 @@ impl RemoteHub {
                 if let Some(id) = self.selected_id() {
                     self.toggle_favorite(&id, cx);
                 }
+                return;
+            }
+            ("i", true) => {
+                let ids: Vec<String> = if shift {
+                    self.imports.iter().map(|p| p.id.clone()).collect()
+                } else {
+                    self.selected_id().filter(|id| self.imports.iter().any(|p| &p.id == id)).into_iter().collect()
+                };
+                self.import_hosts(ids, cx);
                 return;
             }
             ("delete", _) => {
@@ -304,7 +314,9 @@ impl RemoteHub {
             .child(self.counter("SSH", count(Kind::Ssh), kind_color(Kind::Ssh)))
             .child(self.counter("Serial", count(Kind::Serial), kind_color(Kind::Serial)))
             .child(self.counter("Telnet", count(Kind::Telnet), kind_color(Kind::Telnet)))
+            .when(!self.imports.is_empty(), |d| d.child(self.counter("ssh_config", self.imports.len(), tc.info)))
             .child(div().flex_1())
+            .child(self.render_agent_chip())
             .child(
                 div()
                     .flex()
@@ -314,6 +326,95 @@ impl RemoteHub {
                     .child(label("Live links"))
                     .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(format!("{live:02}"))),
             )
+    }
+
+    fn render_agent_chip(&self) -> impl IntoElement {
+        let tc = tk();
+        let a = &self.agent;
+        let (dot, text) = if !a.loaded {
+            (tc.text_faint, t("probing…").to_string())
+        } else if a.error.is_some() {
+            (tc.text_faint, t("offline").to_string())
+        } else {
+            (if a.keys.is_empty() { tc.signal } else { tc.success }, tf("{} key(s)", &[&a.keys.len()]))
+        };
+        div()
+            .id("agent-chip")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .h(px(22.))
+            .border_1()
+            .border_color(hx(tc.line))
+            .child(div().w(px(6.)).h(px(6.)).bg(hx(dot)))
+            .child(label("ssh-agent"))
+            .child(div().font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_muted)).child(text))
+            .tooltip({
+                let tip = match (&a.error, a.keys.is_empty()) {
+                    (Some(e), _) => t(e).to_string(),
+                    (None, true) => t("Agent is running but holds no keys (ssh-add)").to_string(),
+                    (None, false) => a.keys.iter().map(|k| format!("{} {}", k.algorithm, k.comment)).collect::<Vec<_>>().join("\n"),
+                };
+                dc::tooltip(tip, None)
+            })
+    }
+
+    fn render_agent_keys(&self) -> impl IntoElement {
+        let tc = tk();
+        let a = &self.agent;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().flex().items_center().gap(px(8.)).child(label("Agent keys")).child(div().flex_1().h(px(1.)).bg(hx(tc.line))))
+            .when(!a.loaded, |d| d.child(div().font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child(t("probing…"))))
+            .when_some(a.error.clone(), |d, e| d.child(div().text_size(px(11.5)).text_color(hx(tc.text_faint)).child(t(&e).to_string())))
+            .when(a.loaded && a.error.is_none() && a.keys.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(hx(tc.signal)).child(t("Agent is running but holds no keys (ssh-add)"))))
+            .children(a.keys.iter().take(4).map(|k| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .font_family(MONO)
+                    .text_size(px(11.))
+                    .child(div().w(px(4.)).h(px(4.)).bg(hx(tc.success)))
+                    .child(div().w(px(84.)).flex_shrink_0().text_color(hx(tc.text)).child(k.algorithm.clone()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(hx(tc.text_faint)).child(k.fingerprint.clone()))
+                    .child(div().text_color(hx(tc.text_muted)).child(k.comment.clone()))
+                    .when(k.certificate, |d| d.child(badge("cert", tc.info)))
+            }))
+    }
+
+    fn render_import_banner(&self, id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let tc = tk();
+        let id = id.to_string();
+        let n = self.imports.len();
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .p(px(10.))
+            .bg(hxa(tc.info, 0.07))
+            .border_l_2()
+            .border_color(hx(tc.info))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(div().text_size(px(12.5)).text_color(hx(tc.text)).child(t("Read from ~/.ssh/config")))
+                    .child(div().text_size(px(11.)).text_color(hx(tc.text_muted)).child(t("Connect works as-is. Import to pin, tag, group and edit it here."))),
+            )
+            .child(self.action_button_on("imp-one", t("Import"), "Ctrl+I", ButtonKind::Primary, tc.surface, cx.listener(move |this, _, _, cx| this.import_hosts(vec![id.clone()], cx))))
+            .when(n > 1, |d| {
+                d.child(self.action_button_on("imp-all", &tf("Import all {}", &[&n]), "Ctrl+Shift+I", ButtonKind::Ghost, tc.surface, cx.listener(|this, _, _, cx| {
+                    let ids = this.imports.iter().map(|p| p.id.clone()).collect();
+                    this.import_hosts(ids, cx)
+                })))
+            })
     }
 
     fn counter(&self, name: &str, n: usize, color: u32) -> Div {
@@ -333,7 +434,7 @@ impl RemoteHub {
         let preview = match (&parsed, &self.quick_error) {
             (_, Some(e)) => div().text_color(hx(tc.danger)).child(e.clone()),
             (Some(q), None) => div().text_color(hx(tc.text_muted)).child(format!("→ {}", q.label())),
-            _ => div().text_color(hx(tc.text_faint)).child("user@host:port · telnet://host · /dev/ttyUSB0@115200"),
+            _ => div().text_color(hx(tc.text_faint)).child(t("user@host:port · telnet://host · /dev/ttyUSB0@115200")),
         };
         div()
             .flex()
@@ -346,7 +447,7 @@ impl RemoteHub {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        input_well("quick", "⟩", &self.quick.text, "Quick connect", focused, self.quick_error.is_some())
+                        input_well("quick", "⟩", &self.quick.text, t("Quick connect"), focused, self.quick_error.is_some())
                             .flex_1()
                             .cursor_text()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -422,8 +523,8 @@ impl RemoteHub {
                 let recent = self.recents.get(id);
                 let meta = match recent {
                     Some(r) => match &r.outcome {
-                        purrminal_remote::Outcome::Connected => humanize::ago(purrminal_remote::recents::now().saturating_sub(r.at)),
-                        purrminal_remote::Outcome::Failed(_) => "failed".into(),
+                        purrminal_remote::Outcome::Connected => super::i18n::ago(purrminal_remote::recents::now().saturating_sub(r.at)),
+                        purrminal_remote::Outcome::Failed(_) => t("failed").into(),
                     },
                     None => "—".into(),
                 };
@@ -469,10 +570,11 @@ impl RemoteHub {
                                     .text_size(px(10.5))
                                     .text_color(hx(tc.text_faint))
                                     .child(e.target())
-                                    .when_some(e.via.clone(), |d, v| d.child(div().text_color(hx(tc.text_muted)).child(format!("via {v}")))),
+                                    .when_some(e.via.clone(), |d, v| d.child(div().text_color(hx(tc.text_muted)).child(tf("via {}", &[&v])))),
                             ),
                     )
                     .children(e.tags.iter().take(2).map(|tag| badge(&format!("#{tag}"), tc.text_muted)))
+                    .when(e.imported, |d| d.child(badge("ssh_config", tc.info)))
                     .child(badge(e.kind.label(), kind_color(e.kind)))
                     .child(div().w(px(56.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(if failed { tc.danger } else { tc.text_faint })).child(meta))
                     .when(armed, |d| d.child(div().absolute().inset_0().bg(hxa(tc.danger, 0.18)).flex().items_center().justify_end().pr(px(12.)).child(badge("Del again to delete", tc.danger))))
@@ -501,17 +603,17 @@ impl RemoteHub {
                 .justify_center()
                 .gap(px(10.))
                 .child(div().font_family(MONO).text_size(px(28.)).text_color(hx(tc.line_strong)).child("⌁"))
-                .child(div().text_color(hx(tc.text_faint)).child("No connection selected"))
-                .child(hint("Ctrl+N", "new SSH profile"))
+                .child(div().text_color(hx(tc.text_faint)).child(t("No connection selected")))
+                .child(hint("Ctrl+N", t("new SSH profile")))
                 .into_any_element();
         };
-        let profile = self.config.profile(&e.id).cloned();
+        let profile = self.config.profile(&e.id).cloned().or_else(|| self.imports.iter().find(|p| p.id == e.id).cloned());
         let recent = self.recents.get(&e.id).cloned();
         let kc = kind_color(e.kind);
         let (auth, keys, fwd): (String, Vec<String>, Vec<String>) = match profile.as_ref().map(|p| &p.kind) {
             Some(ProfileKind::Ssh(o)) => (
                 match o.auth {
-                    None => "auto".into(),
+                    None => t("auto").into(),
                     Some(a) => format!("{a:?}").to_lowercase(),
                 },
                 o.private_keys.clone(),
@@ -519,6 +621,7 @@ impl RemoteHub {
             ),
             _ => ("—".into(), vec![], vec![]),
         };
+        let auth_uses_agent = matches!(profile.as_ref().map(|p| &p.kind), Some(ProfileKind::Ssh(o)) if matches!(o.auth, None | Some(purrminal_config::SshAuth::Agent)));
         let id = e.id.clone();
         let id2 = e.id.clone();
         div()
@@ -545,10 +648,10 @@ impl RemoteHub {
                     .gap(px(18.))
                     .child(readout("Group", e.group_path.clone().unwrap_or_else(|| "—".into()), tc.text))
                     .child(readout("Auth", auth, tc.text))
-                    .child(readout("Via", e.via.clone().unwrap_or_else(|| "direct".into()), tc.text))
+                    .child(readout("Via", e.via.clone().unwrap_or_else(|| t("direct").into()), tc.text))
                     .child(readout(
-                        "Last link",
-                        recent.as_ref().map(|r| humanize::ago(purrminal_remote::recents::now().saturating_sub(r.at))).unwrap_or_else(|| "never".into()),
+                        t("Last link"),
+                        recent.as_ref().map(|r| super::i18n::ago(purrminal_remote::recents::now().saturating_sub(r.at))).unwrap_or_else(|| t("never").into()),
                         tc.text,
                     ))
                     .child(readout("Setup", recent.as_ref().and_then(|r| r.latency_ms).map(|l| format!("{l} ms")).unwrap_or_else(|| "—".into()), tc.signal))
@@ -568,6 +671,8 @@ impl RemoteHub {
                 d.child(div().flex().flex_col().gap(px(4.)).child(label("Keys")).children(keys.iter().map(|k| div().font_family(MONO).text_size(px(11.5)).text_color(hx(tc.text_muted)).child(k.clone()))))
             })
             .when(!e.tags.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(e.tags.iter().map(|tag| badge(&format!("#{tag}"), tc.text_muted)))))
+            .when(e.imported, |d| d.child(self.render_import_banner(&e.id, cx)))
+            .when(e.kind == Kind::Ssh && auth_uses_agent, |d| d.child(self.render_agent_keys()))
             .when_some(recent.as_ref().and_then(|r| match &r.outcome {
                 purrminal_remote::Outcome::Failed(m) => Some(m.clone()),
                 _ => None,
@@ -659,7 +764,7 @@ impl RemoteHub {
                             .border_color(hx(tc.line))
                             .child(
                                 div().p(px(12.)).child(
-                                    input_well("search", "⌕", &self.query.text, "Filter  ·  #tag  type:serial  is:fav  @group", self.pane == Pane::Search, false)
+                                    input_well("search", "⌕", &self.query.text, t("Filter  ·  #tag  type:serial  is:fav  @group"), self.pane == Pane::Search, false)
                                         .cursor_text()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pane = Pane::Search;
@@ -686,17 +791,17 @@ impl RemoteHub {
                                                 .items_center()
                                                 .gap(px(8.))
                                                 .py(px(40.))
-                                                .child(div().text_color(hx(tc.text_muted)).child(if has_query { "No matches" } else { "No remote profiles yet" }))
-                                                .child(hint("Ctrl+N", "new SSH profile"))
-                                                .child(hint("Ctrl+Shift+N", "new serial profile"))
-                                                .child(hint("Tab", "quick connect")),
+                                                .child(div().text_color(hx(tc.text_muted)).child(if has_query { t("No matches") } else { t("No remote profiles yet") }))
+                                                .child(hint("Ctrl+N", t("new SSH profile")))
+                                                .child(hint("Ctrl+Shift+N", t("new serial profile")))
+                                                .child(hint("Tab", t("quick connect"))),
                                         )
                                     }),
                             ),
                     )
                     .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_detail(cx))),
             )
-            .child(self.render_footer(&[("↑↓", "select"), ("↵", "connect"), ("Tab", "quick connect"), ("Ctrl+N", "new"), ("Ctrl+E", "edit"), ("Ctrl+D", "pin"), ("Esc", "close")]))
+            .child(self.render_footer(&[("↑↓", t("select")), ("↵", t("connect")), ("Tab", t("quick connect")), ("Ctrl+N", t("new")), ("Ctrl+E", t("edit")), ("Ctrl+D", t("pin")), ("Ctrl+I", t("import")), ("Esc", t("close"))]))
     }
 
     fn render_footer(&self, hints: &[(&str, &str)]) -> impl IntoElement {
@@ -808,14 +913,14 @@ impl RemoteHub {
         };
         let elapsed = card.started.elapsed().as_secs_f32();
         let (status, tone, detail) = match &card.flow.state {
-            FlowState::Connecting { detail, attempt, .. } => (if *attempt > 1 { format!("Retrying · attempt {attempt}") } else { "Establishing link".into() }, tc.signal, detail.clone()),
-            FlowState::VerifyHostKey { key, .. } if key.changed_line.is_some() => ("Host key changed".into(), tc.danger, "known_hosts holds a different key for this host".into()),
-            FlowState::VerifyHostKey { .. } => ("Verify host identity".into(), tc.signal, "first contact — compare the fingerprint".into()),
-            FlowState::NeedSecret { secret: Secret::Password { user, host }, .. } => ("Password required".into(), tc.signal, format!("{user}@{host}")),
-            FlowState::NeedSecret { secret: Secret::Passphrase { key_path }, .. } => ("Key passphrase required".into(), tc.signal, key_path.clone()),
-            FlowState::Failed { error, .. } => (error.title.clone(), tc.danger, error.detail.clone()),
-            FlowState::Cancelled => ("Cancelled".into(), tc.text_muted, String::new()),
-            FlowState::Connected { latency_ms, .. } => ("Linked".into(), tc.success, format!("{latency_ms} ms")),
+            FlowState::Connecting { detail, attempt, .. } => (if *attempt > 1 { tf("Retrying · attempt {}", &[attempt]) } else { t("Establishing link").into() }, tc.signal, detail.clone()),
+            FlowState::VerifyHostKey { key, .. } if key.changed_line.is_some() => (t("Host key changed").into(), tc.danger, t("known_hosts holds a different key for this host").into()),
+            FlowState::VerifyHostKey { .. } => (t("Verify host identity").into(), tc.signal, t("first contact — compare the fingerprint").into()),
+            FlowState::NeedSecret { secret: Secret::Password { user, host }, .. } => (t("Password required").into(), tc.signal, format!("{user}@{host}")),
+            FlowState::NeedSecret { secret: Secret::Passphrase { key_path }, .. } => (t("Key passphrase required").into(), tc.signal, key_path.clone()),
+            FlowState::Failed { error, .. } => (super::i18n::td(&error.title), tc.danger, error.detail.clone()),
+            FlowState::Cancelled => (t("Cancelled").into(), tc.text_muted, String::new()),
+            FlowState::Connected { latency_ms, .. } => (t("Linked").into(), tc.success, format!("{latency_ms} ms")),
             _ => (String::new(), tc.text_muted, String::new()),
         };
         let busy = card.flow.busy();
@@ -836,9 +941,9 @@ impl RemoteHub {
                                 .border_color(hx(tc.danger))
                                 .text_size(px(12.))
                                 .text_color(hx(tc.danger))
-                                .child(format!(
+                                .child(tf(
                                     "Someone may be intercepting this connection. If the server was rebuilt, remove line {} of known_hosts first. Trusting once does not update known_hosts.",
-                                    key.changed_line.unwrap_or(0)
+                                    &[&key.changed_line.unwrap_or(0)],
                                 )),
                         )
                     })
@@ -846,9 +951,9 @@ impl RemoteHub {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .when(!changed, |d| d.child(self.action_button("hk-save", "Trust & remember", "↵", true, cx.listener(|this, _, _, cx| this.answer_host_key(true, true, cx)))))
-                            .child(self.action_button("hk-once", "Trust once", "O", changed, cx.listener(|this, _, _, cx| this.answer_host_key(true, false, cx))))
-                            .child(self.action_button("hk-reject", "Reject", "Esc", false, cx.listener(|this, _, _, cx| this.answer_host_key(false, false, cx)))),
+                            .when(!changed, |d| d.child(self.action_button("hk-save", t("Trust & remember"), "↵", true, cx.listener(|this, _, _, cx| this.answer_host_key(true, true, cx)))))
+                            .child(self.action_button("hk-once", t("Trust once"), "O", changed, cx.listener(|this, _, _, cx| this.answer_host_key(true, false, cx))))
+                            .child(self.action_button("hk-reject", t("Reject"), "Esc", false, cx.listener(|this, _, _, cx| this.answer_host_key(false, false, cx)))),
                     )
                     .into_any_element()
             }
@@ -859,7 +964,7 @@ impl RemoteHub {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(input_well("secret", if is_pw { "Pass" } else { "Key" }, &card.secret.masked(), if is_pw { "Password" } else { "Passphrase" }, true, error.is_some()))
+                    .child(input_well("secret", if is_pw { t("Pass") } else { t("Key") }, &card.secret.masked(), if is_pw { t("Password") } else { t("Passphrase") }, true, error.is_some()))
                     .child(
                         div()
                             .flex()
@@ -868,7 +973,7 @@ impl RemoteHub {
                             .text_size(px(11.5))
                             .when_some(error.clone(), |d, e| d.child(div().text_color(hx(tc.danger)).child(e)))
                             .child(div().flex_1())
-                            .child(label(&format!("try {tries}/{}", purrminal_remote::flow::MAX_SECRET_TRIES)))
+                            .child(label(&tf("try {}/{}", &[&tries, &purrminal_remote::flow::MAX_SECRET_TRIES])))
                             .when(is_pw && vault_open, |d| {
                                 d.child(
                                     div()
@@ -878,7 +983,7 @@ impl RemoteHub {
                                         .gap(px(6.))
                                         .cursor_pointer()
                                         .child(div().w(px(12.)).h(px(12.)).border_1().border_color(hx(tc.accent)).when(card.remember, |d| d.bg(hx(tc.accent))))
-                                        .child(div().text_color(hx(tc.text_muted)).child("Save to vault"))
+                                        .child(div().text_color(hx(tc.text_muted)).child(t("Save to vault")))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Mode::Connect(c) = &mut this.mode {
                                                 c.remember = !c.remember;
@@ -887,9 +992,9 @@ impl RemoteHub {
                                         })),
                                 )
                             })
-                            .when(is_pw && !vault_open, |d| d.child(div().text_color(hx(tc.text_faint)).child("vault locked · not saved"))),
+                            .when(is_pw && !vault_open, |d| d.child(div().text_color(hx(tc.text_faint)).child(t("vault locked · not saved")))),
                     )
-                    .child(div().flex().gap(px(8.)).child(self.action_button("sec-ok", "Unlock", "↵", true, cx.listener(|this, _, _, cx| this.submit_secret(cx)))).child(self.action_button("sec-cancel", "Cancel", "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx)))))
+                    .child(div().flex().gap(px(8.)).child(self.action_button("sec-ok", t("Unlock"), "↵", true, cx.listener(|this, _, _, cx| this.submit_secret(cx)))).child(self.action_button("sec-cancel", t("Cancel"), "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx)))))
                     .into_any_element()
             }
             FlowState::Failed { error, attempt } => {
@@ -920,21 +1025,21 @@ impl RemoteHub {
                                     .gap(px(4.))
                                     .flex_1()
                                     .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(error.detail.clone()))
-                                    .when_some(error.hint.clone(), |d, h| d.child(div().text_size(px(12.)).text_color(hx(tc.text_muted)).child(h))),
+                                    .when_some(error.hint.clone(), |d, h| d.child(div().text_size(px(12.)).text_color(hx(tc.text_muted)).child(t(&h).to_string()))),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(self.action_button("f-retry", "Retry", "↵", true, cx.listener(|this, _, _, cx| this.retry(cx))))
+                            .child(self.action_button("f-retry", t("Retry"), "↵", true, cx.listener(|this, _, _, cx| this.retry(cx))))
                             .when(saved, |d| {
                                 let id = card.profile.id.clone();
-                                d.child(self.action_button("f-edit", "Edit profile", "E", false, cx.listener(move |this, _, _, cx| this.edit(Some(&id), DraftKind::Ssh, cx))))
+                                d.child(self.action_button("f-edit", t("Edit profile"), "E", false, cx.listener(move |this, _, _, cx| this.edit(Some(&id), DraftKind::Ssh, cx))))
                             })
-                            .child(self.action_button("f-back", "Back", "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx))))
+                            .child(self.action_button("f-back", t("Back"), "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx))))
                             .child(div().flex_1())
-                            .child(label(&format!("attempt {attempt}"))),
+                            .child(label(&tf("attempt {}", &[&attempt]))),
                     )
                     .into_any_element()
             }
@@ -953,7 +1058,7 @@ impl RemoteHub {
                             .with_animation("scan", Animation::new(Duration::from_millis(1300)).repeat().with_easing(ease_in_out), |el, p| el.left(relative(p * 1.1 - 0.22))),
                     ),
                 )
-                .child(div().flex().child(self.action_button("c-cancel", "Cancel", "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx)))))
+                .child(div().flex().child(self.action_button("c-cancel", t("Cancel"), "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx)))))
                 .into_any_element(),
         };
         div()
@@ -1011,12 +1116,12 @@ impl RemoteHub {
         let d = &edit.draft;
         let choice = |s: String| (format!("‹ {s} ›"), true);
         match f {
-            Field::Group => choice(if d.group.is_empty() { "none".into() } else { self.config.groups.iter().find(|g| g.id == d.group).map(|g| g.name.clone()).unwrap_or(d.group.clone()) }),
+            Field::Group => choice(if d.group.is_empty() { t("none").into() } else { self.config.groups.iter().find(|g| g.id == d.group).map(|g| g.name.clone()).unwrap_or(d.group.clone()) }),
             Field::Auth => choice(match d.auth {
-                None => "auto (agent → keys → password)".into(),
+                None => t("auto (agent → keys → password)").into(),
                 Some(a) => format!("{a:?}"),
             }),
-            Field::JumpHost => choice(if d.jump_host.is_empty() { "direct".into() } else { self.config.profile(&d.jump_host).map(|p| p.name.clone()).unwrap_or(d.jump_host.clone()) }),
+            Field::JumpHost => choice(if d.jump_host.is_empty() { t("direct").into() } else { self.config.profile(&d.jump_host).map(|p| p.name.clone()).unwrap_or(d.jump_host.clone()) }),
             Field::Parity => choice(format!("{:?}", d.parity)),
             _ => {
                 let text = if focused { edit.buffer.text.clone() } else { d.text(f).unwrap_or("").to_string() };
@@ -1029,10 +1134,10 @@ impl RemoteHub {
         let tc = tk();
         let fields = edit.draft.fields();
         let new = edit.draft.id.is_none();
-        let kinds = [(DraftKind::Ssh, "SSH", "Ctrl+1"), (DraftKind::Serial, "Serial", "Ctrl+2"), (DraftKind::Telnet, "Telnet", "Ctrl+3")];
+        let kinds = [(DraftKind::Ssh, "SSH", "Ctrl+1"), (DraftKind::Serial, t("Serial"), "Ctrl+2"), (DraftKind::Telnet, t("Telnet"), "Ctrl+3")];
         let rows = fields.iter().enumerate().map(|(i, f)| {
             let focused = i == edit.field;
-            let err = edit.errors.iter().find(|e| e.field == *f).map(|e| e.message.clone());
+            let err = edit.errors.iter().find(|e| e.field == *f).map(|e| super::i18n::td(&e.message));
             let (value, is_choice) = self.field_value(edit, *f, focused);
             let multiline = matches!(f, Field::Keys | Field::Forwards);
             let lines: Vec<String> = if multiline { value.split('\n').map(String::from).collect() } else { vec![value.clone()] };
@@ -1087,7 +1192,7 @@ impl RemoteHub {
         };
         let chain: Vec<String> = match &preview.kind {
             ProfileKind::Ssh(o) => {
-                let mut v = vec!["this machine".to_string()];
+                let mut v = vec![t("this machine").to_string()];
                 let mut cur = o.jump_host.clone();
                 let mut guard = 0;
                 let mut hops = vec![];
@@ -1109,7 +1214,7 @@ impl RemoteHub {
                 }
                 hops.reverse();
                 v.extend(hops);
-                v.push(if preview.name.is_empty() { "target".into() } else { preview.name.clone() });
+                v.push(if preview.name.is_empty() { t("target").into() } else { preview.name.clone() });
                 v
             }
             _ => vec![],
@@ -1128,7 +1233,7 @@ impl RemoteHub {
                     .border_b_1()
                     .border_color(hx(tc.line))
                     .child(div().w(px(8.)).h(px(8.)).bg(hx(tc.signal)))
-                    .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(caps(if new { "New connection" } else { "Edit connection" })))
+                    .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(caps(if new { t("New connection") } else { t("Edit connection") })))
                     .child(div().flex_1())
                     .child(div().flex().children(kinds.iter().map(|(k, name, key)| {
                         let active = edit.draft.kind == *k;
@@ -1174,7 +1279,7 @@ impl RemoteHub {
                                         .gap(px(6.))
                                         .p(px(14.))
                                         .child(div().flex().gap(px(6.)).child(badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(badge("pinned", tc.signal))).children(e.tags.iter().map(|tg| badge(&format!("#{tg}"), tc.text_muted))))
-                                        .child(div().text_size(px(18.)).text_color(hx(tc.text)).child(if e.name.is_empty() { "Untitled".to_string() } else { e.name.clone() }))
+                                        .child(div().text_size(px(18.)).text_color(hx(tc.text)).child(if e.name.is_empty() { t("Untitled").to_string() } else { e.name.clone() }))
                                         .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target()))
                                         .child(label(&preview.id))
                                         .child(brackets(tc.line_strong, 6.)),
@@ -1199,13 +1304,13 @@ impl RemoteHub {
                                 div()
                                     .flex()
                                     .gap(px(8.))
-                                    .child(self.action_button("save", "Save", "Ctrl+S", true, cx.listener(|this, _, window, cx| this.save_draft(false, window, cx))))
-                                    .child(self.action_button("save-go", "Save & connect", "Ctrl+↵", false, cx.listener(|this, _, window, cx| this.save_draft(true, window, cx)))),
+                                    .child(self.action_button("save", t("Save"), "Ctrl+S", true, cx.listener(|this, _, window, cx| this.save_draft(false, window, cx))))
+                                    .child(self.action_button("save-go", t("Save & connect"), "Ctrl+↵", false, cx.listener(|this, _, window, cx| this.save_draft(true, window, cx)))),
                             )
-                            .when(!edit.errors.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(hx(tc.danger)).child(format!("{} field(s) need attention", edit.errors.len())))),
+                            .when(!edit.errors.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(hx(tc.danger)).child(tf("{} field(s) need attention", &[&edit.errors.len()])))),
                     ),
             )
-            .child(self.render_footer(&[("Tab", "next field"), ("←→", "change option"), ("Ctrl+F", "pin"), ("Ctrl+S", "save"), ("Esc", "discard")]))
+            .child(self.render_footer(&[("Tab", t("next field")), ("←→", t("change option")), ("Ctrl+F", t("pin")), ("Ctrl+S", t("save")), ("Esc", t("discard"))]))
     }
 
     // ------------------------------------------------------------- alerts
@@ -1222,10 +1327,10 @@ impl RemoteHub {
                 FlowState::Reconnecting { attempt, at_ms, reason } => {
                     let wait = at_ms.saturating_sub(now);
                     let total = l.flow.policy.delay_ms(*attempt).max(1);
-                    (format!("Link lost · retry {attempt}/{}", l.flow.policy.max_attempts), format!("{reason} · next in {:.1}s", wait as f32 / 1000.), tc.signal, 1. - wait as f32 / total as f32)
+                    (tf("Link lost · retry {}/{}", &[&attempt, &l.flow.policy.max_attempts]), tf("{} · next in {}s", &[&t(reason), &format!("{:.1}", wait as f32 / 1000.)]), tc.signal, 1. - wait as f32 / total as f32)
                 }
-                FlowState::Connecting { attempt, detail, .. } => (format!("Reconnecting · attempt {attempt}"), detail.clone(), tc.signal, 1.),
-                FlowState::Failed { error, .. } => ("Reconnect failed".into(), error.title.clone(), tc.danger, 0.),
+                FlowState::Connecting { attempt, detail, .. } => (tf("Reconnecting · attempt {}", &[&attempt]), detail.clone(), tc.signal, 1.),
+                FlowState::Failed { error, .. } => (t("Reconnect failed").into(), super::i18n::td(&error.title), tc.danger, 0.),
                 _ => continue,
             };
             cards.push(
@@ -1245,14 +1350,14 @@ impl RemoteHub {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(self.action_button_on(if pane % 2 == 0 { "rc-now-a" } else { "rc-now-b" }, "Retry now", "", ButtonKind::Primary, tc.surface, cx.listener(move |this, _, _, cx| this.reconnect_now(pane, cx))))
-                            .child(self.action_button_on(if pane % 2 == 0 { "rc-stop-a" } else { "rc-stop-b" }, "Stop", "", ButtonKind::Ghost, tc.surface, cx.listener(move |this, _, _, cx| this.stop_reconnect(pane, cx)))),
+                            .child(self.action_button_on(if pane % 2 == 0 { "rc-now-a" } else { "rc-now-b" }, t("Retry now"), "", ButtonKind::Primary, tc.surface, cx.listener(move |this, _, _, cx| this.reconnect_now(pane, cx))))
+                            .child(self.action_button_on(if pane % 2 == 0 { "rc-stop-a" } else { "rc-stop-b" }, t("Stop"), "", ButtonKind::Ghost, tc.surface, cx.listener(move |this, _, _, cx| this.stop_reconnect(pane, cx)))),
                     )
                     .into_any_element(),
             );
         }
         if let Some((m, _)) = &self.toast {
-            let tone = if m.contains("fail") || m.contains("error") { Tone::Danger } else if m.contains("reconnected") || m.contains("saved") { Tone::Success } else { Tone::Info };
+            let tone = if m.contains("fail") || m.contains("error") || m.contains("失败") || m.contains("错误") { Tone::Danger } else if m.contains("reconnected") || m.contains("saved") || m.contains("已重连") || m.contains("已保存") || m.contains("导入") { Tone::Success } else { Tone::Info };
             let (title, body) = m.split_once(" · ").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (m.clone(), String::new()));
             cards.push(dc::toast(ElementId::Name(format!("remote-toast-{}", m.len()).into()), tone, title, body, Duration::from_secs(4)).into_any_element());
         }
