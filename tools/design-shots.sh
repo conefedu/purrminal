@@ -20,10 +20,11 @@ mkdir -p "$tmp"/{home,config,cache,data,runtime}; chmod 700 "$tmp/runtime"
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache" XDG_DATA_HOME="$tmp/data" XDG_RUNTIME_DIR="$tmp/runtime"
 export PURRMINAL_CONFIG="$tmp/config.toml" PURRMINAL_SIZE="${SIZE:-1400x860}" PS1='$ '
 unset WAYLAND_DISPLAY PURRMINAL_VAULT PURRMINAL_VAULT_PASSPHRASE
-cat > "$PURRMINAL_CONFIG" <<'TOML'
+cat > "$PURRMINAL_CONFIG" <<TOML
 version = 1
 default_profile = "local:demo"
 [appearance]
+language = "${LANG_TAG:-en}"
 font = "DejaVu Sans Mono"
 font_size = 15.0
 [[profiles]]
@@ -86,6 +87,9 @@ for t in "${themes[@]}"; do
     xdotool key --clearmodifiers ctrl+shift+t; sleep .6
     xdotool key --clearmodifiers ctrl+shift+Left; sleep .4
     shot "chrome-$t"
+    xdotool key --clearmodifiers ctrl+comma; sleep .8
+    shot "settings-$t"
+    xdotool key --clearmodifiers Escape; sleep .5
     xdotool key --clearmodifiers ctrl+shift+g; sleep 1
     xdotool key --clearmodifiers Tab; sleep .5
     shot "gallery-$t"
@@ -93,5 +97,7 @@ for t in "${themes[@]}"; do
     for _ in 1 2 3 4 5 6 7 8; do xdotool key --clearmodifiers Next; done; sleep .1
     xdotool mousemove --window "$window" 700 500 click --repeat 12 5; sleep .6
     shot "gallery-$t-lower"
+    xdotool mousemove --window "$window" 700 500 click --repeat 30 5; sleep .6
+    shot "gallery-$t-end"
     stop
 done

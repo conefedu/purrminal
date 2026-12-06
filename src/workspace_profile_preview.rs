@@ -283,7 +283,7 @@ impl Workspace {
 }
 
 fn warning(message: impl Into<SharedString>) -> Div {
-    div().px_3().py_2().rounded_md().bg(rgb(0x473622)).text_color(rgb(0xffda9a))
+    div().px_3().py_2().rounded_md().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
         .child(message.into())
 }
 

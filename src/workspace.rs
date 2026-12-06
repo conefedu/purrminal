@@ -1661,7 +1661,7 @@ impl Workspace {
         let hint = if find.entry.text().is_empty() && !find.entry.composition.active() {
             div().relative().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Find in terminal")).child(anchor)
         } else {
-            entry_run_at(&find.entry, ui::ACCENT(), 0x324964, 15., Some(anchor))
+            entry_run_at(&find.entry, ui::ACCENT(), crate::design::tk().c.accent_wash, 15., Some(anchor))
         };
         let button = |id, title| div().id(id).px_2().py_1().rounded_sm()
             .bg(rgb(ui::BODY_BG())).cursor_pointer().hover(|d| d.bg(rgb(ui::TAB_ACTIVE_BG()))).child(title);
@@ -1732,7 +1732,7 @@ impl Workspace {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
-                .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG() }))
+                .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { ui::BODY_BG() }))
                 .text_color(rgb(if enabled { ui::TEXT() } else { ui::TEXT_DIM() }))
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
                 .child(label)
@@ -1775,7 +1775,7 @@ impl Workspace {
                     .rounded_md()
                     .border_1()
                     .when(can_select, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
-                    .bg(rgb(if selected { 0x24364d } else { ui::BODY_BG() }))
+                    .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { ui::BODY_BG() }))
                     .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_picker_row(row, generation, cx)))
                     .child(
@@ -1789,7 +1789,7 @@ impl Workspace {
                     )
                     .child(div().text_xs().text_color(rgb(vector::DIM())).child(self.tr(kind)))
                     .when(!available, |d| {
-                        d.child(div().text_xs().text_color(rgb(0xe5b567)).child(self.tr("Duplicate ID")))
+                        d.child(div().text_xs().text_color(rgb(crate::design::tk().c.warning)).child(self.tr("Duplicate ID")))
                     })
                     .when(available && profile.id == picker.default_id, |d| {
                         d.child(div().text_xs().text_color(rgb(ui::ACCENT())).child(self.tr("Default")))
@@ -1917,14 +1917,14 @@ impl Workspace {
                                 this.preview_picker_row(generation, window, cx);
                             }))))
                     .child(destinations)
-                    .when(stale_config, |d| d.child(div().text_sm().text_color(rgb(0xe5b567))
+                    .when(stale_config, |d| d.child(div().text_sm().text_color(rgb(crate::design::tk().c.warning))
                         .child(self.tr("Profiles changed. Close and reopen the list."))))
                     .child(body)
                     .child(div().flex().items_center().justify_between().gap_2().flex_shrink_0()
                         .border_t_1().border_color(rgb(ui::DIVIDER())).pt_2()
                         .when(tight, |d| d.pt_1())
                         .child(div().min_w_0().flex_1().text_xs()
-                            .text_color(rgb(if caution { 0xe5b567 } else { ui::TEXT_DIM() }))
+                            .text_color(rgb(if caution { crate::design::tk().c.warning } else { ui::TEXT_DIM() }))
                             // Keep space for the selected profile as the action changes.
                             .child(self.tr(caption)))
                         .child(destination_button("picker-explicit-open", self.tr("Open selected"), can_preview, can_preview)
@@ -1985,8 +1985,8 @@ impl Workspace {
         let active = self.divider_drag.is_some_and(|drag| drag.id == id);
         let handle = div().id(("split-divider", id)).occlude().flex_shrink_0()
             .flex().items_center().justify_center()
-            .bg(rgb(if active { 0x24364d } else { ui::BODY_BG() }))
-            .hover(|d| d.bg(rgb(0x24364d)))
+            .bg(rgb(if active { crate::design::tk().c.accent_wash } else { ui::BODY_BG() }))
+            .hover(|d| d.bg(rgb(crate::design::tk().c.accent_wash)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 let reset = ev.click_count == 2;
@@ -2068,7 +2068,7 @@ impl Workspace {
                         d.border_1().border_color(rgb(if *id == focused { vector::ACCENT() } else { vector::LINE() }))
                     })
                     .when(ended, |d| d.child(div().flex_shrink_0().px_2().py_1()
-                        .text_xs().bg(rgb(0x473622)).text_color(rgb(0xffda9a))
+                        .text_xs().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                         .child(self.tr("Session ended · Read-only"))))
                     .child(div().flex_1().min_h_0().w_full().child(view.clone()))
                     .into_any_element()
@@ -2386,7 +2386,7 @@ impl Render for Workspace {
             .when(self.workspace_launch_failed && self.profile_picker.is_none(), |view| {
                 view.child(div()
                     .px_3().py_2().flex().items_center().gap_2()
-                    .bg(rgb(0x473622)).text_color(rgb(0xffda9a))
+                    .bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                     .child(div().flex_1().min_w_0()
                         .child(self.tr("Could not start the profile. Use Open profile to choose another.")))
                     .child(div().id("dismiss-launch-failure").flex_shrink_0().cursor_pointer()
@@ -2398,7 +2398,7 @@ impl Render for Workspace {
                         }))))
             })
             .when(self.config.has_ambiguous_default(), |view| {
-                view.child(div().px_3().py_2().bg(rgb(0x473622)).text_color(rgb(0xffda9a))
+                view.child(div().px_3().py_2().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                     .child(self.tr("Default profile ID is duplicated. New tabs and splits use the built-in local shell.")))
             })
             .child(body)

@@ -33,7 +33,7 @@ fn deck_confirm_button(id: &'static str, enabled: bool) -> Stateful<Div> {
         .border_color(rgb(if enabled { TEAL() } else { LINE() }))
         .bg(rgb(if enabled { SELECTED() } else { WELL() }))
         .text_color(rgb(if enabled { INK() } else { SUBTLE() }))
-        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
 }
 
 // Written by the results list after prepaint has stored its clip and row bounds.
@@ -465,10 +465,10 @@ impl Workspace {
                 .left(relative(rect.x)).top(relative(rect.y)).w(relative(rect.w)).h(relative(rect.h))
                 .flex().items_center().justify_center().overflow_hidden()
                 .border_1().border_color(rgb(if selected { TEAL() } else { LINE() }))
-                .bg(rgb(if selected { 0x225646 } else { 0x182d3b }))
+                .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { crate::design::tk().c.sunken }))
                 .text_color(rgb(if selected { INK() } else { SUBTLE() }))
                 .when(rect.w >= 0.22 && rect.h >= 0.29, |d| d.child(format!("{:02}", i + 1)))
-                .when(!composing, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+                .when(!composing, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // A repaint can change the selected tab before a queued click arrives.
                     let same_tab = this.deck.as_ref()
@@ -511,15 +511,15 @@ impl Workspace {
             let is_target = selectable && selected == Some(pane);
             if is_source { source_number = i + 1; }
             if is_target { target_number = Some(i + 1); }
-            let tint = if is_source { 0xe3b46b } else if is_target { TEAL() } else { LINE() };
-            let fill = if is_source { 0x3d3021 } else if is_target { 0x225646 } else { 0x182d3b };
+            let tint = if is_source { crate::design::tk().c.signal } else if is_target { TEAL() } else { LINE() };
+            let fill = if is_source { crate::design::components::Tone::Signal.wash(crate::design::tk().c.raised) } else if is_target { crate::design::tk().c.accent_wash } else { crate::design::tk().c.sunken };
             let number = format!("{:02}", i + 1);
             diagram = diagram.child(div().id(("swap-map-pane", pane)).absolute()
                 .left(relative(rect.x)).top(relative(rect.y)).w(relative(rect.w)).h(relative(rect.h))
                 .flex().items_center().justify_center().overflow_hidden().border_1()
                 .border_color(rgb(tint)).bg(rgb(fill)).text_color(rgb(if selectable || is_source { INK() } else { SUBTLE() }))
                 .when(rect.w >= 0.12 && rect.h >= 0.18, |d| d.child(number))
-                .when(selectable, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2b4757))))
+                .when(selectable, |d| d.cursor_pointer().hover(|d| d.bg(rgb(crate::design::tk().c.pressed))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.swap_target_is_valid(tab, source, pane, cx)
                         && let Some(d) = &mut this.deck
@@ -537,7 +537,7 @@ impl Workspace {
         let valid_choice = selected.filter(|_| target_number.is_some());
         div().flex().flex_col().gap_2().text_xs()
             .child(div().flex().gap_3()
-                .child(div().text_color(rgb(0xe3b46b)).child(format!("{} {source_number:02}", self.tr("SOURCE"))))
+                .child(div().text_color(rgb(crate::design::tk().c.signal)).child(format!("{} {source_number:02}", self.tr("SOURCE"))))
                 .child(div().text_color(rgb(TEAL())).child(target_number.map_or_else(|| format!("{} —", self.tr("TARGET")), |n| format!("{} {n:02}", self.tr("TARGET"))))))
             .child(diagram)
             .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
@@ -717,7 +717,7 @@ impl Workspace {
                 .h(px(if sessions { 38. } else { 43. })).flex_shrink_0().px_2()
                 .border_l_2().border_color(rgb(if selected { TEAL() } else { LINE() }))
                 .bg(rgb(if selected { SELECTED() } else { WELL() }))
-                .when(available, |r| r.cursor_pointer().hover(|r| r.bg(rgb(0x25404d))))
+                .when(available, |r| r.cursor_pointer().hover(|r| r.bg(rgb(crate::design::tk().c.pressed))))
                 .child(div().w(px(29.)).text_xs().text_color(rgb(if selected { TEAL() } else { SUBTLE() }))
                     .child(format!("{:02}", i+1)))
                 .child(div().min_w_0().flex_1().flex().flex_col()
@@ -743,7 +743,7 @@ impl Workspace {
         let execute_hint = format!("{} {}", if cfg!(target_os = "macos") { "⌘+Enter" } else { "Ctrl+Enter" },
             match deck.scope { Scope::Sessions => self.tr("jump"), Scope::Actions => self.tr("run"), Scope::RenameTab(_) => self.tr("save"), Scope::SwapPanes(_) => self.tr("apply") });
         div().absolute().inset_0().id("deck-backdrop").occlude().flex().justify_center()
-            .items_start().pt_3().px_3().bg(rgba(0x080e146e))
+            .items_start().pt_3().px_3().bg(rgba(crate::design::tokens::alpha(crate::design::tk().c.scrim, 0.43)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.toggle_deck(window, cx);
@@ -791,7 +791,7 @@ impl Workspace {
                             })))
                     .child(if total == 0 { self.tr("0 matches").into() }
                     else { format!("{}–{}  /  {}", start+1, (start+page).min(total), total) })))
-                .when(numbering_changed, |d| d.child(div().flex_shrink_0().text_xs().text_color(rgb(0xe3b46b))
+                .when(numbering_changed, |d| d.child(div().flex_shrink_0().text_xs().text_color(rgb(crate::design::tk().c.signal))
                     .child(self.tr("Positions changed · reopen Sessions to refresh number search"))))
                 .when(search_modes, |d| d.child(content))
                 .when_some(swap, |d, id| d.child(self.render_swap_controls(deck, id, cx)))
