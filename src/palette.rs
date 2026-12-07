@@ -114,6 +114,8 @@ pub struct Hit {
 #[derive(Clone, Debug)]
 pub struct Palette {
     items: Vec<Item>,
+    // Sorted immutable catalog indices, not filtered result positions.
+    recent_with_identity: Vec<usize>,
     query: String,
     filter: Option<Source>,
     hits: Vec<Hit>,
@@ -149,15 +151,47 @@ fn rank(item: &Item, query: &str) -> Option<(i32, Vec<usize>)> {
     }
 }
 
+/// Compare only launchable Recent profile rows. The catalog bounds this
+/// list to the Recent history limit (12), independent of themes and actions.
+fn recent_profile_rows_with_identity(items: &[Item]) -> Vec<usize> {
+    let recent: Vec<_> = items.iter().enumerate().filter_map(|(index, item)| {
+        if item.source == Source::Recent && item.enabled
+            && let Command::OpenProfile(id) = &item.command
+        {
+            Some((index, item, id))
+        } else {
+            None
+        }
+    }).collect();
+    recent.iter().filter_map(|&(index, item, id)| {
+        recent.iter().any(|&(_, other, other_id)| {
+            other_id != id && item.title == other.title && item.detail == other.detail
+        }).then_some(index)
+    }).collect()
+}
+
 impl Palette {
     pub fn new(items: Vec<Item>) -> Self {
-        let mut p = Self { items, query: String::new(), filter: None, hits: Vec::new(), selected: 0, page: 8 };
+        let recent_with_identity = recent_profile_rows_with_identity(&items);
+        let mut p = Self { items, recent_with_identity, query: String::new(), filter: None, hits: Vec::new(), selected: 0, page: 8 };
         p.refresh();
         p
     }
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+    /// Rendered subtitle only. Leave the underlying search detail and rank
+    /// untouched, and do not use profile endpoints or launch options here.
+    pub fn display_detail(&self, index: usize) -> String {
+        let item = &self.items[index];
+        if self.recent_with_identity.binary_search(&index).is_ok()
+            && let Command::OpenProfile(id) = &item.command
+        {
+            if item.detail.is_empty() { id.clone() } else { format!("{id} · {}", item.detail) }
+        } else {
+            item.detail.clone()
+        }
     }
     pub fn query(&self) -> &str {
         &self.query
@@ -403,6 +437,52 @@ mod tests {
         p.set_filter(Some(Source::Recent));
         assert_eq!(p.selected_index(), Some(0));
         assert_eq!(p.accept(), Some(first));
+    }
+
+    #[test]
+    fn recent_identity_is_only_shown_for_indistinguishable_different_profiles() {
+        let profile = |source, name, id: &str, detail| {
+            Item::new(source, name, Command::OpenProfile(id.into())).detail(detail)
+        };
+        let list = vec![
+            profile(Source::Recent, "同名", "local:alpha", "2 min ago"),
+            profile(Source::Recent, "同名", "local:bravo", "2 min ago"),
+            profile(Source::Recent, "同名", "local:older", "3 min ago"),
+            profile(Source::Recent, "Different", "local:different", "2 min ago"),
+            profile(Source::Profile, "同名", "local:not-recent", "2 min ago"),
+            profile(Source::Recent, "Solo", "local:solo", "2 min ago"),
+            profile(Source::Recent, "Solo", "local:solo", "2 min ago"),
+            profile(Source::Recent, "Solo", "local:disabled", "2 min ago").enabled(false),
+        ];
+        let p = Palette::new(list.clone());
+        assert_eq!(p.items(), list);
+        assert_eq!((0..list.len()).map(|i| p.display_detail(i)).collect::<Vec<_>>(), [
+            "local:alpha · 2 min ago", "local:bravo · 2 min ago",
+            "3 min ago", "2 min ago", "2 min ago", "2 min ago", "2 min ago", "2 min ago",
+        ]);
+    }
+
+    #[test]
+    fn recent_display_identity_does_not_change_search_or_filtered_selection() {
+        let mut p = Palette::new(vec![
+            Item::new(Source::Recent, "Same", Command::OpenProfile("local:alpha".into()))
+                .detail("2 min ago"),
+            Item::new(Source::Recent, "Same", Command::OpenProfile("local:bravo".into()))
+                .detail("2 min ago"),
+            Item::new(Source::Action, "New tab", Command::Action("new-tab".into())),
+        ]);
+        p.bump(1);
+        p.cycle_filter(false);
+        assert_eq!(p.selected_index(), Some(1));
+        assert_eq!(p.accept(), Some(Command::OpenProfile("local:bravo".into())));
+        assert_eq!(p.display_detail(p.hits()[1].item), "local:bravo · 2 min ago");
+        // No keywords on purpose: a rendering-only suffix is not searchable.
+        p.set_query("bravo");
+        assert!(p.hits().is_empty());
+        p.set_query("same");
+        assert_eq!(p.hits().iter().map(|hit| hit.item).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(p.hits()[0].score, p.hits()[1].score);
+        assert_eq!(p.hits()[0].title_positions, p.hits()[1].title_positions);
     }
 
     #[test]

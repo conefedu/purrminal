@@ -689,7 +689,7 @@ impl Workspace {
                 .when_some(item.shortcut.clone(), |d, sc| d.child(dc::keys(&sc)));
             let row_id = ElementId::NamedInteger("pal-row".into(), row as u64);
             list = list.child(
-                dc::list_row_rich(row_id, item.source.sigil().to_string(), title, item.detail.clone(), trailing, is_sel)
+                dc::list_row_rich(row_id, item.source.sigil().to_string(), title, p.model.display_detail(hit.item), trailing, is_sel)
                     .active(|d| d.bg(rgb(crate::design::tk().c.pressed)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(p) = this.ix.palette.as_mut() && p.model.select(row) {
