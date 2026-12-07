@@ -249,6 +249,7 @@ pub struct RemoteHub {
     pub selected: Option<usize>,
     pub collapsed: HashSet<CatalogSection>,
     pub scroll: ScrollHandle,
+    short_browse_preview: bool,
     short_edit_scroll: ScrollHandle,
     pub links: HashMap<u64, LiveLink>,
     /// Profile waiting for its pane id after `Open`.
@@ -453,6 +454,7 @@ impl RemoteHub {
             selected: None,
             collapsed: HashSet::new(),
             scroll: ScrollHandle::new(),
+            short_browse_preview: false,
             short_edit_scroll: ScrollHandle::new(),
             links: HashMap::new(),
             pending_bind: None,
@@ -507,6 +509,7 @@ impl RemoteHub {
         // hide profiles; callers can still seed one (e.g. `type:ssh`).
         self.query = FieldInput::ime(query.unwrap_or(""));
         self.pane = Pane::Search;
+        self.short_browse_preview = false;
         self.delete_error = None;
         self.reload_sources(cx);
         self.refresh_rows();

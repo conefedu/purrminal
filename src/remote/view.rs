@@ -18,6 +18,10 @@ use super::{ConnectCard, EditState, Mode, Pane, RemoteHub};
 
 const ROW_H: f32 = 34.;
 
+fn short_browse_layout(size: Size<Pixels>) -> bool {
+    size.width <= px(520.) && size.height < px(340.)
+}
+
 fn caret() -> impl IntoElement {
     div()
         .w(px(7.))
@@ -119,6 +123,16 @@ impl RemoteHub {
 
     #[allow(clippy::too_many_arguments)]
     fn browse_key(&mut self, k: &str, ctrl: bool, shift: bool, typed: Option<String>, clip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if short_browse_layout(window.viewport_size()) {
+            if k == "f2" && !ctrl {
+                self.toggle_short_preview(cx);
+                return;
+            }
+            // A selection or deletion warning must be visible in the catalog.
+            if matches!(k, "up" | "down" | "pageup" | "pagedown" | "delete") {
+                self.short_browse_preview = false;
+            }
+        }
         let field = match self.pane {
             Pane::Search => &mut self.query,
             Pane::Quick => &mut self.quick,
@@ -210,6 +224,14 @@ impl RemoteHub {
             self.scroll.scroll_to_item(i);
         }
         cx.notify();
+    }
+
+    fn toggle_short_preview(&mut self, cx: &mut Context<Self>) {
+        if self.pane == Pane::Search && self.selected.is_some() {
+            self.short_browse_preview = !self.short_browse_preview;
+            self.delete_armed = None;
+            cx.notify();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -485,7 +507,7 @@ impl RemoteHub {
             .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tk().text_muted)).child(format!("{n:02}")))
     }
 
-    fn render_quick(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_quick(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let focused = self.pane == Pane::Quick;
@@ -498,9 +520,8 @@ impl RemoteHub {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .px(px(18.))
-            .pt(px(14.))
+            .when(!short, |d| d.gap(px(6.)).px(px(18.)).pt(px(14.)))
+            .when(short, |d| d.flex_shrink_0().min_w_0().px(px(8.)).py(px(3.)).gap(px(2.)))
             .child(
                 div()
                     .flex()
@@ -508,6 +529,7 @@ impl RemoteHub {
                     .child(
                         input_well("quick", "⟩", self.quick.text(), l10n.t("Quick connect"), focused, self.quick_error.is_some())
                             .flex_1()
+                            .when(short, |d| d.min_w_0())
                             .cursor_text()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_input_pane(Pane::Quick);
@@ -532,7 +554,11 @@ impl RemoteHub {
                             .on_click(cx.listener(|this, _, window, cx| this.quick_connect(window, cx))),
                     ),
             )
-            .child(div().flex().gap(px(10.)).font_family(MONO).text_size(px(11.)).child(preview).when(!self.recents.quick.is_empty() && self.quick.text().is_empty(), |d| {
+            .when(!short || self.quick_error.is_some() || parsed.is_some() || !self.recents.quick.is_empty(), |d| d.child(div()
+                .id("quick-context").flex().gap(px(10.)).font_family(MONO).text_size(px(11.))
+                .when(short, |v| v.min_w_0().h(px(20.)).overflow_x_scroll().whitespace_nowrap())
+                .when(!short || self.quick_error.is_some() || parsed.is_some(), |v| v.child(preview))
+                .when(!self.recents.quick.is_empty() && self.quick.text().is_empty(), |d| {
                 d.child(div().flex_1()).child(l10n.label("history")).children(self.recents.quick.iter().take(3).enumerate().map(|(i, q)| {
                     let q2 = q.clone();
                     div()
@@ -550,10 +576,10 @@ impl RemoteHub {
                             cx.notify();
                         }))
                 }))
-            }))
+            })))
     }
 
-    fn render_row(&self, i: usize, row: &CatalogRow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, i: usize, row: &CatalogRow, short: bool, cx: &mut Context<Self>) -> AnyElement {
         let l10n = self.translator();
         let tc = tk();
         match row {
@@ -565,6 +591,7 @@ impl RemoteHub {
                     .items_center()
                     .gap(px(8.))
                     .h(px(26.))
+                    .when(short, |d| d.flex_shrink_0())
                     .pl(px(12. + *depth as f32 * 14.))
                     .pr(px(12.))
                     .mt(px(if i == 0 { 0. } else { 6. }))
@@ -600,6 +627,7 @@ impl RemoteHub {
                     .items_center()
                     .gap(px(10.))
                     .h(px(ROW_H))
+                    .when(short, |d| d.flex_shrink_0().overflow_hidden().whitespace_nowrap())
                     .pl(px(12. + *depth as f32 * 14.))
                     .pr(px(12.))
                     .when(selected, |d| d.bg(hx(tc.accent_wash)))
@@ -633,12 +661,18 @@ impl RemoteHub {
                                     .when_some(e.via.clone(), |d, v| d.child(div().text_color(hx(tc.text_muted)).child(l10n.tf("via {}", &[&v])))),
                             ),
                     )
-                    .children(e.tags.iter().take(2).map(|tag| tag_badge(tag, tc.text_muted)))
+                    .when(!short, |d| d.children(e.tags.iter().take(2).map(|tag| tag_badge(tag, tc.text_muted))))
                     .child(l10n.badge(e.kind.label(), kind_color(e.kind)))
                     .child(div().w(px(56.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(if failed { tc.danger } else { tc.text_faint })).child(meta))
                     .when(armed, |d| d.child(div().absolute().inset_0().bg(hxa(tc.danger, 0.18)).flex().items_center().justify_end().pr(px(12.)).child(l10n.badge("Del again to delete", tc.danger))))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        this.selected = this.rows.iter().position(|r| r.profile_id() == Some(id2.as_str()));
+                        // Favorites and Recent can repeat an entry in its normal group.
+                        // Prefer the clicked occurrence, never a stale index for another ID.
+                        this.selected = if this.rows.get(i).and_then(CatalogRow::profile_id) == Some(id2.as_str()) {
+                            Some(i)
+                        } else {
+                            this.rows.iter().position(|r| r.profile_id() == Some(id2.as_str()))
+                        };
                         this.set_input_pane(Pane::Search);
                         if ev.click_count() >= 2 {
                             this.connect_selected(window, cx);
@@ -792,10 +826,10 @@ impl RemoteHub {
             .into_any_element()
     }
 
-    fn render_browse(&mut self, compact_footer: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_browse(&mut self, compact_footer: bool, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
-        let rows: Vec<AnyElement> = self.rows.clone().iter().enumerate().map(|(i, r)| self.render_row(i, r, cx)).collect();
+        let rows: Vec<AnyElement> = self.rows.clone().iter().enumerate().map(|(i, r)| self.render_row(i, r, short, cx)).collect();
         let empty = self.rows.iter().all(|r| r.profile_id().is_none());
         let has_query = !self.query.text().is_empty();
         let search_focus = self.pane == Pane::Search;
@@ -812,12 +846,75 @@ impl RemoteHub {
         } else {
             input_well("search", "⌕", self.query.text(), placeholder, false, false)
         };
+        let search = search.cursor_text().on_click(cx.listener(|this, _, _, cx| {
+            this.set_input_pane(Pane::Search);
+            cx.notify();
+        }));
+        let catalog = div()
+            .id("rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pb(px(8.))
+            .children(rows)
+            .when(empty, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(if short { 8. } else { 40. }))
+                        .child(div().text_color(hx(tc.text_muted)).child(if has_query { l10n.t("No matches") } else { l10n.t("No remote profiles yet") }))
+                        .child(l10n.hint("Ctrl+N", l10n.t("new SSH profile")))
+                        .child(l10n.hint("Ctrl+Shift+N", l10n.t("new serial profile")))
+                        .child(l10n.hint("Tab", l10n.t("quick connect"))),
+                )
+            });
+        if short {
+            let preview = search_focus && self.short_browse_preview && !empty;
+            let tab = |id: &'static str, text: &'static str, active| {
+                div().id(id).flex().flex_shrink_0().items_center().h(px(24.)).px(px(7.))
+                    .font_family(MONO).text_size(px(11.)).whitespace_nowrap().cursor_pointer()
+                    .text_color(hx(if active { tc.accent } else { tc.text_muted }))
+                    .when(active, |d| d.bg(hx(tc.accent_wash)).border_b_1().border_color(hx(tc.accent)))
+                    .child(l10n.t(text))
+            };
+            return div().size_full().flex().flex_col()
+                .child(div().flex().flex_shrink_0().items_center().gap(px(4.)).min_w_0()
+                    .pl(px(cut::XL + 3.)).pr(px(8.)).h(px(28.)).border_b_1().border_color(hx(tc.line))
+                    .child(l10n.label("Connections")).child(div().flex_1())
+                    .child(tab("compact-filter-tab", "Filter", search_focus)
+                        .on_click(cx.listener(|this, _, _, cx| { this.set_input_pane(Pane::Search); cx.notify(); })))
+                    .child(tab("compact-quick-tab", "Quick connect", !search_focus)
+                        .on_click(cx.listener(|this, _, _, cx| { this.set_input_pane(Pane::Quick); cx.notify(); }))))
+                .child(if search_focus {
+                    div().flex_shrink_0().min_w_0().px(px(8.)).py(px(3.)).child(search).into_any_element()
+                } else { self.render_quick(true, cx).into_any_element() })
+                .child(if preview {
+                    div().id("compact-browse-preview").flex_1().min_h_0().overflow_y_scroll()
+                        .child(self.render_detail(cx)).into_any_element()
+                } else { catalog.into_any_element() })
+                .when_some(self.delete_error, |d, err| d.child(self.render_write_error(err, false)))
+                .child(div().flex().flex_shrink_0().items_center().justify_between()
+                    .h(px(26.)).pl(px(9.)).pr(px(cut::XL + 3.)).bg(hx(tc.chrome)).border_t_1().border_color(hx(tc.line))
+                    .child(l10n.hint("Ctrl+N", "new").id("compact-new").cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.edit(None, DraftKind::Ssh, cx))))
+                    .child(l10n.hint("F2", if preview { "Results" } else { "Preview" }).id("compact-preview-toggle")
+                        .when(!search_focus || empty, |d| d.opacity(0.45))
+                        .when(search_focus && !empty, |d| d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.toggle_short_preview(cx)))))
+                    .child(l10n.hint("Tab", if search_focus { "Quick connect" } else { "Filter" })))
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(self.render_header(compact_footer))
-            .child(self.render_quick(cx))
+            .child(self.render_quick(false, cx))
             .child(
                 div()
                     .flex()
@@ -835,41 +932,9 @@ impl RemoteHub {
                             .border_r_1()
                             .border_color(hx(tc.line))
                             .child(
-                                div().p(px(12.)).child(
-                                    search
-                                        .cursor_text()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_input_pane(Pane::Search);
-                                            cx.notify();
-                                        })),
-                                ),
+                                div().p(px(12.)).child(search)
                             )
-                            .child(
-                                div()
-                                    .id("rows")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .pb(px(8.))
-                                    .children(rows)
-                                    .when(empty, |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .py(px(40.))
-                                                .child(div().text_color(hx(tc.text_muted)).child(if has_query { l10n.t("No matches") } else { l10n.t("No remote profiles yet") }))
-                                                .child(l10n.hint("Ctrl+N", l10n.t("new SSH profile")))
-                                                .child(l10n.hint("Ctrl+Shift+N", l10n.t("new serial profile")))
-                                                .child(l10n.hint("Tab", l10n.t("quick connect"))),
-                                        )
-                                    }),
-                            ),
+                            .child(catalog),
                     )
                     .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_detail(cx))),
             )
@@ -877,6 +942,7 @@ impl RemoteHub {
                 d.child(div().px(px(18.)).py(px(4.)).flex_shrink_0().child(self.render_write_error(error, false)))
             })
             .child(self.render_footer(compact_footer, &[("↑↓", l10n.t("select")), ("↵", l10n.t("connect")), ("Tab", l10n.t("quick connect")), ("Ctrl+N", l10n.t("new")), ("Ctrl+E", l10n.t("edit")), ("Ctrl+D", l10n.t("pin")), ("Ctrl+I", l10n.t("import")), ("Esc", l10n.t("close"))]))
+            .into_any_element()
     }
 
     fn render_write_error(&self, error: crate::config_file::SaveFailure, draft: bool) -> Div {
@@ -1547,9 +1613,10 @@ impl Render for RemoteHub {
         // exceed the plate width, especially in English.
         let viewport = window.viewport_size();
         let compact_footer = viewport.width < px(900.);
+        let short_browse = short_browse_layout(viewport) && matches!(self.mode, Mode::Browse);
         let short_edit = compact_footer && viewport.height < px(340.) && matches!(self.mode, Mode::Edit(_));
         let content: AnyElement = match &self.mode {
-            Mode::Browse => self.render_browse(compact_footer, cx).into_any_element(),
+            Mode::Browse => self.render_browse(compact_footer, short_browse, cx).into_any_element(),
             Mode::Edit(e) => self.render_edit(e, compact_footer, short_edit, cx).into_any_element(),
             Mode::Connect(_) => {
                 let Mode::Connect(card) = std::mem::replace(&mut self.mode, Mode::Browse) else { unreachable!() };
@@ -1578,7 +1645,7 @@ impl Render for RemoteHub {
                 plate(cut::XL, tc.surface, scrim_backdrop(), elevation::MODAL)
                     .w(relative(0.92))
                     .max_w(px(1080.))
-                    .h(relative(if short_edit { 0.98 } else { 0.9 }))
+                    .h(relative(if short_edit || short_browse { 0.98 } else { 0.9 }))
                     .max_h(px(720.))
                     .child(content)
                     .into_any_element()

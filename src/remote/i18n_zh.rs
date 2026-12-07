@@ -51,6 +51,7 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("Execute", "执行"),
     ("Favorites", "收藏"),
     ("Filter  ·  #tag  type:serial  is:fav  @group", "筛选  ·  #标签  type:serial  is:fav  @分组"),
+    ("Filter", "筛选"),
     ("Fingerprint", "指纹"),
     ("Follow", "跟随"),
     ("Folder", "文件夹"),

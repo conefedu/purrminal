@@ -111,6 +111,8 @@ impl RemoteHub {
     pub(super) fn set_input_pane(&mut self, pane: Pane) {
         if self.pane != pane {
             self.reset_ime_target();
+            self.delete_armed = None;
+            self.short_browse_preview = false;
             self.pane = pane;
         }
     }
