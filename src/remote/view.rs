@@ -1339,6 +1339,7 @@ impl RemoteHub {
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(14.))
                             .p(px(18.))
                             .child(l10n.label("Preview"))
@@ -1351,7 +1352,13 @@ impl RemoteHub {
                                         .p(px(14.))
                                         .child(div().flex().gap(px(6.)).child(l10n.badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).children(e.tags.iter().map(|tg| tag_badge(tg, tc.text_muted))))
                                         .child(div().text_size(px(18.)).text_color(hx(tc.text)).child(if e.name.is_empty() { l10n.t("Untitled").to_string() } else { e.name.clone() }))
-                                        .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target()))
+                                        .child(
+                                            // Wrap the complete literal target inside its column. Exceptionally
+                                            // long values can scroll without moving the editor actions.
+                                            div().id("edit-preview-target").flex().flex_col().min_w_0().max_h(px(84.)).overflow_y_scroll()
+                                                .child(div().w_full().min_w_0().flex_shrink_0().whitespace_normal()
+                                                    .font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target())),
+                                        )
                                         .child(literal_label(preview.id.clone()))
                                         .child(brackets(tc.line_strong, 6.)),
                                 )
