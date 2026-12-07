@@ -85,6 +85,9 @@ pub struct Hub {
     quake_stash: Vec<TabTransfer>,
     args: Option<OpenArgs>,
     save_pending: bool,
+    /// None means restore was disabled at startup. Inspect before a later
+    /// live enable may write. A rejection sticks until the next launch.
+    checkpoint_writable: Option<bool>,
     /// The live global hotkey grab and the chord it holds.
     quake_grab: Option<(String, crate::global_hotkey::Grab)>,
 }
@@ -334,7 +337,7 @@ pub fn save_now(cx: &mut App) {
             file.windows.extend(state);
         }
     }
-    if !enabled || file.windows.is_empty() {
+    if !enabled || file.windows.is_empty() || !checkpoint_writable(cx, &path) {
         return;
     }
     if let Err(e) = sr::save(&path, &file) {
@@ -355,12 +358,36 @@ pub fn start_periodic_save(cx: &mut App) {
     .detach();
 }
 
-/// Startup: the pruned plan and a receipt for the original, nonempty save.
-pub fn restorable(config: &Config) -> Option<(SessionFile, RestoreReceipt)> {
+/// Inspect even for explicit-profile launches, which skip applying a saved
+/// layout but normally still take part in checkpoint writes.
+pub fn inspect_checkpoint(config: &Config) -> Option<sr::CheckpointRead> {
     if !config.appearance.restore_session || !sr::enabled() {
         return None;
     }
-    restore_plan(config, sr::load(&sr::default_path()?)?)
+    Some(sr::inspect(&sr::default_path()?))
+}
+
+pub fn set_checkpoint_writable(cx: &mut App, writable: Option<bool>) {
+    cx.default_global::<Hub>().checkpoint_writable = writable;
+}
+
+fn checkpoint_writable(cx: &mut App, path: &std::path::Path) -> bool {
+    let hub = cx.default_global::<Hub>();
+    *hub.checkpoint_writable.get_or_insert_with(|| sr::inspect(path) != sr::CheckpointRead::Rejected)
+}
+
+/// Startup: the pruned plan and a receipt for the original, nonempty save.
+pub fn restorable(config: &Config, checkpoint: Option<sr::CheckpointRead>) -> Option<(SessionFile, RestoreReceipt)> {
+    let sr::CheckpointRead::Compatible(file) = checkpoint? else { return None };
+    restore_plan(config, file)
+}
+
+pub fn show_checkpoint_rejected(cx: &mut App, window: WindowHandle<Workspace>) {
+    let _ = window.update(cx, |ws, _, cx| {
+        let title = ws.tr("Session file was left unchanged");
+        let detail = ws.tr("Could not read it. This run will not replace it.");
+        ws.toast_for(title, Some(detail.to_owned()), ToastTone::Warning, 8000, cx);
+    });
 }
 
 fn restore_plan(config: &Config, file: SessionFile) -> Option<(SessionFile, RestoreReceipt)> {
@@ -491,7 +518,7 @@ impl Workspace {
     pub(super) fn close_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.flavor == Flavor::Normal && self.config.appearance.restore_session && sr::enabled() {
             let others = cx.windows().len() > 1;
-            if !others && let Some(path) = sr::default_path() {
+            if !others && let Some(path) = sr::default_path() && checkpoint_writable(cx, &path) {
                 // Closing the last tab on purpose means "start fresh next time".
                 let _ = std::fs::remove_file(path);
             }

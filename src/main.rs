@@ -83,11 +83,14 @@ fn main() {
     };
     design::init_from_env();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
+    let checkpoint = workspace::workspace_windows::inspect_checkpoint(&config);
+    let checkpoint_writable = checkpoint.as_ref().map(|state| *state != session_restore::CheckpointRead::Rejected);
     // A profile on the command line means "open this", not "restore last time".
-    let restore = if initial.is_none() { workspace::workspace_windows::restorable(&config) } else { None };
+    let restore = if initial.is_none() { workspace::workspace_windows::restorable(&config, checkpoint) } else { None };
 
     Application::new().run(move |cx: &mut App| {
         use workspace::workspace_windows::{self as windows, Flavor, OpenArgs, Seed};
+        windows::set_checkpoint_writable(cx, checkpoint_writable);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -116,6 +119,9 @@ fn main() {
         });
         if let Some(receipt) = receipt {
             windows::show_restore_receipt(cx, front, receipt);
+        }
+        if checkpoint_writable == Some(false) {
+            windows::show_checkpoint_rejected(cx, front);
         }
         windows::start_quake_hotkey(cx, &config);
         windows::start_periodic_save(cx);

@@ -137,6 +137,9 @@ impl Locale {
             "Session restored" => "已恢复上次会话",
             "Session partially restored" => "已恢复部分会话",
             "Session not restored" => "未恢复上次会话",
+            "Session file was left unchanged" => "原会话文件已保留",
+            "Could not read it. This run will not replace it." =>
+                "无法读取此文件，本次不会覆盖。",
             "Only tab in this window" => "这是此窗口唯一的标签页",
             "Toggle dropdown terminal" => "切换下拉终端",
             "Move tab to new window" => "将标签页移到新窗口",

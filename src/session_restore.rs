@@ -200,8 +200,28 @@ pub fn default_path() -> Option<PathBuf> {
     Some(dirs::state_dir().or_else(dirs::data_local_dir)?.join("purrminal").join("session.toml"))
 }
 
-pub fn load(path: &Path) -> Option<SessionFile> {
-    SessionFile::parse(&std::fs::read_to_string(path).ok()?)
+#[derive(Debug, PartialEq)]
+pub enum CheckpointRead {
+    Missing,
+    Compatible(SessionFile),
+    Rejected,
+}
+
+pub fn inspect(path: &Path) -> CheckpointRead {
+    use std::io::ErrorKind::NotFound;
+    // A session must be a regular file. Do not try reading a pipe or device,
+    // particularly when an explicit profile would otherwise open immediately.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(path).ok()
+            .and_then(|text| SessionFile::parse(&text))
+            .map_or(CheckpointRead::Rejected, CheckpointRead::Compatible),
+        Err(err) if err.kind() == NotFound
+            && std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == NotFound) =>
+        {
+            CheckpointRead::Missing
+        }
+        _ => CheckpointRead::Rejected,
+    }
 }
 
 /// Atomically replace the layout with a complete snapshot.
@@ -216,6 +236,43 @@ pub fn enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_distinguishes_absent_compatible_and_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.toml");
+        assert_eq!(inspect(&path), CheckpointRead::Missing);
+        let expected = sample();
+        save(&path, &expected).unwrap();
+        assert_eq!(inspect(&path), CheckpointRead::Compatible(expected));
+        for text in [b"version = 700\n".as_slice(), b"version = 1\nwindows = [", b"\xffnot toml"] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(inspect(&path), CheckpointRead::Rejected);
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+        }
+        assert_eq!(inspect(dir.path()), CheckpointRead::Rejected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_checkpoint_symlink_is_not_an_absent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.toml");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        assert_eq!(inspect(&path), CheckpointRead::Rejected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_refuses_fifo_without_opening_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // Safety: c_path is NUL-terminated and stays live across the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert_eq!(inspect(&path), CheckpointRead::Rejected);
+    }
 
     fn split(a: Layout, b: Layout) -> Layout {
         Layout::Split { axis: "row".into(), ratio: 0.5, first: Box::new(a), second: Box::new(b) }
@@ -319,7 +376,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("session.toml");
         save(&path, &sample()).unwrap();
-        assert_eq!(load(&path), Some(sample()));
+        assert_eq!(inspect(&path), CheckpointRead::Compatible(sample()));
         assert!(!path.with_extension("toml.tmp").exists());
     }
 
