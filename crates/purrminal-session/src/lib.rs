@@ -38,6 +38,21 @@ pub trait SessionControl: Send + Sync {
     fn input_failed(&self) -> bool {
         false
     }
+
+    /// Submit a terminal-generated reply through a transport whose user
+    /// input is edited locally. None keeps the ordinary writer path. Some
+    /// reports the result of the reply itself; callers must not retry it as
+    /// user input after an error.
+    fn write_protocol_reply(&self, _bytes: &[u8]) -> Option<io::Result<()>> {
+        None
+    }
+
+    /// Give a local line editor the original clipboard text before terminal
+    /// paste encoding. None keeps the ordinary paste path. A handled paste
+    /// edits the draft or rejects it without impersonating a physical Enter.
+    fn write_readline_paste(&self, _text: &str) -> Option<io::Result<()>> {
+        None
+    }
 }
 
 /// What a connected session hands to the terminal view.

@@ -822,7 +822,7 @@ fn telnet_options_inherit_per_leaf_including_an_explicit_null() {
 version: 8
 profileDefaults:
   telnet:
-    options: {host: global.invalid, port: 16010, inputMode: local-echo, inputNewlines: cr, outputNewlines: null}
+    options: {host: global.invalid, port: 16010, inputMode: local-echo, inputNewlines: cr, outputNewlines: crlf}
   serial:
     options: {port: unrelated}
 groups:
@@ -830,28 +830,28 @@ groups:
     name: Display
     defaults:
       telnet:
-        options: {host: group.invalid, port: '16011', inputMode: null, inputNewlines: lf}
+        options: {host: group.invalid, port: '16011', inputMode: null, inputNewlines: lf, outputNewlines: cr}
   - {id: child, name: Child, parentGroupId: rig}
 profiles:
   - {id: global, type: telnet}
   - {id: group, type: telnet, group: rig}
-  - {id: own, type: telnet, group: rig, options: {port: 16012, inputMode: local-echo}}
+  - {id: own, type: telnet, group: rig, options: {port: 16012, inputMode: local-echo, outputNewlines: lf}}
   - {id: namesake, type: telnet, group: Display}
   - {id: child, type: telnet, group: child}
-  - {id: masked, type: telnet, group: rig, options: {host: null, port: null, inputNewlines: null}}
+  - {id: masked, type: telnet, group: rig, options: {host: null, port: null, inputNewlines: null, outputNewlines: null}}
 "#).unwrap();
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     let telnet = |id| {
         let ProfileKind::Telnet(o) = &report.config.profile(id).unwrap().kind else { panic!() };
-        (o.host.as_str(), o.port, o.input_mode, o.output_newlines)
+        (o.host.as_str(), o.port, o.input_mode, o.output_newlines, o.input_newlines)
     };
-    let global = ("global.invalid", 16010, TelnetInputMode::LocalEcho, Newlines::Cr);
+    let global = ("global.invalid", 16010, TelnetInputMode::LocalEcho, Newlines::Cr, Newlines::Crlf);
     for id in ["global", "namesake", "child"] {
         assert_eq!(telnet(id), global, "{id}");
     }
-    assert_eq!(telnet("group"), ("group.invalid", 16011, TelnetInputMode::Normal, Newlines::Lf));
-    assert_eq!(telnet("own"), ("group.invalid", 16012, TelnetInputMode::LocalEcho, Newlines::Lf));
-    assert_eq!(telnet("masked"), ("", 23, TelnetInputMode::Normal, Newlines::Keep));
+    assert_eq!(telnet("group"), ("group.invalid", 16011, TelnetInputMode::Normal, Newlines::Lf, Newlines::Cr));
+    assert_eq!(telnet("own"), ("group.invalid", 16012, TelnetInputMode::LocalEcho, Newlines::Lf, Newlines::Lf));
+    assert_eq!(telnet("masked"), ("", 23, TelnetInputMode::Normal, Newlines::Keep, Newlines::Keep));
     assert_eq!(Config::from_toml_str(&report.config.to_toml_string().unwrap()).unwrap(), report.config);
 }
 
@@ -866,32 +866,49 @@ profiles:
   - {id: defaults, type: telnet}
   - {id: opposite, type: telnet, options: {port: 65535.0, inputMode: readline, inputNewlines: cr, outputNewlines: lf}}
   - {id: masked, type: telnet, options: {port: 65536, inputMode: readline-hex, outputNewlines: null}}
-  - {id: malformed, type: telnet, options: {port: 23.5, inputMode: PRIVATE_MODE, inputNewlines: PRIVATE_RULE, outputNewlines: null, outputMode: PRIVATE_VIEW, scripts: [{send: PRIVATE_PAYLOAD}]}}
+  - {id: malformed, type: telnet, options: {port: 23.5, inputMode: PRIVATE_MODE, inputNewlines: PRIVATE_RULE, outputNewlines: PRIVATE_RECEIVE, outputMode: PRIVATE_VIEW, scripts: [{send: PRIVATE_PAYLOAD}]}}
   - {id: negative, type: telnet, options: {port: -1, outputNewlines: null}}
   - {id: zero, type: telnet, options: {port: 0, outputNewlines: null}}
 "#).unwrap();
     let telnet = |id| {
         let ProfileKind::Telnet(o) = &report.config.profile(id).unwrap().kind else { panic!() };
-        (o.port, o.input_mode, o.output_newlines)
+        (o.port, o.input_mode, o.output_newlines, o.input_newlines)
     };
-    assert_eq!(telnet("defaults"), (23, TelnetInputMode::LocalEcho, Newlines::Keep));
-    assert_eq!(telnet("opposite"), (65535, TelnetInputMode::Readline, Newlines::Cr));
-    assert_eq!(telnet("masked"), (0, TelnetInputMode::Readline, Newlines::Keep));
-    assert_eq!(telnet("malformed"), (0, TelnetInputMode::Normal, Newlines::Keep));
+    assert_eq!(telnet("defaults"), (23, TelnetInputMode::LocalEcho, Newlines::Keep, Newlines::Crlf));
+    assert_eq!(telnet("opposite"), (65535, TelnetInputMode::Readline, Newlines::Cr, Newlines::Lf));
+    assert_eq!(telnet("masked"), (0, TelnetInputMode::Readline, Newlines::Keep, Newlines::Keep));
+    assert_eq!(telnet("malformed"), (0, TelnetInputMode::Normal, Newlines::Keep, Newlines::Keep));
     for id in ["negative", "zero"] { assert_eq!(telnet(id).0, 0, "{id}"); }
     for (row, field) in [
-        (1, "outputNewlines"), (2, "inputMode"), (2, "outputNewlines"),
+        (4, "outputNewlines"),
         (3, "inputMode"), (3, "port"), (4, "inputMode"), (4, "inputNewlines"),
         (4, "outputMode"), (4, "scripts"), (4, "port"), (5, "port"), (6, "port"),
     ] {
         let prefix = format!("telnet profile at source row {row}: options.{field} ");
         assert!(report.warnings.iter().any(|w| w.starts_with(&prefix)), "{prefix}");
     }
-    assert_eq!(report.warnings.len(), 12);
-    assert!(report.warnings.iter().any(|w| w.contains("before Enter without hex decoding")));
+    assert_eq!(report.warnings.len(), 10);
+    assert!(report.warnings.iter().any(|w| w.contains("Enter sends the typed text, not decoded bytes")));
     assert!(!report.warnings.join(" ").contains("PRIVATE_"));
     assert!(!report.config.to_toml_string().unwrap().contains("PRIVATE_"));
-    assert_eq!(TelnetOptions::default().output_newlines, Newlines::Crlf);
+    let legacy: TelnetOptions = toml::from_str("host = 'loopback.invalid'").unwrap();
+    assert_eq!(legacy.output_newlines, Newlines::Crlf);
+    assert_eq!(legacy.input_newlines, Newlines::Keep, "native TOML must not adopt Tabby's receive default");
+}
+
+#[test]
+fn unsupported_telnet_receive_modes_warn_and_do_not_mangle_the_stream() {
+    for field in ["strip", "implicit_cr", "implicit_lf", "false", "{}", "[]"] {
+        let report = import::import_tabby_yaml(&format!(
+            "profileDefaults: {{ telnet: {{ options: {{ outputNewlines: crlf }} }} }}\n\
+             profiles: [{{ id: one, type: telnet, options: {{ outputNewlines: {field} }} }}]"
+        )).unwrap();
+        let ProfileKind::Telnet(t) = &report.config.profile("one").unwrap().kind else { panic!() };
+        assert_eq!(t.input_newlines, Newlines::Keep);
+        assert_eq!(report.warnings, [
+            "telnet profile at source row 1: options.outputNewlines cannot be represented; incoming line endings are kept"
+        ]);
+    }
 }
 
 #[test]

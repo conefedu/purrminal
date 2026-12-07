@@ -663,6 +663,9 @@ pub struct TelnetOptions {
     pub host: String,
     pub port: u16,
     pub input_mode: TelnetInputMode,
+    /// Decoded data from the peer → terminal. Keep preserves legacy native profiles.
+    pub input_newlines: Newlines,
+    /// Keyboard input from the terminal → peer.
     pub output_newlines: Newlines,
 }
 
@@ -672,6 +675,7 @@ impl Default for TelnetOptions {
             host: String::new(),
             port: 23,
             input_mode: TelnetInputMode::LocalEcho,
+            input_newlines: Newlines::Keep,
             output_newlines: Newlines::Crlf,
         }
     }

@@ -54,6 +54,14 @@ impl Section {
         self == Self::Hotkeys && width < px(840.)
     }
 
+    fn compact_profiles(self, width: Pixels) -> bool {
+        self == Self::Profiles && width < px(840.)
+    }
+
+    fn narrow_navigation(self, width: Pixels) -> bool {
+        matches!(self, Self::Hotkeys | Self::Profiles) && width < px(500.)
+    }
+
     fn scrolls_with_key(self, key: &str, width: Pixels) -> bool {
         match key {
             "pageup" | "pagedown" => self == Self::Problems || self.compact_hotkeys(width),
@@ -1238,8 +1246,9 @@ impl SettingsView {
         }
     }
 
-    fn import_preview_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn import_preview_panel(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let controls = div().flex().flex_shrink_0().items_center().gap_2()
+            .when(compact, |bar| bar.w_full().min_w_0().flex_wrap())
             .child(self.button(
                 "choose-tabby-yaml",
                 "Choose YAML",
@@ -1252,10 +1261,14 @@ impl SettingsView {
             });
         let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
             .flex().flex_col().gap_3().p_4().rounded_md()
+            .when(compact, |panel| panel.flex_shrink_0().p_2().gap_2())
             .border_1().border_color(rgb(crate::design::tk().c.line_strong)).bg(rgb(PANEL()))
             .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.set_preview_paths(paths.paths(), cx)))
             .child(div().flex().justify_between().items_center().gap_3()
-                .child(div().flex().flex_1().min_w_0().flex_col().gap_1()
+                .when(compact, |header| header.flex_col().items_start().gap_2())
+                .child(div().flex().min_w_0().flex_col().gap_1()
+                    .when(!compact, |intro| intro.flex_1())
+                    .when(compact, |intro| intro.w_full())
                     .child(div().text_color(rgb(TEXT())).child(self.tr("Preview Tabby YAML")))
                     .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
                         .child(self.tr("Choose or drop a YAML file. Preview only: no settings change and no connection opens."))))
@@ -1292,17 +1305,26 @@ impl SettingsView {
             panel = panel.child(div().text_color(rgb(DIM())).child(self.tr("No supported profiles found in this file.")));
         }
         for row in &preview.rows {
-            let header = div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW()))
-                .child(div().w(px(64.)).text_xs().text_color(rgb(ACCENT())).child(row.kind.to_uppercase()))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(TEXT())).child(row.name.clone()))
-                .child(div().text_xs().text_color(rgb(DIM())).child(row.group_label(self.tr("Ungrouped"))))
-                .when(row.needs_review, |d| {
-                    d.child(div().text_xs().text_color(rgb(ERR())).child(self.tr("Needs review")))
-                });
+            let kind = div().text_xs().text_color(rgb(ACCENT())).child(row.kind.to_uppercase());
+            let name = div().min_w_0().text_color(rgb(TEXT())).child(row.name.clone());
+            let group = div().text_xs().text_color(rgb(DIM())).child(row.group_label(self.tr("Ungrouped")));
+            let review = || div().text_xs().text_color(rgb(ERR())).child(self.tr("Needs review"));
+            let header = div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW()));
+            let header = if compact {
+                header.flex_col().items_start().w_full().min_w_0().gap_1().px_2()
+                    .child(name.w_full().whitespace_normal())
+                    .child(div().flex().items_start().gap_2().w_full().min_w_0()
+                        .child(kind.flex_shrink_0()).child(group.flex_1().min_w_0().whitespace_normal()))
+                    .when(row.needs_review, |d| d.child(review()))
+            } else {
+                header.child(kind.w(px(64.))).child(name.flex_1().overflow_hidden()).child(group)
+                    .when(row.needs_review, |d| d.child(review()))
+            };
             panel = if row.serial_review.is_some() {
                 panel.child(div().flex().flex_col().w_full().min_w_0().rounded_sm().bg(rgb(ROW()))
                     .child(header)
                     .child(div().px_3().pb_2().flex().flex_col().gap_1().min_w_0()
+                        .when(compact, |labels| labels.px_2())
                         .children(row.serial_review_labels().map(|label| {
                             div().w_full().whitespace_normal().text_xs().text_color(rgb(WARN())).child(self.tr(label))
                         }))))
@@ -1390,7 +1412,7 @@ impl SettingsView {
         groups
     }
 
-    fn profiles(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn profiles(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let writable = self.file.save_blocker().is_none();
         let locale = Locale::for_config(&self.config);
         let mut out = div().id("profiles").flex().flex_col().gap_2().size_full().min_w_0().overflow_y_scroll()
@@ -1398,7 +1420,7 @@ impl SettingsView {
                 "add-local-profile", "Add local profile", false, cx,
                 |view, window, cx| view.open_local_draft(None, window, cx),
             ))))
-            .child(self.import_preview_panel(cx));
+            .child(self.import_preview_panel(compact, cx));
         let default_id = self.config.default_profile().id;
         let mut idx = 0usize;
         let mut rows = ProfileRows::new(&self.config.profiles);
@@ -1432,11 +1454,13 @@ impl SettingsView {
                         .py_2()
                         .bg(rgb(PANEL()))
                         .rounded_md()
+                        .when(compact, |card| card.flex_col().items_start().min_w_0().flex_shrink_0().gap_2().px_2())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_3()
+                                .when(compact, |info| info.w_full().min_w_0().items_start().gap_2())
                                 .child(
                                     div()
                                         .px_1()
@@ -1449,12 +1473,14 @@ impl SettingsView {
                                             ProfileKind::Local(_) => 0x2d3f5d,
                                         }))
                                         .text_color(rgb(TEXT()))
+                                        .when(compact, |kind| kind.flex_shrink_0())
                                         .child(badge),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .when(compact, |detail| detail.flex_1().min_w_0().whitespace_normal())
                                         .child(div().text_color(rgb(TEXT())).child(p.name.clone()))
                                         .child(div().text_xs().text_color(rgb(DIM())).child(Self::describe(p, locale)))
                                         .when(is_fallback, |detail| detail.child(div().text_xs()
@@ -1462,6 +1488,7 @@ impl SettingsView {
                                 ),
                         )
                         .child(div().flex().gap_2().flex_shrink_0()
+                            .when(compact, |bar| bar.w_full().min_w_0().flex_wrap())
                             .when(can_rename, |controls| controls.child(self.action_button(
                                 ("rename-local", idx), "Rename", false, cx,
                                 move |view, window, cx| view.open_local_draft(Some(&rename_id), window, cx),
@@ -1980,13 +2007,13 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem_count = self.issues().len();
         let viewport_width = window.viewport_size().width;
-        let hotkeys_page = self.section == Section::Hotkeys;
         let hotkeys_compact = self.section.compact_hotkeys(viewport_width);
+        let profiles_compact = self.section.compact_profiles(viewport_width);
         // At phone-sized widths the fixed 210 px sidebar can take more than
-        // half the client and leave too little room for the search or keycaps.
-        // Keep the compact action shelf and give it a majority of the width.
-        let narrow_hotkeys_nav = hotkeys_page && viewport_width < px(500.);
-        let nav_width = if narrow_hotkeys_nav {
+        // half the client. Give the compact profile and hotkey shelves room
+        // without hiding any of the navigation or changing its focus order.
+        let narrow_nav = self.section.narrow_navigation(viewport_width);
+        let nav_width = if narrow_nav {
             (viewport_width * 0.42).clamp(px(120.), px(210.))
         } else {
             px(210.)
@@ -1998,7 +2025,7 @@ impl Render for SettingsView {
         let mut nav = div()
             .id("settings-navigation")
             .flex().flex_col().gap_1().w(nav_width).min_h_0().p_3().bg(rgb(PANEL()))
-            .when(narrow_hotkeys_nav, |nav| nav.px_2())
+            .when(narrow_nav, |nav| nav.px_2())
             .overflow_y_scroll().track_scroll(&self.nav_scroll);
         nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
         for (index, s) in Section::ALL.into_iter().enumerate() {
@@ -2018,7 +2045,7 @@ impl Render for SettingsView {
                 .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
                 .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
                 .hover(|d| d.bg(rgb(ROW())))
-                .when(narrow_hotkeys_nav, |link| link.px_2().whitespace_normal())
+                .when(narrow_nav, |link| link.px_2().whitespace_normal())
                 .child(label)
                 .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                     if !click.is_keyboard() { this.activate_control(control, cx); }
@@ -2075,7 +2102,7 @@ impl Render for SettingsView {
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
             Section::Profiles => match &self.local_draft {
                 Some(draft) => self.local_editor(draft, cx).into_any_element(),
-                None => self.profiles(cx).into_any_element(),
+                None => self.profiles(profiles_compact, cx).into_any_element(),
             },
             Section::Hotkeys => self.hotkeys(hotkeys_compact, window, cx).into_any_element(),
             Section::Windows => self.windows_section(cx).into_any_element(),
@@ -2101,7 +2128,7 @@ impl Render for SettingsView {
                     .flex_1()
                     .when(hotkeys_compact || matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
                     .p_4()
-                    .when(hotkeys_compact || (self.section == Section::Language && window.viewport_size().width < px(400.)),
+                    .when(hotkeys_compact || profiles_compact || (self.section == Section::Language && viewport_width < px(400.)),
                         |body| body.px(px(8.)))
                     .gap_3()
                     .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
@@ -2152,6 +2179,19 @@ mod tests {
         for (index, here) in order.into_iter().enumerate() {
             assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
             assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
+        }
+    }
+
+    #[test]
+    fn profiles_reflow_below_desktop_width_without_resizing_unrelated_sections() {
+        for (width, compact, thin_rail) in [(360., true, true), (499., true, true),
+                (500., true, false), (520., true, false), (839., true, false),
+                (840., false, false), (1080., false, false)] {
+            for section in Section::ALL {
+                assert_eq!(section.compact_profiles(gpui::px(width)), section == Section::Profiles && compact);
+                assert_eq!(section.narrow_navigation(gpui::px(width)),
+                    matches!(section, Section::Profiles | Section::Hotkeys) && thin_rail);
+            }
         }
     }
 

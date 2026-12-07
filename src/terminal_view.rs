@@ -111,6 +111,22 @@ struct CursorPaint {
 
 const INPUT_STOPPED: &str = "Terminal input stopped. Some queued input may not have arrived.";
 const INPUT_STOPPED_COMPACT: &str = "Input stopped; queued input may be lost.";
+const READLINE_PASTE_TEXT: &str = "Paste not added: use a single line without control characters.";
+const READLINE_PASTE_SIZE: &str = "Paste not added: shorten the current line or paste less text.";
+const READLINE_PASTE_BUSY: &str = "Paste not added: finish or clear the current line first.";
+
+fn readline_paste_refusal(result: std::io::Result<()>) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    match result.err()?.kind() {
+        ErrorKind::InvalidData => Some(READLINE_PASTE_TEXT),
+        ErrorKind::InvalidInput => Some(READLINE_PASTE_SIZE),
+        // Input submitted while an unbounded stream is connecting was
+        // always discarded silently. It must not be replayed after startup.
+        ErrorKind::NotConnected => None,
+        ErrorKind::WouldBlock => Some(READLINE_PASTE_BUSY),
+        _ => InputKind::Paste.refusal(InputAdmission::Closed),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
@@ -423,10 +439,10 @@ impl TerminalView {
                 cx.emit(TerminalEvent::TitleChanged);
             }
             SessionEvent::PtyWrite(s) if !self.exited => {
-                if self.session.max_input_bytes().is_some() {
-                    self.submit_input(InputKind::Reply, s.as_bytes(), cx);
-                } else {
-                    let _ = self.session.write(s.as_bytes());
+                let bounded = self.session.max_input_bytes().is_some();
+                let admission = self.session.write_protocol_reply(s.as_bytes());
+                if bounded {
+                    self.update_input_notice(InputKind::Reply, admission, cx);
                 }
             }
             SessionEvent::PtyWrite(_) => {}
@@ -545,6 +561,10 @@ impl TerminalView {
             if self.update_input_notice(InputKind::Paste, admission, cx) {
                 self.scroll(Scroll::Bottom, cx);
             }
+        } else if let Some(result) = self.session.try_readline_paste(&text) {
+            if self.set_input_refusal(InputKind::Paste, readline_paste_refusal(result), cx) {
+                self.scroll(Scroll::Bottom, cx);
+            }
         } else {
             self.scroll(Scroll::Bottom, cx);
             let _ = self.session.write(&paste_bytes(&text, bracketed));
@@ -571,7 +591,10 @@ impl TerminalView {
     }
 
     fn update_input_notice(&mut self, kind: InputKind, admission: InputAdmission, cx: &mut Context<Self>) -> bool {
-        let refused = kind.refusal(admission);
+        self.set_input_refusal(kind, kind.refusal(admission), cx)
+    }
+
+    fn set_input_refusal(&mut self, kind: InputKind, refused: Option<&'static str>, cx: &mut Context<Self>) -> bool {
         let accepted = refused.is_none();
         let notice = match (self.input_notice, refused) {
             // Do not replace a more actionable user-input warning with a reply warning.
@@ -1962,6 +1985,24 @@ mod terminal_palette_tests {
 #[cfg(test)]
 mod input_notice_tests {
     use super::{INPUT_STOPPED, INPUT_STOPPED_COMPACT, InputAdmission, InputKind, Locale};
+
+    #[test]
+    fn readline_paste_refusals_explain_recovery_without_echoing_clipboard_contents() {
+        use super::readline_paste_refusal;
+        use std::io::ErrorKind::*;
+        assert_eq!(readline_paste_refusal(Ok(())), None);
+        assert_eq!(readline_paste_refusal(Err(NotConnected.into())), None);
+        for (error, zh) in [
+            (InvalidData, "未粘贴：请使用不含控制字符的单行文本。"),
+            (InvalidInput, "未粘贴：请缩短当前行或减少粘贴的文本。"),
+            (WouldBlock, "未粘贴：请先完成或清空当前行。"),
+            (BrokenPipe, "终端输入不可用，粘贴内容未发送。"),
+        ] {
+            let msg = readline_paste_refusal(Err(error.into())).unwrap();
+            assert_eq!(Locale::SimplifiedChinese.text(msg), zh);
+            assert_eq!(Locale::English.text(msg), msg);
+        }
+    }
 
     #[test]
     fn recovery_spills_to_status_for_either_tiny_canvas_dimension() {

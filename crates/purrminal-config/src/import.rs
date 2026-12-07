@@ -875,12 +875,9 @@ impl Importer {
             Some(v) => match v.as_str() {
                 Some("normal") => TelnetInputMode::Normal,
                 Some("local-echo") => TelnetInputMode::LocalEcho,
-                Some("readline") => {
-                    src.warn(self, "inputMode", "is saved as readline, but this version sends keystrokes before Enter");
-                    TelnetInputMode::Readline
-                }
+                Some("readline") => TelnetInputMode::Readline,
                 Some("readline-hex") => {
-                    src.warn(self, "inputMode", "hex line editing is not supported; this version sends keystrokes before Enter without hex decoding");
+                    src.warn(self, "inputMode", "hex decoding is not supported; Enter sends the typed text, not decoded bytes");
                     TelnetInputMode::Readline
                 }
                 _ => {
@@ -889,20 +886,24 @@ impl Importer {
                 }
             },
         };
-        // Tabby's inputNewlines is terminal → peer; outputNewlines is peer →
-        // terminal. Only the former has a native Telnet slot. In particular,
-        // the provider's default receive CRLF must not rewrite outgoing keys.
+        // Tabby names directions from the terminal's perspective. In particular,
+        // its provider forces CRLF on received data only; an explicit null
+        // masks that provider default and keeps the original bytes.
         let output_newlines = src.read(self, "inputNewlines", Newlines::Keep, option_newlines);
-        if src.get("outputNewlines").is_none_or(|v| !v.is_null()) {
-            src.warn(self, "outputNewlines", "cannot be applied to received data; incoming line endings are kept");
-        }
+        let input_newlines = match src.get("outputNewlines") {
+            None => Newlines::Crlf,
+            Some(v) => option_newlines(v).unwrap_or_else(|| {
+                src.warn(self, "outputNewlines", "cannot be represented; incoming line endings are kept");
+                Newlines::Keep
+            }),
+        };
         if src.get("outputMode").is_some_and(|v| !v.is_null()) {
             src.warn(self, "outputMode", "is not supported; this stream mode was not imported");
         }
         if src.get("scripts").is_some_and(|v| !v.is_null() && v.as_sequence().is_none_or(|s| !s.is_empty())) {
             src.warn(self, "scripts", "is not supported; login scripts were not imported");
         }
-        TelnetOptions { host, port, input_mode, output_newlines }
+        TelnetOptions { host, port, input_mode, input_newlines, output_newlines }
     }
 }
 

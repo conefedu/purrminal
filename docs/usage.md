@@ -206,14 +206,26 @@ handed to the device driver.
 
 For Telnet profiles, conversion also applies the exact group's defaults over
 the global defaults. Check the effective host and port before connecting.
-Purrminal does not yet reproduce Tabby's editable send-on-Enter mode, hex
-input, or peer-to-screen newline translation. Read the import warnings;
-do not type data intended to stay local until Enter. Existing native TOML
-still uses `output_newlines` for the terminal-to-peer direction.
+In Telnet `readline` mode you can type or paste a single text line, edit
+it with Backspace, and send it with Enter. Draft text is not sent as you
+type or when you close the connection. Drafts are limited to 4,096 UTF-8
+bytes, and multiline paste is refused. Cursor movement, history, and hex
+input are not supported in this mode. Deleting across a wrapped screen row
+can leave stale characters on screen without changing what Enter sends.
+Telnet is not encrypted.
 
-Telnet 配置也会继承全局和直属组默认值。连接前，请核对主机和端口并查看警告。
-本版还不支持原版的回车后整行发送、十六进制输入以及对端到屏幕的换行转换。
-已有原生 TOML 的 `output_newlines` 方向仍是终端到对端。
+For a freshly converted file, `input_newlines` is peer to terminal;
+`output_newlines` is terminal to peer. Existing native TOML files without
+`input_newlines` still keep received bytes unchanged. To recover the receive
+rule from an earlier import, re-convert the original YAML for comparison
+without overwriting your settings. Re-check older profiles originally
+configured for hex input: older imports stored them as plain `readline`, so
+the saved TOML alone cannot identify them.
+
+Telnet 配置会继承全局和直属组默认值。Readline 模式在按回车之前不会发送草稿；
+可输入或粘贴单行文本、按退格修改。多行粘贴、十六进制输入和高级行编辑尚不支持。
+Telnet 未加密。新转换的 `input_newlines` 是对端到终端，`output_newlines` 是终端到对端；
+原生配置没填接收换行规则时，仍保留原始接收字节。
 
 ## Tests / 测试
 

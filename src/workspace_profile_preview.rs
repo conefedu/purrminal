@@ -378,9 +378,12 @@ fn render_plan(plan: &ConnectionPlan, placement: PlacementView, locale: crate::i
             target.push(format!("{device} · {}", locale.picker_baud(*baudrate)));
             route.push(locale.text("Local serial port · device not checked").into());
         }
-        PlanDetails::Telnet { endpoint } => {
+        PlanDetails::Telnet { endpoint, send_on_enter } => {
             target.push(endpoint.clone());
             route.push(locale.text("Direct").into());
+            if *send_on_enter {
+                route.push(locale.text("Edit locally · Enter sends the line").into());
+            }
             safety.push(locale.text("Not encrypted").into());
         }
         PlanDetails::Ssh {

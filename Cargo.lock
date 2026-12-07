@@ -5194,6 +5194,8 @@ version = "0.1.0"
 dependencies = [
  "purrminal-config",
  "purrminal-session",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

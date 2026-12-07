@@ -2,7 +2,7 @@
 //! filesystem access, logging, or launch arguments belong in this module.
 use std::net::Ipv6Addr;
 
-use purrminal_config::{Config, Parity, Profile, ProfileKind, SshOptions, stop_bits::StopBits};
+use purrminal_config::{Config, Parity, Profile, ProfileKind, SshOptions, TelnetInputMode, stop_bits::StopBits};
 
 const LABEL_LIMIT: usize = 48;
 
@@ -151,6 +151,7 @@ pub(crate) enum PlanDetails {
     },
     Telnet {
         endpoint: String,
+        send_on_enter: bool,
     },
     Serial {
         device: SerialDevice,
@@ -211,6 +212,7 @@ pub(crate) fn project(
         },
         ProfileKind::Telnet(o) => PlanDetails::Telnet {
             endpoint: endpoint_label(&o.host, o.port).ok_or(PreviewError::InvalidTarget)?,
+            send_on_enter: o.input_mode == TelnetInputMode::Readline,
         },
         ProfileKind::Serial(o) => {
             if o.port.trim().is_empty() || o.baudrate == 0 {
@@ -535,7 +537,16 @@ mod tests {
         o.baudrate = 0;
         c.profiles[1] = serial.clone();
         assert_eq!(project(&c, &serial), Err(PreviewError::InvalidSerialDevice));
-        assert_eq!(project(&c, &telnet).unwrap().details, PlanDetails::Telnet { endpoint: "lab.invalid:23".into() });
+        assert_eq!(project(&c, &telnet).unwrap().details, PlanDetails::Telnet {
+            endpoint: "lab.invalid:23".into(), send_on_enter: false,
+        });
+        let mut telnet_line = telnet.clone();
+        let ProfileKind::Telnet(options) = &mut telnet_line.kind else { unreachable!() };
+        options.input_mode = TelnetInputMode::Readline;
+        c.profiles[2] = telnet_line.clone();
+        assert_eq!(project(&c, &telnet_line).unwrap().details, PlanDetails::Telnet {
+            endpoint: "lab.invalid:23".into(), send_on_enter: true,
+        });
         assert_eq!(serial_device("COM32"), SerialDevice::StandardName("COM32".into()));
         assert_eq!(serial_device("/dev/ttyUSB0"), SerialDevice::StandardName("ttyUSB0".into()));
         assert_eq!(serial_device("/dev/serial/by-id/SECRET"), SerialDevice::PathHidden);

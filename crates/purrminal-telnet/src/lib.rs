@@ -4,10 +4,11 @@
 //! TERMINAL-TYPE (RFC 1091), accept the server's ECHO and SUPPRESS-GO-AHEAD,
 //! and refuse everything else. `IAC` bytes in data are escaped/unescaped.
 //! Input mode `local-echo` echoes typed bytes locally until the server says
-//! `WILL ECHO` (as Tabby does). Output newline translation follows the
-//! profile's `output_newlines`.
+//! `WILL ECHO` (as Tabby does). Incoming application data and keyboard
+//! input have independent newline modes; negotiation bytes use neither.
 
 mod protocol;
+mod readline;
 
 pub use protocol::{Event, Parser};
 
@@ -29,6 +30,9 @@ pub struct TelnetConfig {
     pub cols: u16,
     pub rows: u16,
     pub local_echo: bool,
+    /// Hold bounded UTF-8 text locally and submit only on Enter.
+    pub readline: bool,
+    pub input_newlines: NewlineMode,
     pub output_newlines: NewlineMode,
     pub connect_timeout: Duration,
 }
@@ -42,6 +46,8 @@ impl TelnetConfig {
             cols: 80,
             rows: 24,
             local_echo: true,
+            readline: false,
+            input_newlines: NewlineMode::Keep,
             output_newlines: NewlineMode::CrLf,
             connect_timeout: Duration::from_secs(15),
         }
@@ -51,12 +57,15 @@ impl TelnetConfig {
         use purrminal_config::{Newlines, TelnetInputMode};
         let mut c = Self::new(o.host.clone(), o.port);
         c.local_echo = o.input_mode != TelnetInputMode::Normal;
-        c.output_newlines = match o.output_newlines {
+        c.readline = o.input_mode == TelnetInputMode::Readline;
+        let newline_mode = |rule| match rule {
             Newlines::Cr => NewlineMode::Cr,
             Newlines::Lf => NewlineMode::Lf,
             Newlines::Crlf => NewlineMode::CrLf,
             Newlines::Keep | Newlines::Implicit => NewlineMode::Keep,
         };
+        c.input_newlines = newline_mode(o.input_newlines);
+        c.output_newlines = newline_mode(o.output_newlines);
         c
     }
 }
@@ -66,6 +75,9 @@ struct Shared {
     size: Mutex<(u16, u16)>,
     naws_on: AtomicBool,
     remote_echo: AtomicBool,
+    local_echo: bool,
+    /// None for normal/local-echo. Inner None means the editor has closed.
+    readline: Option<Mutex<Option<readline::Readline>>>,
     /// Sender used for local echo; dropped when the connection ends so the
     /// reader reaches EOF even while writers are still alive.
     echo: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
@@ -75,6 +87,33 @@ struct Shared {
 impl Shared {
     fn send_raw(&self, bytes: &[u8]) -> io::Result<()> {
         self.sock.lock().unwrap().write_all(bytes)
+    }
+    fn checked_open(&self) -> io::Result<()> {
+        if self.state.is_closed() {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "telnet connection closed"))
+        } else { Ok(()) }
+    }
+    fn echo_on(&self) -> bool {
+        self.local_echo && !self.remote_echo.load(Ordering::SeqCst)
+    }
+    fn display(&self, bytes: &[u8]) {
+        if let Some(tx) = self.echo.lock().unwrap().as_ref() {
+            let _ = tx.send(bytes.to_vec());
+        }
+    }
+    fn discard_readline(&self) {
+        if let Some(editor) = &self.readline {
+            editor.lock().unwrap().take();
+        }
+    }
+    fn with_editor<T>(
+        &self, f: impl FnOnce(&mut readline::Readline) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
+        let mut editor = self.readline.as_ref()?.lock().unwrap();
+        Some(self.checked_open().and_then(|()| match editor.as_mut() {
+            Some(editor) => f(editor),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "telnet connection closed")),
+        }))
     }
     fn send_naws(&self) -> io::Result<()> {
         let (c, r) = *self.size.lock().unwrap();
@@ -102,6 +141,8 @@ impl TelnetSession {
             size: Mutex::new((cfg.cols, cfg.rows)),
             naws_on: AtomicBool::new(false),
             remote_echo: AtomicBool::new(false),
+            local_echo: cfg.local_echo,
+            readline: cfg.readline.then(|| Mutex::new(Some(readline::Readline::default()))),
             echo: Mutex::new(None),
             state: SessionState::new(),
         });
@@ -111,13 +152,12 @@ impl TelnetSession {
         let term = cfg.term.clone();
         std::thread::Builder::new()
             .name("telnet-read".into())
-            .spawn(move || read_loop(read_sock, t_shared, tx, term))?;
+            .spawn(move || read_loop(read_sock, t_shared, tx, term, cfg.input_newlines))?;
         Ok(Self {
             reader: Some(reader),
             writer: TelnetWriter {
                 shared: shared.clone(),
                 nl: Arc::new(Mutex::new(NewlineTranslator::new(cfg.output_newlines))),
-                local_echo: cfg.local_echo,
             },
             control: TelnetControl { shared },
         })
@@ -141,8 +181,18 @@ impl TelnetSession {
     }
 }
 
-fn read_loop(mut sock: TcpStream, shared: Arc<Shared>, tx: mpsc::Sender<Vec<u8>>, term: String) {
+fn read_loop(
+    mut sock: TcpStream,
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<Vec<u8>>,
+    term: String,
+    input_newlines: NewlineMode,
+) {
     let mut parser = Parser::default();
+    // One translator per application stream, not per socket read or IAC event.
+    // With Keep, hand the parser's existing buffer directly to the reader.
+    let mut newlines = (input_newlines != NewlineMode::Keep)
+        .then(|| NewlineTranslator::new(input_newlines));
     let mut buf = [0u8; 8192];
     loop {
         let n = match sock.read(&mut buf) {
@@ -157,7 +207,13 @@ fn read_loop(mut sock: TcpStream, shared: Arc<Shared>, tx: mpsc::Sender<Vec<u8>>
         for ev in parser.feed(&buf[..n]) {
             let reply: Option<Vec<u8>> = match ev {
                 Event::Data(d) => {
-                    let _ = tx.send(d);
+                    let d = match &mut newlines {
+                        Some(t) => t.translate(&d),
+                        None => d,
+                    };
+                    if !d.is_empty() {
+                        let _ = tx.send(d);
+                    }
                     None
                 }
                 Event::Do(opt) => Some(match opt {
@@ -211,6 +267,7 @@ fn read_loop(mut sock: TcpStream, shared: Arc<Shared>, tx: mpsc::Sender<Vec<u8>>
     }
     shared.echo.lock().unwrap().take();
     shared.state.mark_closed();
+    shared.discard_readline();
 }
 
 /// Sends keyboard input (IAC-escaped, newline-translated).
@@ -218,23 +275,24 @@ fn read_loop(mut sock: TcpStream, shared: Arc<Shared>, tx: mpsc::Sender<Vec<u8>>
 pub struct TelnetWriter {
     shared: Arc<Shared>,
     nl: Arc<Mutex<NewlineTranslator>>,
-    local_echo: bool,
 }
 
 impl Write for TelnetWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.shared.state.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "telnet connection closed",
-            ));
+        if let Some(result) = self.shared.with_editor(|edit| {
+            edit.input(buf, self.shared.echo_on(), |out| match out {
+                readline::Output::Local(bytes) => { self.shared.display(bytes); Ok(()) }
+                readline::Output::Peer(line) => {
+                    let data = self.nl.lock().unwrap().translate(line);
+                    self.shared.send_raw(&escape_iac(&data))
+                }
+            })
+        }) {
+            return result.map(|()| buf.len());
         }
+        self.shared.checked_open()?;
         let data = self.nl.lock().unwrap().translate(buf);
-        if self.local_echo && !self.shared.remote_echo.load(Ordering::SeqCst) {
-            if let Some(tx) = self.shared.echo.lock().unwrap().as_ref() {
-                let _ = tx.send(data.clone());
-            }
-        }
+        if self.shared.echo_on() { self.shared.display(&data); }
         self.shared.send_raw(&escape_iac(&data))?;
         Ok(buf.len())
     }
@@ -256,6 +314,21 @@ impl TelnetControl {
 }
 
 impl SessionControl for TelnetControl {
+    fn write_protocol_reply(&self, bytes: &[u8]) -> Option<io::Result<()>> {
+        // The emulator, not a keypress: bypass editing, local echo and both
+        // newline translations. Still escape literal Telnet IAC exactly once.
+        self.shared.readline.as_ref()?;
+        Some(self.shared.checked_open().and_then(|()| self.shared.send_raw(&escape_iac(bytes))))
+    }
+
+    fn write_readline_paste(&self, text: &str) -> Option<io::Result<()>> {
+        self.shared.with_editor(|edit| {
+            if edit.paste(text, self.shared.echo_on())? { self.shared.display(text.as_bytes()); }
+            Ok(())
+        })
+    }
+
+
     fn resize(&self, cols: u16, rows: u16) {
         *self.shared.size.lock().unwrap() = (cols, rows);
         if self.shared.naws_on.load(Ordering::SeqCst) {
@@ -264,6 +337,7 @@ impl SessionControl for TelnetControl {
     }
     fn close(&self) {
         let _ = self.shared.sock.lock().unwrap().shutdown(Shutdown::Both);
+        self.shared.discard_readline();
     }
     fn is_closed(&self) -> bool {
         self.shared.state.is_closed()

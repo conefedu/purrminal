@@ -8,3 +8,5 @@ description = "Telnet sessions for purrminal with option negotiation (NAWS, TTYP
 [dependencies]
 purrminal-config = { path = "../purrminal-config" }
 purrminal-session = { path = "../purrminal-session" }
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.3"

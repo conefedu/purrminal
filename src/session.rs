@@ -666,6 +666,43 @@ impl Session {
         false
     }
 
+    // Clone under the publication lock; never hold it across transport I/O.
+    fn remote_input_control(&self) -> Option<Arc<dyn SessionControl>> {
+        match self.resizer.lock().unwrap().as_ref() {
+            Some(Resizer::Remote(control)) => Some(control.clone()),
+            _ => None,
+        }
+    }
+
+    /// The terminal generated these bytes. Identical bytes from a key, IME
+    /// commit or broadcast still go through the normal input writer.
+    pub(crate) fn write_protocol_reply(&mut self, bytes: &[u8]) -> InputAdmission {
+        if matches!(self.owner, Owner::Remote) {
+            let Some(control) = self.remote_input_control() else { return InputAdmission::Closed; };
+            if let Some(result) = control.write_protocol_reply(bytes) {
+                return match result {
+                    Ok(()) => InputAdmission::Accepted,
+                    Err(e) => {
+                        log::warn!("terminal reply write failed: {e}");
+                        InputAdmission::Closed // Never retry a possibly partial reply via the editor.
+                    }
+                };
+            }
+        }
+        self.write(bytes)
+    }
+
+    /// An unbounded remote may edit clipboard text locally rather than accept
+    /// PTY paste framing. Never fall back from a pending connection: it could
+    /// publish a line editor between this check and a legacy encoded write.
+    pub(crate) fn try_readline_paste(&self, text: &str) -> Option<std::io::Result<()>> {
+        if !matches!(self.owner, Owner::Remote) { return None; }
+        match self.remote_input_control() {
+            Some(control) => control.write_readline_paste(text),
+            None => Some(Err(std::io::ErrorKind::NotConnected.into())),
+        }
+    }
+
     pub(crate) fn write_owned_paste(&mut self, bytes: Vec<u8>) -> InputAdmission {
         #[cfg(target_os = "linux")]
         if let Owner::LinuxChild(local) = &self.owner {
@@ -1401,6 +1438,98 @@ mod target_tests {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "device never received input");
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_provenance_tests {
+    use super::*;
+    use std::{io, time::Duration};
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Call { Input(Vec<u8>), Flush, Reply(Vec<u8>), Paste(String) }
+    type Trace = Arc<Mutex<Vec<Call>>>;
+
+    struct Writer(Trace);
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().push(Call::Input(bytes.to_vec()));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().push(Call::Flush);
+            Ok(())
+        }
+    }
+
+    struct Control(Trace, bool);
+    impl SessionControl for Control {
+        fn resize(&self, _: u16, _: u16) {}
+        fn close(&self) {}
+        fn is_closed(&self) -> bool { false }
+        fn wait_closed(&self, _: Duration) -> bool { false }
+        fn write_protocol_reply(&self, bytes: &[u8]) -> Option<io::Result<()>> {
+            self.1.then(|| {
+                self.0.lock().unwrap().push(Call::Reply(bytes.to_vec()));
+                if bytes == b"partial" { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+            })
+        }
+        fn write_readline_paste(&self, text: &str) -> Option<io::Result<()>> {
+            self.1.then(|| {
+                self.0.lock().unwrap().push(Call::Paste(text.to_owned()));
+                if text.chars().any(char::is_control) { Err(io::ErrorKind::InvalidData.into()) } else { Ok(()) }
+            })
+        }
+    }
+
+    fn fixture(dedicated: bool, limit: Option<usize>) -> (Session, Trace) {
+        let trace = Trace::default();
+        let size = GridSize { cols: 80, rows: 24 };
+        let (term, _, events) = new_term(size, test_options(1));
+        let writer = WriterSlot { writer: Some(Box::new(Writer(trace.clone()))), input_limit: limit };
+        let control = Arc::new(Control(trace.clone(), dedicated));
+        (Session {
+            term, events, writer: Arc::new(Mutex::new(writer)),
+            resizer: Arc::new(Mutex::new(Some(Resizer::Remote(control)))), owner: Owner::Remote,
+            size: Arc::new(Mutex::new(size)), child_pid: None,
+        }, trace)
+    }
+
+    #[test]
+    fn reply_identity_not_byte_content_selects_the_local_editor_bypass() {
+        let (mut pane, trace) = fixture(true, None);
+        let same = b"\x1b[3;17R";
+        assert_eq!(pane.write(same), InputAdmission::Accepted);
+        assert_eq!(pane.write_protocol_reply(same), InputAdmission::Accepted);
+        assert_eq!(pane.write_protocol_reply(b"partial"), InputAdmission::Closed);
+        assert_eq!(*trace.lock().unwrap(), [
+            Call::Input(same.to_vec()), Call::Flush, Call::Reply(same.to_vec()), Call::Reply(b"partial".to_vec()),
+        ], "never replay a partial reply as a key, and never send a key through the bypass");
+    }
+
+    #[test]
+    fn claimed_clipboard_text_is_not_wrapped_normalized_or_retried_and_pending_text_is_not_replayed() {
+        let (mut pane, trace) = fixture(true, None);
+        let rejected = "first\r\n\x1b[201~second";
+        pane.try_readline_paste("汉é").unwrap().unwrap();
+        assert_eq!(pane.try_readline_paste(rejected).unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        *pane.resizer.lock().unwrap() = Some(Resizer::Connecting);
+        assert_eq!(pane.try_readline_paste("\n").unwrap().unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert_eq!(pane.write_protocol_reply(b"late"), InputAdmission::Closed);
+        assert_eq!(*trace.lock().unwrap(), [Call::Paste("汉é".into()), Call::Paste(rejected.into())]);
+    }
+
+    #[test]
+    fn unclaimed_replies_keep_stream_flush_and_bounded_packet_semantics() {
+        for limit in [None, Some(4096)] {
+            let (mut pane, trace) = fixture(false, limit);
+            let reply = b"\x1b[0n";
+            assert!(pane.try_readline_paste("keep\r\nme").is_none());
+            assert_eq!(pane.write_protocol_reply(reply), InputAdmission::Accepted);
+            let mut expected = vec![Call::Input(reply.to_vec())];
+            if limit.is_none() { expected.push(Call::Flush); }
+            assert_eq!(*trace.lock().unwrap(), expected);
         }
     }
 }

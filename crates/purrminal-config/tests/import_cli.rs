@@ -153,7 +153,7 @@ profiles:
 }
 
 #[test]
-fn telnet_inherited_endpoint_and_peer_writer_are_converted_without_opening() {
+fn telnet_inherited_endpoint_and_both_directions_are_converted_without_opening() {
     use purrminal_config::{Config, Newlines, ProfileKind, TelnetInputMode};
 
     let temp = tempfile::tempdir().unwrap();
@@ -185,7 +185,7 @@ profiles:
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     let warnings = std::str::from_utf8(&output.stderr).unwrap();
-    assert_eq!(warnings.matches("options.outputNewlines").count(), 2, "{warnings}");
+    assert!(warnings.is_empty(), "{warnings}");
     let config = Config::from_toml_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
     for (id, port, mode, newlines) in [
         ("grouped", 16011, TelnetInputMode::LocalEcho, Newlines::Cr),
@@ -198,6 +198,7 @@ profiles:
         assert_eq!(options.port, port, "{id}");
         assert_eq!(options.input_mode, mode, "{id}");
         assert_eq!(options.output_newlines, newlines, "{id}");
+        assert_eq!(options.input_newlines, Newlines::Lf, "{id}");
     }
     assert_eq!(fs::read(&source).unwrap(), yaml);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
