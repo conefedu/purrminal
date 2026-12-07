@@ -226,7 +226,10 @@ impl Workspace {
             Choice::SaveTabName(id) => {
                 let Ok(name) = tab_name(deck.search.text()) else { return false; };
                 let Some(tab) = self.tabs.active_mut().filter(|t| t.id == id) else { return false; };
-                tab.name = name;
+                if tab.name != name {
+                    tab.name = name;
+                    self.schedule_session_save(cx);
+                }
                 self.dismiss_deck(cx);
             }
             Choice::Action(DeckAction::SwapPanes) => {
@@ -554,7 +557,7 @@ impl Workspace {
     fn render_tab_name_controls(&self, deck: &Deck, id: u64, cx: &mut Context<Self>) -> Div {
         let validation = tab_name(deck.search.text());
         let enabled = validation.is_ok() && !deck.search.composition.active();
-        let help = validation.err().unwrap_or(self.tr("Blank uses the terminal title. The name lasts until this tab closes."));
+        let help = validation.err().unwrap_or(self.tr("Blank uses the terminal title."));
         div().flex().flex_col().gap_2().text_xs()
             .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
             .child(div().flex().justify_end()

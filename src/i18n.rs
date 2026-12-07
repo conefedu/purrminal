@@ -405,7 +405,7 @@ impl Locale {
             "Click a pane to jump" => "点击分屏即可跳转",
             "The source pane is no longer available." => "原分屏已关闭。",
             "Apply swap" => "确认交换",
-            "Blank uses the terminal title. The name lasts until this tab closes." => "留空则使用终端标题。名称保留到此标签页关闭。",
+            "Blank uses the terminal title." => "留空则使用终端标题。",
             "Save name" => "保存名称",
             "Use one line without hidden direction controls." => "请输入单行名称，不要包含隐藏的文字方向控制符。",
             "Use 64 characters or fewer." => "名称不能超过 64 个字符。",
