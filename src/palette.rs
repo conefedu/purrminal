@@ -211,7 +211,9 @@ impl Palette {
     }
 
     fn refresh(&mut self) {
-        let previous = self.selected().map(|i| (i.source, i.title.clone()));
+        // A palette's catalog is immutable. Anchoring by its item index
+        // keeps different commands with the same visible title distinct.
+        let previous = self.hits.get(self.selected).map(|hit| hit.item);
         let (sigil, text) = parse_query(&self.query);
         let scope = sigil.or(self.filter);
         let text = text.to_owned();
@@ -240,16 +242,8 @@ impl Palette {
         // Typing re-targets the top hit; filter changes keep the same item if present.
         self.selected = previous
             .filter(|_| text.is_empty())
-            .and_then(|(src, title)| {
-                self.hits.iter().position(|h| {
-                    let it = &self.items[h.item];
-                    it.source == src && it.title == title
-                })
-            })
+            .and_then(|item| self.hits.iter().position(|hit| hit.item == item))
             .unwrap_or(0);
-        if !text.is_empty() {
-            self.selected = 0;
-        }
     }
 
     pub fn bump(&mut self, delta: i32) {
@@ -378,6 +372,37 @@ mod tests {
         assert_eq!(p.filter(), None);
         p.cycle_filter(false);
         assert_eq!(p.filter(), Some(Source::Recent));
+    }
+
+    #[test]
+    fn empty_scope_change_preserves_the_exact_same_named_recent() {
+        let first = Command::OpenProfile("local:shared-a".into());
+        let second = Command::OpenProfile("local:shared-b".into());
+        let mut p = Palette::new(vec![
+            Item::new(Source::Recent, "Same title", first.clone()).detail("just now"),
+            Item::new(Source::Recent, "Same title", second.clone()).detail("just now"),
+            Item::new(Source::Profile, "Same title", second.clone()),
+        ]);
+        assert_eq!(p.accept(), Some(first.clone()));
+        p.bump(1);
+        assert_eq!(p.accept(), Some(second.clone()));
+        p.cycle_filter(false);
+        assert_eq!(p.scope(), Some(Source::Recent));
+        assert_eq!(p.selected_index(), Some(1));
+        assert_eq!(p.accept(), Some(second.clone()));
+        p.set_query("~");
+        assert_eq!(p.accept(), Some(second.clone()));
+        p.clear();
+        assert_eq!(p.accept(), Some(second.clone()));
+        p.set_filter(None);
+        assert_eq!(p.selected_index(), Some(1));
+        assert_eq!(p.accept(), Some(second.clone()));
+        p.set_filter(Some(Source::Profile));
+        assert_eq!(p.selected().unwrap().source, Source::Profile);
+        assert_eq!(p.accept(), Some(second));
+        p.set_filter(Some(Source::Recent));
+        assert_eq!(p.selected_index(), Some(0));
+        assert_eq!(p.accept(), Some(first));
     }
 
     #[test]
