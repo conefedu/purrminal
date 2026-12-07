@@ -196,7 +196,7 @@ impl Workspace {
         config: Config,
         config_file: ConfigFile,
         vault: SharedVault,
-        seed: Seed,
+        seed: Seed<'_>,
         flavor: Flavor,
         window: &mut Window,
         cx: &mut Context<Self>,

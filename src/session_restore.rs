@@ -187,6 +187,7 @@ impl SessionFile {
         self.windows.iter().flat_map(|w| &w.tabs).map(|t| t.layout.leaves().len()).sum()
     }
 
+    #[cfg(test)]
     pub fn tab_count(&self) -> usize {
         self.windows.iter().map(|w| w.tabs.len()).sum()
     }

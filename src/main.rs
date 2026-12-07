@@ -94,20 +94,27 @@ fn main() {
         })
         .detach();
         let args = OpenArgs { config: config.clone(), config_file: config_file.clone(), vault: vault.clone() };
-        let mut opened = false;
-        if let Some((file, note)) = restore.clone() {
-            for (i, w) in file.windows.into_iter().enumerate() {
-                let note = (i == 0).then_some(note);
+        let mut opened = None;
+        let receipt = restore.map(|(file, mut receipt)| {
+            for w in file.windows {
+                let mut counts = windows::RestoreCounts::default();
                 // Where the window was last time (clamped onto the current displays).
                 let bounds = w.geometry.and_then(|g| g.sane()).map(|g| {
                     let b = gpui::Bounds::new(gpui::point(gpui::px(g.x), gpui::px(g.y)), gpui::size(gpui::px(g.w), gpui::px(g.h)));
                     if g.maximized { gpui::WindowBounds::Maximized(b) } else { gpui::WindowBounds::Windowed(b) }
                 });
-                opened |= windows::open_window(cx, args.clone(), Seed::Restore(w, note), Flavor::Normal, bounds).is_some();
+                if let Some(handle) = windows::open_window(cx, args.clone(), Seed::Restore(w, &mut counts), Flavor::Normal, bounds) {
+                    receipt.record(counts);
+                    opened = Some(handle);
+                }
             }
-        }
-        if !opened {
-            windows::open_window(cx, args, Seed::Fresh(initial.clone()), Flavor::Normal, None).expect("open window");
+            receipt
+        });
+        let front = opened.unwrap_or_else(|| {
+            windows::open_window(cx, args, Seed::Fresh(initial), Flavor::Normal, None).expect("open window")
+        });
+        if let Some(receipt) = receipt {
+            windows::show_restore_receipt(cx, front, receipt);
         }
         windows::start_quake_hotkey(cx, &config);
         windows::start_periodic_save(cx);

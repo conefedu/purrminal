@@ -22,18 +22,42 @@ pub enum Flavor {
     Quake,
 }
 
-/// Counts shown in the "Session restored" toast.
-#[derive(Clone, Copy, Debug)]
-pub struct RestoreNote {
-    pub tabs: usize,
-    pub panes: usize,
-    pub skipped: usize,
+/// Only tabs and panes recreated from the saved layout, before any fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreCounts {
+    tabs: usize,
+    panes: usize,
 }
 
-pub enum Seed {
+#[derive(Clone, Copy, Debug)]
+pub struct RestoreReceipt {
+    saved_panes: usize,
+    restored: RestoreCounts,
+}
+
+impl RestoreReceipt {
+    pub fn record(&mut self, counts: RestoreCounts) {
+        self.restored.tabs += counts.tabs;
+        self.restored.panes += counts.panes;
+    }
+
+    fn message(self, locale: Locale) -> (&'static str, String, ToastTone) {
+        let skipped = self.saved_panes - self.restored.panes;
+        let (title, tone) = if self.restored.panes == 0 {
+            ("Session not restored", ToastTone::Warning)
+        } else if skipped > 0 {
+            ("Session partially restored", ToastTone::Warning)
+        } else {
+            ("Session restored", ToastTone::Success)
+        };
+        (locale.text(title), locale.restore_counts(self.restored.tabs, self.restored.panes, skipped), tone)
+    }
+}
+
+pub enum Seed<'a> {
     Fresh(Option<Profile>),
     Adopt(Vec<TabTransfer>),
-    Restore(WindowState, Option<RestoreNote>),
+    Restore(WindowState, &'a mut RestoreCounts),
 }
 
 /// A tab in transit between windows: its layout and live panes.
@@ -107,7 +131,7 @@ pub fn on_screen(cx: &App, b: Bounds<Pixels>) -> Bounds<Pixels> {
     unrect(tearoff::fit_on_screen(rect(b), &display_rects(cx)))
 }
 
-pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed, flavor: Flavor, bounds: Option<WindowBounds>) -> Option<WindowHandle<Workspace>> {
+pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed<'_>, flavor: Flavor, bounds: Option<WindowBounds>) -> Option<WindowHandle<Workspace>> {
     let window_bounds = match (bounds, flavor) {
         // Remembered or torn-off placement: never leave it off screen.
         (Some(WindowBounds::Windowed(b)), Flavor::Normal) => WindowBounds::Windowed(on_screen(cx, b)),
@@ -331,19 +355,26 @@ pub fn start_periodic_save(cx: &mut App) {
     .detach();
 }
 
-/// Startup: windows to restore, or `None` for a fresh launch.
-pub fn restorable(config: &Config) -> Option<(SessionFile, RestoreNote)> {
+/// Startup: the pruned plan and a receipt for the original, nonempty save.
+pub fn restorable(config: &Config) -> Option<(SessionFile, RestoreReceipt)> {
     if !config.appearance.restore_session || !sr::enabled() {
         return None;
     }
-    let file = sr::load(&sr::default_path()?)?;
+    restore_plan(config, sr::load(&sr::default_path()?)?)
+}
+
+fn restore_plan(config: &Config, file: SessionFile) -> Option<(SessionFile, RestoreReceipt)> {
     let keep = |id: &str| config.profile(id).is_some_and(|p| matches!(p.kind, ProfileKind::Local(_)));
     let (file, skipped) = file.restorable(&keep);
-    if file.windows.is_empty() {
-        return None;
-    }
-    let note = RestoreNote { tabs: file.tab_count(), panes: file.pane_count(), skipped };
-    Some((file, note))
+    let saved_panes = file.pane_count() + skipped;
+    (saved_panes != 0).then_some((file, RestoreReceipt { saved_panes, restored: RestoreCounts::default() }))
+}
+
+pub fn show_restore_receipt(cx: &mut App, window: WindowHandle<Workspace>, receipt: RestoreReceipt) {
+    let _ = window.update(cx, |ws, _, cx| {
+        let (title, detail, tone) = receipt.message(ws.locale());
+        ws.toast_for(title, Some(detail), tone, 3600, cx);
+    });
 }
 
 // ───────────────────────────── workspace side ─────────────────────────────
@@ -353,7 +384,7 @@ impl Workspace {
         OpenArgs { config: self.config.clone(), config_file: self.config_file.clone(), vault: self.vault.clone() }
     }
 
-    pub(super) fn apply_seed(&mut self, seed: Seed, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_seed(&mut self, seed: Seed<'_>, window: &mut Window, cx: &mut Context<Self>) {
         match seed {
             Seed::Fresh(profile) => {
                 let profile = profile.unwrap_or_else(|| self.config.default_profile());
@@ -364,15 +395,8 @@ impl Workspace {
                     self.adopt_tab(t, window, cx);
                 }
             }
-            Seed::Restore(state, note) => {
-                self.restore_window(state, window, cx);
-                if let Some(n) = note {
-                    let mut detail = format!("{} {} · {} {}", n.tabs, self.tr("tabs"), n.panes, self.tr("panes"));
-                    if n.skipped > 0 {
-                        detail.push_str(&format!(" · {} {}", n.skipped, self.tr("remote panes not reconnected")));
-                    }
-                    self.toast_for(self.tr("Session restored").to_string(), Some(detail), ToastTone::Success, 3600, cx);
-                }
+            Seed::Restore(state, counts) => {
+                *counts = self.restore_window(state, window, cx);
             }
         }
         if self.tabs.is_empty() && self.flavor == Flavor::Normal {
@@ -520,15 +544,17 @@ impl Workspace {
         }
     }
 
-    fn restore_window(&mut self, state: WindowState, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_window(&mut self, state: WindowState, window: &mut Window, cx: &mut Context<Self>) -> RestoreCounts {
         self.ix.restoring = true;
         let mut opened = Vec::new();
+        let mut panes = 0;
         let mut active = sr::RestoreIndex::new(state.active);
         for t in state.tabs {
             let mut focused = sr::RestoreIndex::new(t.focused);
             let tree = self.build_layout(&t.layout, &mut focused, window, cx);
             active.visit(tree.is_some());
             let Some(tree) = tree else { continue };
+            panes += focused.kept;
             let leaves = tree.leaves();
             let id = leaves[0];
             let focused = leaves.get(focused.remapped.unwrap_or(t.focused)).copied().unwrap_or(id);
@@ -546,6 +572,7 @@ impl Workspace {
         }
         self.ix.restoring = false;
         self.sync_window_title(window, cx);
+        RestoreCounts { tabs: active.kept, panes }
     }
 
     fn build_layout(
@@ -703,5 +730,53 @@ impl Workspace {
         }
         let h = f32::from(window.bounds().size.height);
         Some(-(1. - ease_out_cubic(v)) * h)
+    }
+}
+
+#[cfg(test)]
+mod restore_receipt_tests {
+    use super::*;
+
+    fn receipt(saved_panes: usize) -> RestoreReceipt {
+        RestoreReceipt { saved_panes, restored: RestoreCounts::default() }
+    }
+
+    fn assert_message(receipt: RestoreReceipt, locale: Locale, expected: (&str, &str, ToastTone)) {
+        let (title, details, tone) = receipt.message(locale);
+        assert_eq!((title, details.as_str(), tone), expected);
+    }
+
+    #[::core::prelude::v1::test]
+    fn full_receipt_is_singular_and_success_in_both_languages() {
+        let mut r = receipt(1);
+        r.record(RestoreCounts { tabs: 1, panes: 1 });
+        assert_message(r, Locale::English, ("Session restored", "1 tab · 1 pane", ToastTone::Success));
+        assert_message(r, Locale::SimplifiedChinese, ("已恢复上次会话", "1 个标签页 · 1 个分屏", ToastTone::Success));
+    }
+
+    #[::core::prelude::v1::test]
+    fn partial_receipt_aggregates_real_windows_excluding_a_fallback_window() {
+        let mut r = receipt(5);
+        r.record(RestoreCounts { tabs: 1, panes: 1 });
+        r.record(RestoreCounts::default()); // The window opened, but only a fresh fallback lives in it.
+        r.record(RestoreCounts { tabs: 1, panes: 2 });
+        assert_message(r, Locale::English, ("Session partially restored", "2 tabs · 3 panes · 2 panes not restored", ToastTone::Warning));
+        assert_message(r, Locale::SimplifiedChinese, ("已恢复部分会话", "2 个标签页 · 3 个分屏 · 2 个分屏未恢复", ToastTone::Warning));
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_save_is_quiet_but_an_all_pruned_save_is_not_a_success() {
+        let config = Config::default();
+        let empty = SessionFile { version: sr::VERSION, windows: vec![WindowState::default()] };
+        assert!(restore_plan(&config, empty).is_none());
+
+        let seed = SessionFile { version: sr::VERSION, windows: vec![WindowState {
+            tabs: vec![TabState { name: None, pinned: false, focused: 0, layout: Layout::leaf("removed:profile", None) }],
+            ..WindowState::default()
+        }] };
+        let (plan, r) = restore_plan(&config, seed).expect("remember original saved pane");
+        assert!(plan.windows.is_empty());
+        assert_message(r, Locale::English, ("Session not restored", "1 pane not restored", ToastTone::Warning));
+        assert_message(r, Locale::SimplifiedChinese, ("未恢复上次会话", "1 个分屏未恢复", ToastTone::Warning));
     }
 }

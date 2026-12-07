@@ -135,7 +135,8 @@ impl Locale {
             "Hotkeys" => "快捷键",
             "Tab moved here" => "标签页已移到此窗口",
             "Session restored" => "已恢复上次会话",
-            "remote panes not reconnected" => "远程窗格未重新连接",
+            "Session partially restored" => "已恢复部分会话",
+            "Session not restored" => "未恢复上次会话",
             "Only tab in this window" => "这是此窗口唯一的标签页",
             "Toggle dropdown terminal" => "切换下拉终端",
             "Move tab to new window" => "将标签页移到新窗口",
@@ -618,6 +619,30 @@ impl Locale {
             Self::English => format!("Showing {shown} of {}. Counts include rows not shown.", self.profile_count(total)),
             Self::SimplifiedChinese => format!("显示前 {shown} 项，共 {total} 项。统计包含未显示的项目。"),
         })
+    }
+
+    pub(crate) fn restore_counts(self, tabs: usize, panes: usize, skipped: usize) -> String {
+        fn plural(count: usize, one: &str, many: &str) -> String {
+            format!("{count} {}", if count == 1 { one } else { many })
+        }
+
+        match self {
+            Self::English => {
+                let omitted = || format!("{} not restored", plural(skipped, "pane", "panes"));
+                if panes == 0 {
+                    return omitted();
+                }
+                let counts = format!("{} · {}", plural(tabs, "tab", "tabs"), plural(panes, "pane", "panes"));
+                if skipped == 0 { counts } else { format!("{counts} · {}", omitted()) }
+            }
+            Self::SimplifiedChinese => {
+                if panes == 0 {
+                    return format!("{skipped} 个分屏未恢复");
+                }
+                let counts = format!("{tabs} 个标签页 · {panes} 个分屏");
+                if skipped == 0 { counts } else { format!("{counts} · {skipped} 个分屏未恢复") }
+            }
+        }
     }
 
     pub(crate) fn profile_count(self, count: usize) -> String {
