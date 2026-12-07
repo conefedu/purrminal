@@ -838,7 +838,7 @@ impl RemoteHub {
             .child(self.render_footer(compact_footer, &[("↑↓", l10n.t("select")), ("↵", l10n.t("connect")), ("Tab", l10n.t("quick connect")), ("Ctrl+N", l10n.t("new")), ("Ctrl+E", l10n.t("edit")), ("Ctrl+D", l10n.t("pin")), ("Ctrl+I", l10n.t("import")), ("Esc", l10n.t("close"))]))
     }
 
-    fn render_footer(&self, compact: bool, hints: &[(&str, &str)]) -> impl IntoElement {
+    fn render_footer(&self, compact: bool, hints: &[(&str, &str)]) -> impl IntoElement + use<> {
         let l10n = self.translator();
         let tc = tk();
         let message = |m: &String| {
@@ -1200,7 +1200,7 @@ impl RemoteHub {
         }
     }
 
-    fn render_edit(&self, edit: &EditState, compact_footer: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_edit(&self, edit: &EditState, compact_footer: bool, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let fields = edit.draft.fields();
@@ -1227,7 +1227,7 @@ impl RemoteHub {
                 .flex()
                 .gap(px(12.))
                 .px(px(14.))
-                .py(px(7.))
+                .py(px(if short { 4. } else { 7. }))
                 .when(focused, |d| d.bg(hx(tc.raised)))
                 .hover(|d| d.bg(hx(tc.hover)))
                 .when(focused, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(if err.is_some() { tc.danger } else { tc.accent }))))
@@ -1290,55 +1290,65 @@ impl RemoteHub {
             }
             _ => vec![],
         };
+        let title = || div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text))
+            .child(l10n.caps(if new { l10n.t("New connection") } else { l10n.t("Edit connection") }));
+        let dot = || div().w(px(8.)).h(px(8.)).bg(hx(tc.signal));
+        let kind_tabs = div().flex()
+            .when(compact_footer, |d| d.min_w_0().flex_wrap().gap_y(px(4.)))
+            .children(kinds.iter().map(|(k, name, key)| {
+                let active = edit.draft.kind == *k;
+                let k2 = *k;
+                div()
+                    .id(SharedString::from(format!("kind-{name}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .h(px(26.))
+                    .when(compact_footer, |d| d.flex_shrink_0().whitespace_nowrap())
+                    .border_1()
+                    .border_color(hx(if active { tc.accent } else { tc.line }))
+                    .bg(hx(if active { tc.accent_wash } else { tc.surface }))
+                    .text_color(hx(if active { tc.accent } else if new { tc.text_muted } else { tc.text_faint }))
+                    .font_family(MONO)
+                    .text_size(px(10.5))
+                    .when(new, |d| d.cursor_pointer())
+                    .child(l10n.caps(name))
+                    .child(div().text_color(hx(tc.text_faint)).text_size(px(9.)).child(key.to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_draft_kind(k2, cx)))
+            }));
+        let header = div().flex().border_b_1().border_color(hx(tc.line));
+        let header = if compact_footer {
+            header.flex_col().flex_shrink_0().min_w_0().gap(px(5.))
+                .px(px(18.)).py(px(if short { 4. } else { 7. }))
+                .child(div().flex().items_center().gap(px(8.)).pl(px(cut::XL + 4. - 18.)).child(dot()).child(title()))
+                .child(kind_tabs)
+        } else {
+            header.items_center().gap(px(14.)).px(px(18.)).h(px(44.))
+                .child(dot()).child(title()).child(div().flex_1()).child(kind_tabs)
+        };
+        let actions = || div().flex().gap(px(8.))
+            .when(compact_footer, |d| d.min_w_0().flex_wrap().whitespace_nowrap())
+            .child(self.action_button("save", l10n.t("Save"), "Ctrl+S", true, cx.listener(|this, _, window, cx| this.save_draft(false, window, cx))))
+            .child(self.action_button("save-go", l10n.t("Save & connect"), "Ctrl+↵", false, cx.listener(|this, _, window, cx| this.save_draft(true, window, cx))));
+        let errors = || (!edit.errors.is_empty()).then(|| {
+            div().text_size(px(11.5)).text_color(hx(tc.danger)).child(l10n.tf("{} field(s) need attention", &[&edit.errors.len()]))
+        });
         div()
             .flex()
             .flex_col()
             .size_full()
+            .child(header)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .px(px(18.))
-                    .h(px(44.))
-                    .border_b_1()
-                    .border_color(hx(tc.line))
-                    .child(div().w(px(8.)).h(px(8.)).bg(hx(tc.signal)))
-                    .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(l10n.caps(if new { l10n.t("New connection") } else { l10n.t("Edit connection") })))
-                    .child(div().flex_1())
-                    .child(div().flex().children(kinds.iter().map(|(k, name, key)| {
-                        let active = edit.draft.kind == *k;
-                        let k2 = *k;
-                        div()
-                            .id(SharedString::from(format!("kind-{name}")))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(12.))
-                            .h(px(26.))
-                            .border_1()
-                            .border_color(hx(if active { tc.accent } else { tc.line }))
-                            .bg(hx(if active { tc.accent_wash } else { tc.surface }))
-                            .text_color(hx(if active { tc.accent } else if new { tc.text_muted } else { tc.text_faint }))
-                            .font_family(MONO)
-                            .text_size(px(10.5))
-                            .when(new, |d| d.cursor_pointer())
-                            .child(l10n.caps(name))
-                            .child(div().text_color(hx(tc.text_faint)).text_size(px(9.)).child(key.to_string()))
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_draft_kind(k2, cx)))
-                    }))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(div().id("form").flex().flex_col().w(relative(0.6)).py(px(8.)).overflow_y_scroll().border_r_1().border_color(hx(tc.line)).children(rows))
-                    .child(
-                        div()
+                div().flex().flex_1().min_h_0()
+                    .child(div().id("form").flex().flex_col().w(relative(0.6)).py(px(if short { 4. } else { 8. }))
+                        .overflow_y_scroll().border_r_1().border_color(hx(tc.line))
+                        .when(short, |d| d.track_scroll(&self.short_edit_scroll)).children(rows))
+                    .child({
+                        let preview_panel = div()
                             .flex()
                             .flex_col()
-                            .flex_1()
+                            .when(!compact_footer, |d| d.flex_1())
                             .min_w_0()
                             .gap(px(14.))
                             .p(px(18.))
@@ -1377,18 +1387,29 @@ impl RemoteHub {
                             .when(!fwd_preview.is_empty(), |d| {
                                 d.child(div().flex().flex_col().gap(px(4.)).child(l10n.label("Tunnels")).children(fwd_preview.iter().map(|f| div().font_family(MONO).text_size(px(11.5)).text_color(hx(tc.signal)).child(f.clone()))))
                             })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(self.action_button("save", l10n.t("Save"), "Ctrl+S", true, cx.listener(|this, _, window, cx| this.save_draft(false, window, cx))))
-                                    .child(self.action_button("save-go", l10n.t("Save & connect"), "Ctrl+↵", false, cx.listener(|this, _, window, cx| this.save_draft(true, window, cx)))),
-                            )
-                            .when(!edit.errors.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(hx(tc.danger)).child(l10n.tf("{} field(s) need attention", &[&edit.errors.len()])))),
-                    ),
+                            .when(!compact_footer, |d| {
+                                d.child(div().flex_1()).child(actions()).when_some(errors(), |d, warning| d.child(warning))
+                            });
+                        if compact_footer {
+                            div().id("compact-edit-preview").flex().flex_col().flex_1()
+                                .min_w_0().min_h_0().overflow_y_scroll().child(preview_panel).into_any_element()
+                        } else {
+                            preview_panel.into_any_element()
+                        }
+                    }),
             )
-            .child(self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("←→", l10n.t("change option")), ("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), ("Esc", l10n.t("discard"))]))
+            // Actions use the modal's full width, not the 40% preview column.
+            .when(compact_footer, |d| {
+                d.child(div().flex().flex_col().flex_shrink_0().min_w_0()
+                    .px(px(18.)).py(px(if short { 3. } else { 6. })).gap(px(4.)).border_t_1().border_color(hx(tc.line))
+                    .child(actions()).when_some(errors(), |d, warning| d.child(warning)))
+            })
+            .child(if short {
+                // Keep the draft rows visible; Save already shows its key.
+                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("Esc", l10n.t("discard"))])
+            } else {
+                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("←→", l10n.t("change option")), ("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), ("Esc", l10n.t("discard"))])
+            })
     }
 
     // ------------------------------------------------------------- alerts
@@ -1459,14 +1480,16 @@ impl Render for RemoteHub {
         }
         // At 92% of a narrow viewport the full single-row footer can
         // exceed the plate width, especially in English.
-        let compact_footer = window.viewport_size().width < px(900.);
+        let viewport = window.viewport_size();
+        let compact_footer = viewport.width < px(900.);
+        let short_edit = compact_footer && viewport.height < px(340.) && matches!(self.mode, Mode::Edit(_));
         let content: AnyElement = match &self.mode {
             Mode::Browse => self.render_browse(compact_footer, cx).into_any_element(),
             Mode::Edit(e) => {
                 let e: &EditState = e;
                 // Render needs &self and the edit state together.
                 let e = EditState { draft: e.draft.clone(), field: e.field, errors: e.errors.clone(), save_error: e.save_error.clone(), buffer: e.buffer.clone() };
-                self.render_edit(&e, compact_footer, cx).into_any_element()
+                self.render_edit(&e, compact_footer, short_edit, cx).into_any_element()
             }
             Mode::Connect(_) => {
                 let Mode::Connect(card) = std::mem::replace(&mut self.mode, Mode::Browse) else { unreachable!() };
@@ -1495,7 +1518,7 @@ impl Render for RemoteHub {
                 plate(cut::XL, tc.surface, scrim_backdrop(), elevation::MODAL)
                     .w(relative(0.92))
                     .max_w(px(1080.))
-                    .h(relative(0.9))
+                    .h(relative(if short_edit { 0.98 } else { 0.9 }))
                     .max_h(px(720.))
                     .child(content)
                     .into_any_element()

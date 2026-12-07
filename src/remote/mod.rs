@@ -142,6 +142,7 @@ pub struct RemoteHub {
     pub selected: Option<usize>,
     pub collapsed: HashSet<CatalogSection>,
     pub scroll: ScrollHandle,
+    short_edit_scroll: ScrollHandle,
     pub links: HashMap<u64, LiveLink>,
     /// Profile waiting for its pane id after `Open`.
     pending_bind: Option<(Profile, SshControl, Secrets)>,
@@ -334,6 +335,7 @@ impl RemoteHub {
             selected: None,
             collapsed: HashSet::new(),
             scroll: ScrollHandle::new(),
+            short_edit_scroll: ScrollHandle::new(),
             links: HashMap::new(),
             pending_bind: None,
             epoch: Instant::now(),
@@ -909,6 +911,7 @@ impl RemoteHub {
         let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
         let buffer = TextField::new(draft.text(Field::Name).unwrap_or(""));
         self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer }));
+        self.short_edit_scroll = ScrollHandle::new();
         self.open = true;
         cx.notify();
     }
@@ -930,6 +933,8 @@ impl RemoteHub {
         edit.field = index.min(n - 1);
         let f = edit.draft.fields()[edit.field];
         edit.buffer = TextField::new(edit.draft.text(f).unwrap_or(""));
+        // Attached only in a short editor: preserve the existing wide scroll.
+        self.short_edit_scroll.scroll_to_item(edit.field);
         cx.notify();
     }
 
@@ -948,6 +953,7 @@ impl RemoteHub {
         edit.field = 0;
         edit.buffer = TextField::new(&edit.draft.name);
         edit.errors.clear();
+        self.short_edit_scroll = ScrollHandle::new();
         cx.notify();
     }
 
