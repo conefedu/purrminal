@@ -2195,17 +2195,20 @@ impl Workspace {
         // The side rail is already excluded; the two horizontal 16px
         // paddings and card borders leave 250px at this cutoff.
         let compact_header = ultra && available.width < px(316.);
+        // The warning can wrap just when the footer has the least width.
+        // Keep it and still give the selected row a full-height scroll slot.
+        let compact_footer = compact_header && duplicate_default && height < px(280.);
         let has_target = self.picker_target().is_some();
         let use_split = self.picker_destination == PickerDestination::SplitRight;
         let stale_config = self.picker_config_generation != self.config_generation;
         let split_target_closed = use_split && !has_target;
         let launch_failed = !split_target_closed && self.picker_launch_failed;
-        let (caption, caution) = if split_target_closed {
-            ("Split target closed. Choose New tab.", true)
+        let (caption, short_caption, caution) = if split_target_closed {
+            ("Split target closed. Choose New tab.", "Split closed", true)
         } else if launch_failed {
-            ("Could not start the selected profile.", true)
+            ("Could not start the selected profile.", "Open failed", true)
         } else {
-            ("Selecting a profile does not connect.", false)
+            ("Selecting a profile does not connect.", "No auto-connect", false)
         };
         let open_intent = self.picker_open_intent();
         let can_preview = open_intent.is_some();
@@ -2436,6 +2439,7 @@ impl Workspace {
             .p_4()
             .when(short, |d| d.py_2())
             .when(tight, |d| d.py_1())
+            .when(compact_footer, |d| d.py(px(2.)))
             .child(
                 div()
                     .w_full()
@@ -2448,6 +2452,7 @@ impl Workspace {
                     .p_4()
                     .when(short, |d| d.gap_1().py_2())
                     .when(tight, |d| d.gap(px(2.)).py_1())
+                    .when(compact_footer, |d| d.py_0())
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(ui::DIVIDER()))
@@ -2459,10 +2464,11 @@ impl Workspace {
                     .child(div().flex().items_center().justify_between().gap_2().flex_shrink_0()
                         .border_t_1().border_color(rgb(ui::DIVIDER())).pt_2()
                         .when(tight, |d| d.pt_1())
-                        .child(div().min_w_0().flex_1().text_xs()
+                        .child(div().id("picker-footer-status").min_w_0().flex_1().text_xs()
                             .text_color(rgb(if caution { crate::design::tk().c.warning } else { ui::TEXT_DIM() }))
-                            // Keep space for the selected profile as the action changes.
-                            .child(self.tr(caption)))
+                            .when(compact_footer, |d| d.truncate()
+                                .tooltip(crate::design::components::tooltip(self.tr(caption), None)))
+                            .child(self.tr(if compact_footer { short_caption } else { caption })))
                         .child(destination_button("picker-explicit-open", self.tr("Open selected"), can_preview, can_preview)
                             .flex_shrink_0()
                             .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _, _| {
