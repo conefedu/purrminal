@@ -256,9 +256,20 @@ fn is_boundary(h: &[char], i: usize) -> bool {
     }
 }
 
+/// Collapse state belongs to a built-in section or a configured group.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CatalogSection {
+    Results,
+    Favorites,
+    Recent,
+    Ungrouped,
+    Imported,
+    Named(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogRow {
-    Header { key: String, title: String, count: usize, collapsed: bool, depth: usize },
+    Header { key: CatalogSection, title: String, count: usize, collapsed: bool, depth: usize },
     Profile { id: String, depth: usize, highlight: Vec<usize> },
 }
 
@@ -271,11 +282,6 @@ impl CatalogRow {
     }
 }
 
-pub const FAVORITES_KEY: &str = "§favorites";
-pub const RECENT_KEY: &str = "§recent";
-pub const UNGROUPED_KEY: &str = "§ungrouped";
-pub const RESULTS_KEY: &str = "§results";
-pub const IMPORT_KEY: &str = "§ssh-config";
 const RECENT_LIMIT: usize = 5;
 
 #[derive(Clone, Debug, Default)]
@@ -330,7 +336,7 @@ impl Catalog {
     }
 
     /// The visible rows for a query.
-    pub fn rows(&self, query: &str, recents: &Recents, collapsed: &HashSet<String>) -> Vec<CatalogRow> {
+    pub fn rows(&self, query: &str, recents: &Recents, collapsed: &HashSet<CatalogSection>) -> Vec<CatalogRow> {
         let filter = Filter::parse(query);
         let mut rows = vec![];
         if !filter.is_empty() {
@@ -342,23 +348,23 @@ impl Catalog {
                 })
                 .collect();
             hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.name.cmp(&b.2.name)));
-            rows.push(CatalogRow::Header { key: RESULTS_KEY.into(), title: "Results".into(), count: hits.len(), collapsed: false, depth: 0 });
+            rows.push(CatalogRow::Header { key: CatalogSection::Results, title: "Results".into(), count: hits.len(), collapsed: false, depth: 0 });
             rows.extend(hits.into_iter().map(|(_, _, e, hl)| CatalogRow::Profile { id: e.id.clone(), depth: 0, highlight: hl }));
             return rows;
         }
-        let section = |key: &str, title: &str, ids: Vec<&str>, depth: usize, rows: &mut Vec<CatalogRow>| {
+        let section = |key: CatalogSection, title: &str, ids: Vec<&str>, depth: usize, rows: &mut Vec<CatalogRow>| {
             if ids.is_empty() {
                 return;
             }
-            let c = collapsed.contains(key);
-            rows.push(CatalogRow::Header { key: key.into(), title: title.into(), count: ids.len(), collapsed: c, depth });
+            let c = collapsed.contains(&key);
+            rows.push(CatalogRow::Header { key, title: title.into(), count: ids.len(), collapsed: c, depth });
             if !c {
                 rows.extend(ids.into_iter().map(|id| CatalogRow::Profile { id: id.into(), depth, highlight: vec![] }));
             }
         };
         let mut favs: Vec<&Entry> = self.entries.iter().filter(|e| e.favorite && !e.imported).collect();
         favs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        section(FAVORITES_KEY, "Favorites", favs.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
+        section(CatalogSection::Favorites, "Favorites", favs.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
         let recent: Vec<&str> = recents
             .most_recent(usize::MAX)
             .into_iter()
@@ -367,7 +373,7 @@ impl Catalog {
             .filter(|id| recents.get(id).is_some_and(|r| r.outcome == Outcome::Connected || r.count > 0))
             .take(RECENT_LIMIT)
             .collect();
-        section(RECENT_KEY, "Recent", recent, 0, &mut rows);
+        section(CatalogSection::Recent, "Recent", recent, 0, &mut rows);
         // Groups as a tree, in config order; skip unknown parents' cycles.
         let mut visited = HashSet::new();
         let roots: Vec<String> = self
@@ -386,9 +392,9 @@ impl Catalog {
             .filter(|e| !e.imported && e.group.as_ref().is_none_or(|g| !self.groups.iter().any(|x| &x.0 == g)))
             .collect();
         loose.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        section(UNGROUPED_KEY, "Ungrouped", loose.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
+        section(CatalogSection::Ungrouped, "Ungrouped", loose.iter().map(|e| e.id.as_str()).collect(), 0, &mut rows);
         let imported: Vec<&str> = self.imported().map(|e| e.id.as_str()).collect();
-        section(IMPORT_KEY, "From ~/.ssh/config", imported, 0, &mut rows);
+        section(CatalogSection::Imported, "From ~/.ssh/config", imported, 0, &mut rows);
         rows
     }
 
@@ -401,7 +407,7 @@ impl Catalog {
         own + kids.iter().map(|k| self.subtree_count(k, seen)).sum::<usize>()
     }
 
-    fn group_rows(&self, id: &str, depth: usize, collapsed: &HashSet<String>, visited: &mut HashSet<String>, rows: &mut Vec<CatalogRow>) {
+    fn group_rows(&self, id: &str, depth: usize, collapsed: &HashSet<CatalogSection>, visited: &mut HashSet<String>, rows: &mut Vec<CatalogRow>) {
         if !visited.insert(id.to_string()) {
             return;
         }
@@ -410,8 +416,9 @@ impl Catalog {
         if count == 0 {
             return;
         }
-        let c = collapsed.contains(id);
-        rows.push(CatalogRow::Header { key: id.into(), title: name, count, collapsed: c, depth });
+        let key = CatalogSection::Named(id.into());
+        let c = collapsed.contains(&key);
+        rows.push(CatalogRow::Header { key, title: name, count, collapsed: c, depth });
         if c {
             return;
         }
@@ -516,10 +523,42 @@ mod tests {
                 "#Ungrouped(1)", "ssh:bastion",
             ]
         );
-        let collapsed: HashSet<String> = ["prod".to_string(), FAVORITES_KEY.to_string()].into();
+        let collapsed = [CatalogSection::Named("prod".into()), CatalogSection::Favorites].into();
         let rows = cat.rows("", &r, &collapsed);
         assert_eq!(ids(&rows)[..4], ["#Favorites(1)", "#Recent(1)", "ssh:bastion", "#Production(2)"]);
         assert_eq!(ids(&rows)[4], "#Lab(2)");
+    }
+
+    #[test]
+    fn named_and_generated_sections_fold_independently_even_with_the_same_legacy_key() {
+        use CatalogSection::{Named, Results, Ungrouped};
+
+        let group_id = "§ungrouped";
+        let mut cfg = Config::default();
+        cfg.groups = vec![ProfileGroup { id: group_id.into(), name: "Ungrouped".into(), ..Default::default() }];
+        let mut named = Profile::new("serial:named", "Named fixture", ProfileKind::Serial(SerialOptions::default()));
+        named.group = Some(group_id.into());
+        let loose = Profile::new("serial:loose", "Loose fixture", ProfileKind::Serial(SerialOptions::default()));
+        cfg.profiles.extend([named, loose]);
+
+        let catalog = Catalog::new(&cfg);
+        let recents = Recents::default();
+        let keys = [(Named(group_id.into()), "serial:named", 1), (Ungrouped, "serial:loose", 0)];
+        for mask in 0..4 {
+            let collapsed: HashSet<_> = keys.iter().enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, (key, _, _))| key.clone()).collect();
+            let expected: Vec<_> = keys.iter().flat_map(|(key, id, depth)| {
+                let folded = collapsed.contains(key);
+                let header = CatalogRow::Header { key: key.clone(), title: "Ungrouped".into(), count: 1, collapsed: folded, depth: 0 };
+                let profile = (!folded).then(|| CatalogRow::Profile { id: (*id).into(), depth: *depth, highlight: vec![] });
+                std::iter::once(header).chain(profile)
+            }).collect();
+            assert_eq!(catalog.rows("", &recents, &collapsed), expected, "mask {mask}");
+            let filtered = catalog.rows("@ungrouped", &recents, &collapsed);
+            assert!(matches!(filtered.first(), Some(CatalogRow::Header { key: Results, count: 1, collapsed: false, .. })));
+            assert_eq!(filtered.iter().filter_map(CatalogRow::profile_id).collect::<Vec<_>>(), ["serial:named"]);
+        }
     }
 
     #[test]
@@ -559,7 +598,7 @@ mod tests {
         // Name matches outrank address matches and carry highlights.
         let rows = cat.rows("web", &r, &none);
         assert_eq!(rows[1], CatalogRow::Profile { id: "ssh:web1".into(), depth: 0, highlight: vec![0, 1, 2] });
-        assert_eq!(rows[0], CatalogRow::Header { key: RESULTS_KEY.into(), title: "Results".into(), count: 1, collapsed: false, depth: 0 });
+        assert_eq!(rows[0], CatalogRow::Header { key: CatalogSection::Results, title: "Results".into(), count: 1, collapsed: false, depth: 0 });
     }
 
     #[test]
@@ -575,9 +614,9 @@ mod tests {
     #[test]
     fn selection_skips_headers_and_wraps() {
         let rows = vec![
-            CatalogRow::Header { key: "a".into(), title: "A".into(), count: 2, collapsed: false, depth: 0 },
+            CatalogRow::Header { key: CatalogSection::Named("a".into()), title: "A".into(), count: 2, collapsed: false, depth: 0 },
             CatalogRow::Profile { id: "1".into(), depth: 0, highlight: vec![] },
-            CatalogRow::Header { key: "b".into(), title: "B".into(), count: 1, collapsed: false, depth: 0 },
+            CatalogRow::Header { key: CatalogSection::Named("b".into()), title: "B".into(), count: 1, collapsed: false, depth: 0 },
             CatalogRow::Profile { id: "2".into(), depth: 0, highlight: vec![] },
         ];
         assert_eq!(step_selection(&rows, None, 1), Some(1));

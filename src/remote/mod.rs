@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 use purrminal_config::{Config, Profile, ProfileKind};
-use purrminal_remote::catalog::{step_selection, Catalog, CatalogRow};
+use purrminal_remote::catalog::{step_selection, Catalog, CatalogRow, CatalogSection};
 use purrminal_remote::editor::{jump_candidates, Draft, DraftKind, Field, FieldError};
 use purrminal_remote::flow::{classify, Command, ConnectFlow, FlowEvent, FlowState, ReconnectPolicy, Secret};
 use purrminal_remote::recents::{now as unix_now, Outcome, Recents};
@@ -140,7 +140,7 @@ pub struct RemoteHub {
     pub quick_error: Option<String>,
     pub rows: Vec<CatalogRow>,
     pub selected: Option<usize>,
-    pub collapsed: HashSet<String>,
+    pub collapsed: HashSet<CatalogSection>,
     pub scroll: ScrollHandle,
     pub links: HashMap<u64, LiveLink>,
     /// Profile waiting for its pane id after `Open`.
@@ -531,9 +531,9 @@ impl RemoteHub {
 
     // ---- browsing -------------------------------------------------------
 
-    pub fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub fn toggle_group(&mut self, key: &CatalogSection, cx: &mut Context<Self>) {
         if !self.collapsed.remove(key) {
-            self.collapsed.insert(key.to_string());
+            self.collapsed.insert(key.clone());
         }
         self.refresh_rows();
         cx.notify();

@@ -509,7 +509,7 @@ impl RemoteHub {
                     .mt(px(if i == 0 { 0. } else { 6. }))
                     .cursor_pointer()
                     .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(if *collapsed { "▸" } else { "▾" }))
-                    .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted)).child(caps(title)))
+                    .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted)).child(super::i18n::catalog_header(key, title)))
                     .child(div().flex_1().h(px(1.)).bg(hx(tc.line)))
                     .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(format!("{count:02}")))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key2, cx)))

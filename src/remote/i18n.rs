@@ -10,6 +10,7 @@ use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use purrminal_config::Config;
+use purrminal_remote::catalog::CatalogSection;
 
 static ZH: AtomicBool = AtomicBool::new(false);
 
@@ -31,6 +32,20 @@ pub fn t(en: &str) -> &str {
         return en;
     }
     zh(en).unwrap_or(en)
+}
+
+/// Built-in catalog headings are translated and styled in caps. User group
+/// names are data rather than translation keys, including names like Recent.
+pub(super) fn catalog_header(section: &CatalogSection, title: &str) -> String {
+    catalog_header_text(section, title, is_chinese())
+}
+
+fn catalog_header_text(section: &CatalogSection, title: &str, chinese: bool) -> String {
+    if matches!(section, CatalogSection::Named(_)) {
+        return title.to_owned();
+    }
+    let localized = if chinese { zh(title).unwrap_or(title) } else { title };
+    localized.to_uppercase()
 }
 
 /// For runtime strings from the model crates (error titles, field and stage
@@ -169,6 +184,26 @@ mod tests {
 
     /// The locale is process-global; tests that flip it take this lock.
     static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn catalog_header_only_translates_and_capitalizes_builtin_labels() {
+        use CatalogSection::{Favorites, Imported, Named, Recent, Results, Ungrouped};
+        for (section, en, zh) in [
+            (Results, "Results", "结果"),
+            (Favorites, "Favorites", "收藏"),
+            (Recent, "Recent", "最近"),
+            (Ungrouped, "Ungrouped", "未分组"),
+            (Imported, "From ~/.ssh/config", "来自 ~/.ssh/config"),
+        ] {
+            assert_eq!(catalog_header_text(&section, en, false), en.to_uppercase());
+            assert_eq!(catalog_header_text(&section, en, true), zh.to_uppercase());
+            let named = Named(format!("§{}", en.to_lowercase()));
+            assert_eq!(catalog_header_text(&named, en, false), en);
+            assert_eq!(catalog_header_text(&named, en, true), en);
+        }
+        let named = Named("case-sensitive-demo".into());
+        assert_eq!(catalog_header_text(&named, "MiXeD 工区", true), "MiXeD 工区");
+    }
 
     #[test]
     fn runtime_strings_have_translations() {
