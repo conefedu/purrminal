@@ -134,6 +134,7 @@ pub struct Workspace {
     picker_destination: PickerDestination,
     picker_open_press: Option<(PickerOpenIntent, Size<Pixels>)>,
     picker_viewport: Option<Size<Pixels>>,
+    picker_scroll_input_epoch: u64,
     picker_rearm_scroll_generation: Option<u64>,
     picker_launch_failed: bool,
     workspace_launch_failed: bool,
@@ -261,6 +262,7 @@ impl Workspace {
             picker_destination: PickerDestination::NewTab,
             picker_open_press: None,
             picker_viewport: None,
+            picker_scroll_input_epoch: 0,
             picker_rearm_scroll_generation: None,
             picker_launch_failed: false,
             workspace_launch_failed: false,
@@ -2365,6 +2367,9 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.picker_scroll)
+            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, _| {
+                this.picker_scroll_input_epoch = this.picker_scroll_input_epoch.wrapping_add(1);
+            }))
             .child(prefix);
         for (row, profile) in picker.rows() {
             let selected = Some(row) == picker.selected_row();
@@ -2905,18 +2910,23 @@ impl Render for Workspace {
             let position = picker.selected_position();
             let resized = previous.is_some() && previous != picker_viewport;
             // On resize, preserve a deliberately scrolled-away selection.
-            if rearmed || (resized && self.picker_row_visible(position)) {
+            let passive_resize = resized && self.picker_row_visible(position);
+            if rearmed || passive_resize {
                 // GPUI consumes its scroll target before storing the new clip.
                 // An arrow can also shrink the clip by restoring a two-line
                 // footer after preview. Check the new clip on the next frame.
                 let generation = self.picker_generation;
+                let scroll_input_epoch = self.picker_scroll_input_epoch;
                 cx.on_next_frame(window, move |this, window, cx| {
                     if this.picker_viewport == Some(viewport)
                         && window.viewport_size() == viewport
                         && this.picker_generation == generation
+                        && this.picker_scroll_input_epoch == scroll_input_epoch
                         && this.picker_preview.is_none()
                         && let Some(picker) = &this.profile_picker
-                        && !picker.composition.active()
+                        // A passive resize scrolls only the row list, not the
+                        // search field or its IME anchor.
+                        && (!picker.composition.active() || passive_resize)
                         && picker.selected_row().is_some()
                         && picker.selected_position() == position
                         && !this.picker_row_visible(position)
