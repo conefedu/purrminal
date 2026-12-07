@@ -1046,7 +1046,7 @@ impl Workspace {
             self.matcher.reset();
             self.focus_active(window, cx);
         } else {
-            term.update(cx, |terminal, cx| terminal.paste_text(&text, cx));
+            term.update(cx, |terminal, cx| terminal.paste_text(text, cx));
         }
     }
 
@@ -1054,7 +1054,7 @@ impl Workspace {
         let Some(paste) = self.paste_confirmation.take() else { return };
         if accepted && window.is_window_active() && self.is_active_paste_target(paste.pane, cx) {
             if let Some(term) = self.terminals.get(&paste.pane) {
-                term.update(cx, |terminal, cx| terminal.paste_text(&paste.text, cx));
+                term.update(cx, |terminal, cx| terminal.paste_text(paste.text, cx));
             }
         }
         self.matcher.reset();
@@ -3135,7 +3135,7 @@ mod paste_clipboard_tests {
         let expected = item.text();
         let captured = owned_clipboard_text(item.into_entries());
         assert_eq!(captured, expected);
-        assert_eq!(captured.unwrap().as_ptr(), original_buffer);
+        assert_eq!(captured.as_ref().unwrap().as_ptr(), original_buffer);
     }
 
     #[test]

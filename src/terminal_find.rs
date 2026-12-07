@@ -268,6 +268,21 @@ pub(crate) struct Census {
     pub index: Option<usize>,
 }
 
+/// Match coordinates belong to the exact grid contents scanned, not to a
+/// particular viewport or to the delivery of the next UI wakeup.
+pub(crate) struct StampedCensus {
+    stamp: ContentStamp,
+    census: Census,
+}
+
+impl StampedCensus {
+    pub fn for_stamp(&self, stamp: ContentStamp) -> Option<&Census> {
+        (self.stamp == stamp).then_some(&self.census)
+    }
+
+    pub fn label(&self) -> String { self.census.label() }
+}
+
 impl Census {
     /// Matches overlapping the absolute line range, for painting.
     pub fn in_lines(&self, first: Line, last: Line) -> impl Iterator<Item = &Match> {
@@ -320,9 +335,10 @@ impl Query {
     /// exact span here, never a hit retained across a grid mutation or paint.
     pub fn find_and_census_for_stamp<T: EventListener>(
         &mut self, term: &mut Term<T>, previous: Option<&Hit>, direction: Direction, stamp: ContentStamp,
-    ) -> (ResultState, Option<Census>) {
+    ) -> (ResultState, Option<StampedCensus>) {
         let result = self.find_for_stamp(term, previous, direction, stamp);
-        let census = result.hit().and_then(|hit| self.census(term, Some(&hit.span)));
+        let census = result.hit().and_then(|hit| self.census(term, Some(&hit.span)))
+            .map(|census| StampedCensus { stamp, census });
         (result, census)
     }
 
@@ -393,13 +409,13 @@ mod census_tests {
 
         q.update("err");
         let (first, counted) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
-        let counted = counted.unwrap();
+        let counted = counted.as_ref().unwrap().for_stamp(stamp).unwrap();
         assert_eq!(counted.total, 3);
         assert_eq!(counted.matches.len(), 3);
         let first_index = counted.index.unwrap();
 
         let (next, counted) = q.find_and_census_for_stamp(&mut term, first.hit(), Direction::Right, stamp);
-        let counted = counted.unwrap();
+        let counted = counted.as_ref().unwrap().for_stamp(stamp).unwrap();
         assert_eq!(counted.total, 3);
         assert_eq!(counted.index, Some((first_index + 1) % 3));
         assert_eq!(counted.matches[counted.index.unwrap()], next.hit().unwrap().span);

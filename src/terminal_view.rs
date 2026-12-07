@@ -18,9 +18,9 @@ use purrminal_config::{Bell, Config, CursorShape as CursorPreference, Profile, S
 use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
 use crate::remote::DirectRecent;
-use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target};
+use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target, VersionedTerm};
 use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text};
-use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult};
+use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult, StampedCensus};
 use crate::terminal_ime::{Composition, defer_key_to_platform};
 use crate::theme::Palette;
 
@@ -260,7 +260,7 @@ pub struct TerminalView {
     marked_layout: Option<MarkedLayout>,
     find_result: FindResult,
     /// All matches for the open find query; only meaningful while `find_result` is a match.
-    find_census: Option<std::sync::Arc<Census>>,
+    find_census: Option<std::sync::Arc<StampedCensus>>,
     find_revision: u64,
     ime_blur: Option<Subscription>,
     locale: Locale,
@@ -531,13 +531,13 @@ impl TerminalView {
         self.modes().contains(TermMode::ALT_SCREEN)
     }
 
-    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
         if self.exited {
             return;
         }
         let bracketed = self.modes().contains(TermMode::BRACKETED_PASTE);
         if let Some(limit) = self.session.max_input_bytes() {
-            let Some(bytes) = bounded_paste_bytes(text, bracketed, limit) else {
+            let Some(bytes) = owned_bounded_paste_bytes(text, bracketed, limit) else {
                 self.update_input_notice(InputKind::Paste, InputAdmission::TooLarge, cx);
                 return;
             };
@@ -547,7 +547,7 @@ impl TerminalView {
             }
         } else {
             self.scroll(Scroll::Bottom, cx);
-            let _ = self.session.write(&paste_bytes(text, bracketed));
+            let _ = self.session.write(&paste_bytes(&text, bracketed));
         }
     }
 
@@ -1009,6 +1009,16 @@ impl TerminalView {
     }
 }
 
+/// Reuse unchanged clipboard storage only when its allocation fits the queue's byte charge.
+fn owned_bounded_paste_bytes(text: String, bracketed: bool, limit: usize) -> Option<Vec<u8>> {
+    if !bracketed && text.len() <= limit && text.capacity() == text.len() && !text.as_bytes().contains(&b'\n') {
+        Some(text.into_bytes())
+    } else {
+        // Judge by encoded size: CRLF folding and bracket-marker removal may make oversized input fit.
+        bounded_paste_bytes(&text, bracketed, limit)
+    }
+}
+
 /// Match the existing paste encoding without allocating an oversized intermediate.
 /// CR/LF conversion cannot create or break the literal ASCII closing sequence.
 fn bounded_paste_bytes(text: &str, bracketed: bool, limit: usize) -> Option<Vec<u8>> {
@@ -1156,7 +1166,39 @@ mod mouse_report_tests {
 
 #[cfg(test)]
 mod bounded_paste_tests {
-    use super::{bounded_paste_bytes, paste_bytes};
+    use super::{bounded_paste_bytes, owned_bounded_paste_bytes, paste_bytes};
+
+    #[test]
+    fn unchanged_plain_paste_transfers_the_clipboard_allocation_at_the_limit() {
+        let body = "a中\0\r\x1b[201~👩‍💻";
+        let text = String::from(Box::<str>::from(body));
+        assert_eq!(text.len(), text.capacity());
+        let original = text.as_ptr();
+        let bytes = owned_bounded_paste_bytes(text, false, body.len()).unwrap();
+        assert_eq!(bytes.as_slice(), body.as_bytes());
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(bytes.capacity(), bytes.len());
+    }
+
+    #[test]
+    fn owned_encoder_preserves_wire_limits_and_never_retains_clipboard_slack() {
+        for body in ["", "x", "\r", "\n", "中\r\n\n", "\x1b[201~", "\x1b[201~\r\n\x1b[201~"] {
+            for bracketed in [false, true] {
+                let wire = paste_bytes(body, bracketed);
+                for limit in [0, wire.len().saturating_sub(1), wire.len(), wire.len() + 1] {
+                    let stock = bounded_paste_bytes(body, bracketed, limit);
+                    assert_eq!(stock.as_deref(), (wire.len() <= limit).then_some(wire.as_slice()));
+                    for slack in [0, 64] {
+                        let mut text = String::with_capacity(body.len() + slack);
+                        text.push_str(body);
+                        let actual = owned_bounded_paste_bytes(text, bracketed, limit);
+                        assert_eq!(actual, stock);
+                        assert_eq!(actual.as_ref().map(Vec::capacity), stock.as_ref().map(Vec::capacity));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bounded_encoder_matches_legacy_at_the_exact_encoded_size() {
@@ -1597,6 +1639,16 @@ fn snapshot_grid<T: alacritty_terminal::event::EventListener>(
     snapshot_grid_with(term, palette, focused, find_hit, None, (0, 0))
 }
 
+/// Check cached secondary coordinates and read the cells under the *same*
+/// lock. Output may already have been parsed while its UI Wakeup is pending.
+fn snapshot_locked_grid(
+    term: &VersionedTerm, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+    census: Option<&StampedCensus>, spill: (usize, usize),
+) -> PaintSnapshot {
+    let current = census.and_then(|c| c.for_stamp(term.find_stamp()));
+    snapshot_grid_with(term, palette, focused, find_hit, current, spill)
+}
+
 /// `invert_block`: draw a focused block cursor by inverting its cells.
 fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
@@ -1774,7 +1826,7 @@ fn paint_grid(
     focused: bool,
     bounds: Bounds<Pixels>,
     find_hit: Option<&Hit>,
-    census: Option<&Census>,
+    census: Option<&StampedCensus>,
     cursor_paint: CursorPaint,
     scroll_shift: f32,
     window: &mut Window,
@@ -1787,7 +1839,7 @@ fn paint_grid(
         if scroll_shift > 0.0 { (n, 0) } else if scroll_shift < 0.0 { (0, n) } else { (0, 0) }
     };
     let PaintSnapshot { bgs, batches, rows, top, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
-        snapshot_grid_with(&term.lock().unwrap(), palette, focused && !soft, find_hit, census, spill);
+        snapshot_locked_grid(&term.lock().unwrap(), palette, focused && !soft, find_hit, census, spill);
     // Smooth scroll: shift the whole grid; spill rows fill the exposed band.
     let mut origin = bounds.origin;
     origin.y += px((scroll_shift - top as f32) * line_h);
@@ -1963,6 +2015,66 @@ mod input_notice_tests {
 mod paint_snapshot_tests {
     use super::{CursorShape, Palette, snapshot_grid};
     use alacritty_terminal::{event::VoidListener, term::test::TermSize, vte::ansi::Processor};
+
+    #[test]
+    fn find_secondary_wash_requires_the_exact_live_grid_before_wakeup() {
+        use super::{Query, blend, hsla, snapshot_locked_grid};
+        use crate::session::{GridSize, SessionEvent, SharedTerm, test_output_grid};
+        use alacritty_terminal::{grid::Scroll, index::Direction};
+
+        let size = GridSize { cols: 20, rows: 4 };
+        let bytes = b"hist\r\nspare\r\nerr err\r\ntail\r\nlast";
+        let (term, mut write, events) = test_output_grid(size);
+        write(bytes);
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Wakeup)));
+        let mut query = Query::default();
+        query.update("err");
+        let (stamp, hit, census) = {
+            let mut grid = term.lock().unwrap();
+            let stamp = grid.find_stamp();
+            let (hit, census) = query.find_and_census_for_stamp(grid.view_mut(), None, Direction::Right, stamp);
+            (stamp, hit, census.unwrap())
+        };
+        assert_eq!(census.label(), "1 / 2");
+        let palette = Palette { foreground: 0xf0f0f0, background: 0x101010,
+            cursor: 0xff00aa, ansi: [0; 16] };
+        let primary = hsla(0xf6bd65);
+        let secondary = hsla(blend(0xf6bd65, palette.background, 0.30));
+        let painted = |term: &SharedTerm| {
+            snapshot_locked_grid(&term.lock().unwrap(), &palette, false, hit.hit(), Some(&census), (0, 0))
+                .bgs.into_iter().map(|b| (b.row, b.col, b.cols, b.color)).collect::<Vec<_>>()
+        };
+        assert_eq!(painted(&term), [(1, 0, 3, primary), (1, 4, 3, secondary)]);
+
+        // A real viewport change shifts both highlights; it isn't a content change.
+        {
+            let mut grid = term.lock().unwrap();
+            grid.view_mut().scroll_display(Scroll::Delta(1));
+            assert_eq!(grid.grid().display_offset(), 1);
+            assert_eq!(grid.find_stamp(), stamp);
+        }
+        assert_eq!(painted(&term), [(2, 0, 3, primary), (2, 4, 3, secondary)]);
+        term.lock().unwrap().view_mut().scroll_display(Scroll::Bottom);
+
+        // New grid with identical cells and revision: the retained primary
+        // still validates, but the census belongs to a different grid.
+        let (other, mut write_other, _) = test_output_grid(size);
+        write_other(bytes);
+        let other_stamp = other.lock().unwrap().find_stamp();
+        assert_eq!(other_stamp.revision, stamp.revision);
+        assert_ne!(other_stamp, stamp);
+        assert_eq!(painted(&other), [(1, 0, 3, primary)]);
+
+        // An output chunk has actually changed "err" to "ok!". Its Wakeup
+        // has not reached the UI, so paint must not trust the old coordinates.
+        write(b"\x1b[2;5Hok!");
+        assert_eq!(events.len(), 1);
+        assert_eq!(painted(&term), [(1, 0, 3, primary)]);
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Wakeup)));
+
+        write(b"\x1b[2;1Hok!");
+        assert!(painted(&term).is_empty(), "the primary still validates its own text");
+    }
 
     #[test]
     fn preedit_uses_the_cursor_until_it_would_cross_the_pane_edge() {

@@ -737,6 +737,15 @@ fn test_options(scrolling_history: usize) -> TermConfig {
     TermConfig { scrolling_history, ..Default::default() }
 }
 
+/// A real parser/grid with its Wakeup queue under the paint test's control.
+#[cfg(test)]
+pub(crate) fn test_output_grid(size: GridSize) -> (SharedTerm, impl FnMut(&[u8]), flume::Receiver<SessionEvent>) {
+    let (term, tx, rx) = new_term(size, test_options(8));
+    let writer = term.clone();
+    let mut parser = Processor::new();
+    (term, move |bytes: &[u8]| parse_and_wake(&writer, &mut parser, bytes, &tx), rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
