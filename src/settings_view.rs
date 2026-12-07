@@ -1326,7 +1326,7 @@ impl SettingsView {
         })
     }
 
-    fn hotkeys(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn hotkeys(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         use crate::design::components::{self as dc, ButtonKind, ButtonSize, Tone};
         use crate::design::tokens::{typ, Cuts, cut, elevation};
         use crate::keybind_edit::{Category, Filter};
@@ -1339,7 +1339,8 @@ impl SettingsView {
         };
         let total = Self::editor_actions().count();
         let rows = self.hotkey_rows(&km, &conflicted);
-        let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll();
+        let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll()
+            .when(compact, |list| list.min_w_0());
 
         // Header: what to do, and the keymap's health at a glance.
         let health = if conflicted.is_empty() {
@@ -1350,12 +1351,15 @@ impl SettingsView {
         // Search box: a design input frame over a line-edit entry (IME aware).
         let searching = self.search_focus.is_focused(window);
         let entry = &self.hk_search;
+        let placeholder = self.tr("name, id or keys, e.g. ctrl+shift+t");
         let content = if entry.text().is_empty() && !entry.composition.active() {
             if searching {
                 div().flex().items_center().child(entry_run(entry, ACCENT(), c.accent_wash, 15.))
-                    .child(div().ml_2().text_color(rgb(c.text_faint)).child(self.tr("name, id or keys, e.g. ctrl+shift+t")))
+                    .child(div().ml_2().text_color(rgb(c.text_faint))
+                        .when(compact, |placeholder| placeholder.min_w_0().truncate()).child(placeholder))
             } else {
-                div().text_color(rgb(c.text_faint)).child(self.tr("name, id or keys, e.g. ctrl+shift+t"))
+                div().text_color(rgb(c.text_faint))
+                    .when(compact, |placeholder| placeholder.truncate()).child(placeholder)
             }
         } else if searching {
             entry_run(entry, ACCENT(), c.accent_wash, 15.)
@@ -1367,7 +1371,8 @@ impl SettingsView {
         let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false)
             .track_focus(&self.search_focus)
             .cursor_text()
-            .flex_1()
+            .when(!compact, |search| search.flex_1())
+            .when(compact, |search| search.w_full().min_w_0().flex_shrink_0())
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.recording = None;
                 window.focus(&this.search_focus);
@@ -1400,13 +1405,28 @@ impl SettingsView {
                     .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| { t.filter = f; cx.notify(); })),
             );
         }
+        let counts = format!("{} / {total} {}", rows.len(), self.tr("actions"));
+        let header = if compact {
+            // The section marker and right-side count do not fit on one line
+            // in the narrow body left by Settings' separate sidebar.
+            div().flex().flex_col().min_w_0().gap(px(3.))
+                .child(dc::text_style(div(), typ::LABEL).text_color(rgb(c.text)).child(self.tr("Keybindings")))
+                .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(counts))
+        } else {
+            dc::section_header("K/01", self.tr("Keybindings"), counts)
+        };
+        let search_health = div().flex().flex_row().items_center().gap(px(10.))
+            .when(compact, |block| block.flex_col().items_start().min_w_0().gap(px(6.)))
+            .child(search).child(health);
         out = out.child(
             dc::panel(Cuts::diagonal(cut::MD), c.raised, c.surface, elevation::RAISED)
                 .flex().flex_col().gap(px(8.)).px(px(14.)).py(px(10.))
-                .child(dc::section_header("K/01", self.tr("Keybindings"), format!("{} / {total} {}", rows.len(), self.tr("actions"))))
-                .child(div().flex().flex_row().items_center().gap(px(10.)).child(search).child(health))
+                .when(compact, |panel| panel.min_w_0().flex_shrink_0().px(px(8.)))
+                .child(header)
+                .child(search_health)
                 .child(chips)
                 .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                    .when(compact, |help| help.min_w_0().whitespace_normal())
                     .child(self.tr("Record captures one shortcut; Sequence captures several presses in a row (Ctrl-K Ctrl-C). Esc cancels."))),
         );
 
@@ -1422,11 +1442,12 @@ impl SettingsView {
             let rec = self.recording.as_ref().filter(|r| r.action == id);
             let flash = self.rebound.as_deref() == Some(id);
 
-            let mut keys = div().flex().flex_row().items_center().gap(px(8.));
+            let mut keys = div().flex().flex_row().items_center().gap(px(8.))
+                .when(compact, |keys| keys.min_w_0().flex_wrap());
             match rec {
                 Some(Recording { captured: None, sequence, strokes, .. }) => {
                     if let Some(seq) = strokes.sequence() {
-                        keys = keys.child(sequence_caps(&seq, Some(c.accent)))
+                        keys = keys.child(sequence_caps(&seq, Some(c.accent), compact))
                             .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent)).child("…"));
                     } else {
                         keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent))
@@ -1434,19 +1455,20 @@ impl SettingsView {
                     }
                 }
                 Some(Recording { captured: Some(seq), .. }) => {
-                    keys = keys.child(sequence_caps(seq, Some(c.warning)));
+                    keys = keys.child(sequence_caps(seq, Some(c.warning), compact));
                 }
                 None if seqs.is_empty() => {
                     keys = keys.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(self.tr("Unbound")));
                 }
                 None => {
                     for sq in seqs {
-                        keys = keys.child(sequence_caps(sq, in_conflict.then_some(c.danger)));
+                        keys = keys.child(sequence_caps(sq, in_conflict.then_some(c.danger), compact));
                     }
                 }
             }
 
-            let mut actions = div().flex().flex_row().items_center().gap(px(6.));
+            let mut actions = div().flex().flex_row().items_center().gap(px(6.))
+                .when(compact, |actions| actions.min_w_0().flex_wrap());
             if let Some(r) = rec {
                 if r.captured.is_none() && !r.strokes.is_empty() {
                     let epoch = r.epoch;
@@ -1479,7 +1501,9 @@ impl SettingsView {
 
             let stroke = if rec.is_some() { c.accent } else if in_conflict { c.warning } else if flash { c.success } else { c.line };
             let mut title = div().flex().flex_row().items_center().gap(px(8.))
-                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text)).child(name));
+                .when(compact, |title| title.flex_col().items_start().w_full().min_w_0().gap(px(3.)))
+                .child(dc::text_style(div(), typ::BODY).text_color(rgb(c.text))
+                    .when(compact, |name| name.w_full().min_w_0().whitespace_normal()).child(name));
             if overridden {
                 title = title.child(dc::badge_on(self.tr("custom"), Tone::Accent, c.raised));
             }
@@ -1490,11 +1514,18 @@ impl SettingsView {
                 title = title.child(dc::badge_on(self.tr("saved"), Tone::Success, c.raised));
             }
             let row = div().id(("hk-row", idx)).relative().flex().flex_col()
+                .when(compact, |row| row.min_w_0().flex_shrink_0())
                 .child(div().flex().flex_row().items_center().justify_between().gap(px(12.))
                     .px(px(12.)).py(px(7.)).bg(rgb(if rec.is_some() { c.accent_wash } else { c.raised }))
-                    .child(div().flex().flex_col().gap(px(2.)).min_w_0().child(title)
-                        .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(id)))
-                    .child(div().flex().flex_row().items_center().gap(px(12.)).child(keys).child(actions)))
+                    .when(compact, |row| row.flex_col().items_start().min_w_0().gap(px(6.)).px(px(8.)))
+                    .child(div().flex().flex_col().gap(px(2.)).min_w_0()
+                        .when(compact, |info| info.w_full()).child(title)
+                        .child(dc::text_style(div(), typ::MICRO).text_color(rgb(c.text_faint))
+                            .when(compact, |id| id.w_full().min_w_0().whitespace_normal()).child(id)))
+                    .child(div().flex().flex_row().items_center().gap(px(12.))
+                        .when(compact, |shelf| shelf.flex_col().items_start().w_full().min_w_0().gap(px(6.)))
+                        .child(keys.when(compact, |keys| keys.w_full()))
+                        .child(actions.when(compact, |actions| actions.w_full()))))
                 .child(dc::chamfer(Cuts::diagonal(cut::SM), Some(c.surface), Some(stroke), Some(c.accent)))
                 .when(rec.is_some(), |d| d.child(dc::focus_ring(("hk-focus", idx))));
             out = out.child(row);
@@ -1509,10 +1540,13 @@ impl SettingsView {
                         crate::keybind_edit::ClashKind::Shadows => self.tr("Would block the longer"),
                     };
                     list = list.child(div().flex().flex_row().items_center().gap(px(8.))
+                        .when(compact, |detail| detail.min_w_0().flex_wrap())
                         .child(div().w(px(6.)).h(px(6.)).bg(rgb(c.warning)))
-                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted)).child(why.to_string()))
-                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text)).child(describe(&clash.action)))
-                        .child(sequence_caps(&clash.sequence, None)));
+                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                            .when(compact, |label| label.min_w_0().whitespace_normal()).child(why.to_string()))
+                        .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text))
+                            .when(compact, |label| label.min_w_0().whitespace_normal()).child(describe(&clash.action)))
+                        .child(sequence_caps(&clash.sequence, None, compact)));
                 }
                 let take_seq = seq.clone();
                 let keep_seq = seq.clone();
@@ -1520,13 +1554,17 @@ impl SettingsView {
                 out = out.child(
                     dc::panel(Cuts::diagonal(cut::SM), dc::Tone::Warning.wash(c.surface), c.surface, elevation::FLAT)
                         .flex().flex_col().gap(px(8.)).ml(px(18.)).px(px(12.)).py(px(9.))
+                        .when(compact, |panel| panel.min_w_0().flex_shrink_0().ml(px(4.)).px(px(8.)))
                         .child(div().flex().flex_row().items_center().gap(px(8.))
+                            .when(compact, |summary| summary.min_w_0().flex_wrap())
                             .child(dc::badge(self.tr("Conflict"), Tone::Warning))
-                            .child(sequence_caps(seq, Some(c.warning)))
+                            .child(sequence_caps(seq, Some(c.warning), compact))
                             .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                                .when(compact, |label| label.min_w_0().whitespace_normal())
                                 .child(format!("→ {}", self.tr(desc)))))
                         .child(list)
                         .child(div().flex().flex_row().gap(px(6.))
+                            .when(compact, |choices| choices.min_w_0().flex_wrap())
                             .child(dc::button(("hk-take", idx), self.tr("Reassign here"), ButtonKind::Primary).size(ButtonSize::Small).on(c.surface).build()
                                 .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
                                     t.recording = None;
@@ -1556,7 +1594,7 @@ impl SettingsView {
         let mut control = div().flex().flex_row().items_center().gap(px(10.));
         control = match (rec, a.quake_hotkey.as_deref().and_then(|h| purrminal_keymap::KeySequence::parse(h).ok())) {
             (Some(_), _) => control.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.accent)).child(self.tr("Press a shortcut…"))),
-            (None, Some(seq)) => control.child(sequence_caps(&seq, None)),
+            (None, Some(seq)) => control.child(sequence_caps(&seq, None, false)),
             (None, None) => control.child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_faint)).child(self.tr("Not set"))),
         };
         if rec.is_some() {
@@ -1792,6 +1830,9 @@ impl Render for SettingsView {
             ));
         }
 
+        // Use the same compact breakpoint as the other split Settings
+        // pages: the left navigation consumes part of the viewport.
+        let hotkeys_compact = self.section == Section::Hotkeys && window.viewport_size().width < px(840.);
         let body: AnyElement = match self.section {
             Section::Appearance => self.appearance(cx).into_any_element(),
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
@@ -1799,7 +1840,7 @@ impl Render for SettingsView {
                 Some(draft) => self.local_editor(draft, cx).into_any_element(),
                 None => self.profiles(cx).into_any_element(),
             },
-            Section::Hotkeys => self.hotkeys(window, cx).into_any_element(),
+            Section::Hotkeys => self.hotkeys(hotkeys_compact, window, cx).into_any_element(),
             Section::Windows => self.windows_section(cx).into_any_element(),
             Section::Problems => self.problems().into_any_element(),
             Section::Terminal => self.terminal(cx).into_any_element(),
@@ -1818,8 +1859,9 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .when(matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
+                    .when(hotkeys_compact || matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
                     .p_4()
+                    .when(hotkeys_compact, |body| body.px(px(8.)))
                     .gap_3()
                     .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
@@ -1935,9 +1977,10 @@ mod tests {
 }
 
 /// Keycaps for a key sequence: each stroke's parts, strokes spaced apart.
-fn sequence_caps(seq: &purrminal_keymap::KeySequence, stroke: Option<u32>) -> Div {
+fn sequence_caps(seq: &purrminal_keymap::KeySequence, stroke: Option<u32>, wrap: bool) -> Div {
     let c = crate::design::tk().c;
-    let mut out = div().flex().flex_row().items_center().gap(px(6.));
+    let mut out = div().flex().flex_row().items_center().gap(px(6.))
+        .when(wrap, |seq| seq.min_w_0().flex_wrap());
     for (i, k) in seq.0.iter().enumerate() {
         if i > 0 {
             out = out.child(div().text_xs().text_color(rgb(c.text_faint)).child("›"));
@@ -1947,7 +1990,8 @@ fn sequence_caps(seq: &purrminal_keymap::KeySequence, stroke: Option<u32>) -> Di
             Some(head) if !head.is_empty() => head.split('-').map(String::from).chain(["-".to_string()]).collect(),
             _ => text.split('-').map(String::from).collect(),
         };
-        let mut caps = div().flex().flex_row().items_center().gap(px(3.));
+        let mut caps = div().flex().flex_row().items_center().gap(px(3.))
+            .when(wrap, |caps| caps.min_w_0().flex_wrap());
         for p in parts {
             let cap = crate::design::components::kbd(p);
             caps = caps.child(match stroke { Some(col) => cap.border_color(rgb(col)).text_color(rgb(col)), None => cap });
