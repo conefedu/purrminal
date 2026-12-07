@@ -6,7 +6,8 @@ use super::*;
 use crate::fuzzy::highlight_runs;
 use crate::motion::{Motion, Presence, durations, ease_out_back, ease_out_cubic, lerp};
 use crate::palette::{Command as PaletteCommand, Item as PaletteItem, Palette, Source};
-use crate::recent::Recent;
+use crate::recent::{PaletteRecentStore, Recent};
+use std::cell::RefCell;
 use crate::design::components as dc;
 use crate::design::tokens::{Cuts, cut, elevation, typ};
 
@@ -172,7 +173,7 @@ pub(super) struct Interaction {
     /// Panes with unseen output / an unseen bell, in tabs that are not active.
     pub activity: HashSet<u64>,
     pub bells: HashSet<u64>,
-    pub recent: Recent,
+    recent: Rc<RefCell<Recent>>,
     recent_path: Option<std::path::PathBuf>,
     /// Profile each live pane was started from (reopen, recent hosts).
     pub pane_profiles: HashMap<u64, Profile>,
@@ -207,7 +208,7 @@ pub(super) struct Interaction {
 impl Interaction {
     pub fn new(config: &Config, cx: &mut App) -> Self {
         let recent_path = Recent::default_path();
-        let recent = recent_path.as_deref().map(Recent::load).unwrap_or_default();
+        let recent = cx.default_global::<PaletteRecentStore>().shared(recent_path.as_deref());
         Self {
             motion: Motion::new(crate::motion::reduced(config)),
             palette: None,
@@ -386,7 +387,7 @@ impl Workspace {
             );
         }
         let now = crate::recent::now_secs();
-        for e in self.ix.recent.entries() {
+        for e in self.ix.recent.borrow().entries() {
             let Some(p) = self.config.profile(&e.profile_id) else { continue };
             items.push(
                 PaletteItem::new(Source::Recent, p.name.clone(), PaletteCommand::OpenProfile(p.id.clone()))
@@ -1306,9 +1307,13 @@ impl Workspace {
 
     pub(super) fn remember_profile(&mut self, pane: u64, profile: &Profile) {
         self.ix.pane_profiles.insert(pane, profile.clone());
-        self.ix.recent.touch(&profile.id, &profile.name, crate::recent::now_secs());
+        if self.ix.restoring {
+            return;
+        }
+        let mut recent = self.ix.recent.borrow_mut();
+        recent.touch(&profile.id, &profile.name, crate::recent::now_secs());
         if let Some(path) = &self.ix.recent_path
-            && let Err(e) = self.ix.recent.save(path)
+            && let Err(e) = recent.save(path)
         {
             log::warn!("recent hosts {}: {e}", path.display());
         }

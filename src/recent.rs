@@ -2,7 +2,9 @@
 //! Stored as a tiny tab-separated file next to other per-user state; never holds
 //! secrets — only the profile id, its display name and a timestamp.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell, collections::HashMap, path::{Path, PathBuf}, rc::Rc,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LIMIT: usize = 12;
@@ -18,6 +20,24 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recent {
     entries: Vec<Entry>,
+}
+
+/// One command-palette history per path within a running app. An already
+/// open palette owns its item snapshot and is not reordered by later opens.
+#[derive(Default)]
+pub(crate) struct PaletteRecentStore(HashMap<Option<PathBuf>, Rc<RefCell<Recent>>>);
+
+impl gpui::Global for PaletteRecentStore {}
+
+impl PaletteRecentStore {
+    pub(crate) fn shared(&mut self, path: Option<&Path>) -> Rc<RefCell<Recent>> {
+        self.0
+            .entry(path.map(Path::to_path_buf))
+            .or_insert_with_key(|path| Rc::new(RefCell::new(
+                path.as_deref().map(Recent::load).unwrap_or_default(),
+            )))
+            .clone()
+    }
 }
 
 fn clean(s: &str) -> String {
@@ -91,6 +111,30 @@ pub fn relative(at: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_handles_share_opens_in_order_but_not_across_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.tsv");
+        let other_path = dir.path().join("other.tsv");
+        std::fs::write(&path, b"4\tseed\tSeed\n").unwrap();
+        let mut store = PaletteRecentStore::default();
+        let left = store.shared(Some(&path));
+        assert_eq!(left.borrow().entries()[0].profile_id, "seed");
+        let right = store.shared(Some(&path));
+        let other = store.shared(Some(&other_path));
+        assert!(Rc::ptr_eq(&left, &right));
+        assert!(!Rc::ptr_eq(&left, &other));
+        left.borrow_mut().touch("left", "Left", 5);
+        right.borrow_mut().touch("right", "Right", 5);
+        for handle in [&left, &right] {
+            let recent = handle.borrow();
+            let ids: Vec<_> = recent.entries().iter().map(|e| e.profile_id.as_str()).collect();
+            assert_eq!(ids, ["right", "left", "seed"]);
+        }
+        assert!(other.borrow().entries().is_empty());
+        assert_eq!(Recent::load(&path).entries().len(), 1);
+    }
 
     #[test]
     fn touch_dedupes_moves_to_front_and_caps() {
