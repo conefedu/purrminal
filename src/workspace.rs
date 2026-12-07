@@ -2528,7 +2528,7 @@ impl Workspace {
                     .when(!ultra, |panel| panel.child({
                         let fresh = !self.picker_back_escape_guard && !self.picker_back_enter_guard;
                         let hints = [
-                            fresh.then_some(("Tab Placement", true)),
+                            fresh.then_some(("Tab Placement", has_target || use_split)),
                             (fresh && picker.can_filter()).then_some(("← / → Group", true)),
                             Some(("↑ / ↓ Select", true)),
                             Some(("F2 Preview", can_preview)),
