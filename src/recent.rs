@@ -73,12 +73,7 @@ impl Recent {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(tmp, path)
+        crate::state_file::replace(path, self.serialize().as_bytes())
     }
 }
 

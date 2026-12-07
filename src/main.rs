@@ -23,6 +23,7 @@ mod profile_picker;
 mod profile_preview_model;
 mod recent;
 mod session_restore;
+mod state_file;
 mod smooth_scroll;
 #[cfg(target_os = "linux")]
 mod pty_admission;

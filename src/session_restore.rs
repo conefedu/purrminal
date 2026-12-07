@@ -204,14 +204,9 @@ pub fn load(path: &Path) -> Option<SessionFile> {
     SessionFile::parse(&std::fs::read_to_string(path).ok()?)
 }
 
-/// Atomic write (temp file + rename) so a crash never leaves half a session.
+/// Atomically replace the layout with a complete snapshot.
 pub fn save(path: &Path, file: &SessionFile) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, file.serialize())?;
-    std::fs::rename(tmp, path)
+    crate::state_file::replace(path, file.serialize().as_bytes())
 }
 
 pub fn enabled() -> bool {

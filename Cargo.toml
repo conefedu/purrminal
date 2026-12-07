@@ -35,13 +35,11 @@ toml = "1.2.3"
 log = "0.4"
 env_logger = "0.11"
 unicode-segmentation = "1.13.3"
+tempfile = "3.27.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 x11rb = "0.13.1"
-
-[dev-dependencies]
-tempfile = "3.27.0"
 
 [features]
 default = ["settings-ui"]
