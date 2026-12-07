@@ -64,6 +64,37 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsControl {
+    Section(usize),
+    Language(usize),
+    Save,
+}
+
+const LANGUAGES: [(Locale, &str); 2] = [
+    (Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文"),
+];
+
+fn settings_controls(section: Section, can_save: bool) -> impl DoubleEndedIterator<Item = SettingsControl> {
+    (0..Section::ALL.len()).map(SettingsControl::Section)
+        .chain((0..if section == Section::Language { LANGUAGES.len() } else { 0 })
+            .map(SettingsControl::Language))
+        .chain(can_save.then_some(SettingsControl::Save))
+}
+
+fn step_settings_focus(section: Section, can_save: bool, focused: Option<SettingsControl>, back: bool) -> SettingsControl {
+    fn step(mut ordered: impl Iterator<Item = SettingsControl>, focused: Option<SettingsControl>) -> SettingsControl {
+        let first = ordered.next().expect("settings has section controls");
+        match focused {
+            Some(here) if here == first => ordered.next().unwrap_or(first),
+            Some(here) => ordered.skip_while(|control| *control != here).nth(1).unwrap_or(first),
+            None => first,
+        }
+    }
+    let ordered = settings_controls(section, can_save);
+    if back { step(ordered.rev(), focused) } else { step(ordered, focused) }
+}
+
 #[derive(Clone, Debug)]
 pub enum SettingsEvent {
     /// Emitted after every edit so the app can apply it live.
@@ -101,6 +132,12 @@ pub struct SettingsView {
     section: Section,
     save_state: Rc<Cell<SaveIndicator>>,
     status: Option<String>,
+    nav_scroll: ScrollHandle,
+    language_scroll: ScrollHandle,
+    reveal_control: bool,
+    nav_focus: [FocusHandle; Section::ALL.len()],
+    language_focus: [FocusHandle; LANGUAGES.len()],
+    save_focus: FocusHandle,
     scheme_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
     preview: Option<ImportPreview>,
@@ -217,6 +254,12 @@ impl SettingsView {
             section: Section::Appearance,
             save_state,
             status: None,
+            nav_scroll: ScrollHandle::new(),
+            language_scroll: ScrollHandle::new(),
+            reveal_control: false,
+            nav_focus: std::array::from_fn(|_| cx.focus_handle()),
+            language_focus: std::array::from_fn(|_| cx.focus_handle()),
+            save_focus: cx.focus_handle(),
             scheme_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             preview: None,
@@ -466,6 +509,74 @@ impl SettingsView {
     fn search_changed(&mut self, cx: &mut Context<Self>) {
         self.rebound = None;
         cx.notify();
+    }
+
+    fn can_save(&self) -> bool {
+        self.local_draft.is_none() && self.file.save_blocker().is_none()
+    }
+
+    fn control_focus(&self, control: SettingsControl) -> &FocusHandle {
+        match control {
+            SettingsControl::Section(index) => &self.nav_focus[index],
+            SettingsControl::Language(index) => &self.language_focus[index],
+            SettingsControl::Save => &self.save_focus,
+        }
+    }
+
+    fn focused_control(&self, window: &Window) -> Option<SettingsControl> {
+        settings_controls(self.section, self.can_save())
+            .find(|control| self.control_focus(*control).is_focused(window))
+    }
+
+    pub(crate) fn on_control_key(&mut self, key: &str, shift: bool, held: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self.focused_control(window);
+        if key == "tab" {
+            if !held {
+                let next = step_settings_focus(self.section, self.can_save(), focused, shift);
+                window.focus(self.control_focus(next));
+                self.reveal_control = true;
+                cx.notify();
+            }
+            return true;
+        }
+        if !shift && matches!(key, "enter" | "space")
+            && let Some(control) = focused
+        {
+            if !held {
+                self.activate_control(control, cx);
+                self.reveal_control = true;
+                cx.notify();
+            }
+            return true;
+        }
+        false
+    }
+
+    // Mouse and keyboard share the same edit, save and section handlers.
+    fn activate_control(&mut self, control: SettingsControl, cx: &mut Context<Self>) {
+        match control {
+            SettingsControl::Section(index) => self.set_section(Section::ALL[index], cx),
+            SettingsControl::Language(index) if self.section == Section::Language => {
+                let (locale, _) = LANGUAGES[index];
+                if locale != Locale::for_config(&self.config) {
+                    self.edit(cx, |config| config.appearance.language = Some(locale.tag().into()));
+                }
+            }
+            SettingsControl::Save if self.can_save() => self.save(cx),
+            _ => {}
+        }
+    }
+
+    fn track_control(&self, control: SettingsControl, button: Stateful<Div>, window: &Window) -> Stateful<Div> {
+        // Keep layout and hitbox unchanged. The focus outline is 2 px,
+        // independent of selected section/locale paint underneath.
+        button.track_focus(self.control_focus(control)).relative()
+            .when(self.control_focus(control).is_focused(window), |button| {
+                button.child(div().absolute().size_full().top_0().left_0()
+                    .rounded_sm().border_2().border_color(rgb(ACCENT())))
+            })
     }
 
     pub fn set_section(&mut self, s: Section, cx: &mut Context<Self>) {
@@ -721,6 +832,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        self.button_style(id, label, active)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
+    }
+
+    fn button_style(&self, id: impl Into<ElementId>, label: &'static str, active: bool) -> Stateful<Div> {
         div()
             .id(id.into())
             .px_2()
@@ -733,7 +849,16 @@ impl SettingsView {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(crate::design::tk().c.pressed)))
             .child(self.tr(label))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| f(this, window, cx)))
+    }
+
+    fn control_button(&self, control: SettingsControl, id: impl Into<ElementId>,
+        label: &'static str, active: bool, window: &Window, cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.track_control(control, self.button_style(id, label, active).on_click(cx.listener(
+            move |this, click: &ClickEvent, _, cx| {
+                if !click.is_keyboard() { this.activate_control(control, cx); }
+            },
+        )), window)
     }
 
     fn row(&self, label: &'static str, hint: &'static str, control: impl IntoElement) -> Div {
@@ -876,23 +1001,27 @@ impl SettingsView {
             ))
     }
 
-    fn language(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn language(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let hint = if self.file.save_blocker().is_some() {
             "Applies immediately for this session. Saving is unavailable."
         } else {
             "Applies immediately. Save changes to keep this language after restart."
         };
-        self.choice_row(
-            ("Interface language", hint),
-            "interface-language", Locale::for_config(&self.config),
-            &[(Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文")], cx,
-            |config, locale| config.appearance.language = Some(locale.tag().into()),
-        ).when(narrow, |mut row| {
-            // The long English hint must wrap above, rather than push the
-            // language buttons past the right edge of Settings.
-            row.style().align_items = Some(AlignItems::Stretch);
-            row.flex_col().gap_2().whitespace_normal()
-        })
+        let current = Locale::for_config(&self.config);
+        let mut buttons = div().flex().gap_1().when(narrow, |list| list.flex_wrap());
+        for (index, &(locale, label)) in LANGUAGES.iter().enumerate() {
+            let control = SettingsControl::Language(index);
+            buttons = buttons.child(self.control_button(
+                control, ("interface-language", index), label, current == locale, window, cx,
+            ));
+        }
+        self.row("Interface language", hint, buttons)
+            .when(narrow, |mut row| {
+                // Wrap the hint above the options and let them stack on a
+                // small body without overflowing its right edge.
+                row.style().align_items = Some(AlignItems::Stretch);
+                row.flex_col().gap_2().whitespace_normal()
+            })
     }
 
     fn terminal(&self, cx: &mut Context<Self>) -> Div {
@@ -1773,33 +1902,39 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem_count = self.issues().len();
+        let reveal = std::mem::take(&mut self.reveal_control).then(|| self.focused_control(window)).flatten();
+        let mut save_row = 1 + Section::ALL.len() + 1; // heading, section rows, flex spacer
         // Keep the section list and the save/recovery controls reachable on
         // short windows. This scrolls independently of the settings page.
         let mut nav = div()
             .id("settings-navigation")
             .flex().flex_col().gap_1().w(px(210.)).min_h_0().p_3().bg(rgb(PANEL()))
-            .overflow_y_scroll();
+            .overflow_y_scroll().track_scroll(&self.nav_scroll);
         nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
-        for s in Section::ALL {
+        for (index, s) in Section::ALL.into_iter().enumerate() {
             let active = s == self.section;
             let label = if s == Section::Problems && problem_count > 0 {
                 format!("{} ({problem_count})", self.tr(s.label()))
             } else {
                 self.tr(s.label()).to_string()
             };
-            nav = nav.child(
-                div()
-                    .id(SharedString::from(format!("nav-{:?}", s)))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
-                    .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
-                    .hover(|d| d.bg(rgb(ROW())))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_section(s, cx))),
-            );
+            let control = SettingsControl::Section(index);
+            let link = div()
+                .id(SharedString::from(format!("nav-{:?}", s)))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
+                .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
+                .hover(|d| d.bg(rgb(ROW())))
+                .child(label)
+                .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                    if !click.is_keyboard() { this.activate_control(control, cx); }
+                }));
+            // A refused click on a section while drafting must not steal
+            // the field's actual focus or detach its IME.
+            nav = nav.child(link.when(self.local_draft.is_none(), |link| self.track_control(control, link, window)));
         }
         nav = nav.child(div().flex_1());
         if let Some(reason) = self.file.save_blocker() {
@@ -1819,15 +1954,26 @@ impl Render for SettingsView {
                 SaveIndicator::Failed(_) => (Some("Last save failed."), ERR()),
             };
             if let Some(message) = self.status.as_deref().or(hint.map(|message| self.tr(message))) {
+                save_row += 1;
                 nav = nav.child(div().mb_2().text_xs().text_color(rgb(color)).child(message.to_owned())
                     .when_some(match phase { SaveIndicator::Failed(reason) => Some(reason), _ => None }, |status, reason| {
                         status.child(div().mt_1().whitespace_normal().child(self.tr(reason.message())))
                     }));
             }
-            nav = nav.child(self.button(
-                "save", "Save changes", matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)),
-                cx, |t, cx| t.save(cx),
+            nav = nav.child(self.control_button(
+                SettingsControl::Save, "save", "Save changes",
+                matches!(phase, SaveIndicator::Edited | SaveIndicator::Failed(_)), window, cx,
             ));
+        }
+
+        match reveal {
+            Some(SettingsControl::Section(index)) => self.nav_scroll.scroll_to_item(1 + index),
+            Some(SettingsControl::Save) => self.nav_scroll.scroll_to_item(save_row),
+            // Both choices live below the hint and can wrap onto two rows.
+            // Reveal that shelf, not the whole card (which can be taller
+            // than the viewport and alternate between top and bottom).
+            Some(SettingsControl::Language(_)) => self.language_scroll.scroll_to_bottom(),
+            None => {}
         }
 
         // Use the same compact breakpoint as the other split Settings
@@ -1844,7 +1990,10 @@ impl Render for SettingsView {
             Section::Windows => self.windows_section(cx).into_any_element(),
             Section::Problems => self.problems().into_any_element(),
             Section::Terminal => self.terminal(cx).into_any_element(),
-            Section::Language => self.language(window.viewport_size().width < px(840.), cx).into_any_element(),
+            Section::Language => div().id("language-scroll").flex().flex_col().flex_1().min_h_0()
+                .overflow_y_scroll().track_scroll(&self.language_scroll)
+                .child(self.language(window.viewport_size().width < px(840.), window, cx).flex_shrink_0())
+                .into_any_element(),
         };
 
         div()
@@ -1861,7 +2010,8 @@ impl Render for SettingsView {
                     .flex_1()
                     .when(hotkeys_compact || matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
                     .p_4()
-                    .when(hotkeys_compact, |body| body.px(px(8.)))
+                    .when(hotkeys_compact || (self.section == Section::Language && window.viewport_size().width < px(400.)),
+                        |body| body.px(px(8.)))
                     .gap_3()
                     .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
@@ -1871,8 +2021,32 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Locale, Profile, ProfileKind, ProfileRows, SettingsView};
+    use super::{Config, Locale, Profile, ProfileKind, ProfileRows, Section, SettingsControl,
+        SettingsView, step_settings_focus};
     use purrminal_config::ProfileGroup;
+
+    #[test]
+    fn language_focus_order_and_wrap_are_reversible() {
+        use SettingsControl::{Language, Save, Section as Nav};
+        let order = [Nav(0), Nav(1), Nav(2), Nav(3), Nav(4), Nav(5), Nav(6), Nav(7), Language(0), Language(1), Save];
+        let step = |current, back| step_settings_focus(Section::Language, true, current, back);
+        assert_eq!(step(None, false), order[0]);
+        assert_eq!(step(None, true), order[10]);
+        for (index, here) in order.into_iter().enumerate() {
+            assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
+            assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
+        }
+    }
+
+    #[test]
+    fn focus_skips_hidden_options_and_unavailable_save() {
+        use SettingsControl::{Language, Save, Section as Nav};
+        assert_eq!(step_settings_focus(Section::Language, false, Some(Language(1)), false), Nav(0));
+        assert_eq!(step_settings_focus(Section::Language, false, Some(Nav(0)), true), Language(1));
+        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Nav(7)), false), Save);
+        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Nav(7)), false), Nav(0));
+        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Language(1)), true), Nav(7));
+    }
 
     #[test]
     fn only_a_blank_command_uses_the_localized_default_shell_label() {

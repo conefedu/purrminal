@@ -1689,6 +1689,22 @@ impl Workspace {
         }
         let matched = self.matcher.push(stroke);
         #[cfg(feature = "settings-ui")]
+        if let Some(view) = self.settings.as_ref().cloned()
+            && !m.control && !m.alt && !m.platform
+            && matches!(key.as_str(), "tab" | "enter" | "space")
+            && !matches!(&matched, MatchResult::Pending)
+            && !matches!(&matched, MatchResult::Action(id)
+                if Action::from_id(id).is_some_and(allowed_in_settings))
+            && !view.read(cx).search_has_focus(window)
+            && view.update(cx, |editor, cx| editor.on_control_key(&key, m.shift, ev.is_held, window, cx))
+        {
+            // Consume the physical release as well; focus may have moved to
+            // a different control by the time the key comes up.
+            self.overlay_transition_keys.insert(key);
+            cx.stop_propagation();
+            return;
+        }
+        #[cfg(feature = "settings-ui")]
         if let Some(view) = problems_view
             && !matches!(&matched, MatchResult::Action(id)
                 if Action::from_id(id).is_some_and(allowed_in_settings))
