@@ -1735,7 +1735,12 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem_count = self.issues().len();
-        let mut nav = div().flex().flex_col().gap_1().w(px(210.)).p_3().bg(rgb(PANEL()));
+        // Keep the section list and the save/recovery controls reachable on
+        // short windows. This scrolls independently of the settings page.
+        let mut nav = div()
+            .id("settings-navigation")
+            .flex().flex_col().gap_1().w(px(210.)).min_h_0().p_3().bg(rgb(PANEL()))
+            .overflow_y_scroll();
         nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
         for s in Section::ALL {
             let active = s == self.section;
