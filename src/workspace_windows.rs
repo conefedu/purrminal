@@ -517,7 +517,12 @@ impl Workspace {
     /// The last tab closed: close this window (the app quits with the last one).
     pub(super) fn close_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.flavor == Flavor::Normal && self.config.appearance.restore_session && sr::enabled() {
-            let others = cx.windows().len() > 1;
+            // Only normal workspaces are checkpointed. A visible dropdown
+            // must not bring an explicitly closed normal layout back.
+            let closing = window.window_handle().window_id();
+            let others = live(cx).iter().any(|(handle, flavor)| {
+                *flavor == Flavor::Normal && handle.window_id() != closing
+            });
             if !others && let Some(path) = sr::default_path() && checkpoint_writable(cx, &path) {
                 // Closing the last tab on purpose means "start fresh next time".
                 let _ = std::fs::remove_file(path);
