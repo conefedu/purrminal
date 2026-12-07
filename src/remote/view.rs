@@ -296,37 +296,64 @@ impl RemoteHub {
 
     // ------------------------------------------------------------- render
 
-    fn render_header(&self) -> impl IntoElement {
+    fn render_header(&self, compact: bool) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let live = self.links.values().filter(|l| matches!(l.flow.state, FlowState::Connected { .. })).count();
         let count = |k: Kind| self.catalog.count(k);
-        div()
+        let dot = || div().w(px(8.)).h(px(8.)).bg(hx(tc.accent));
+        let title = || div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(l10n.caps("Connections"));
+        let live_links = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(hx(if live > 0 { tc.success } else { tc.text_faint })))
+                .child(l10n.label("Live links"))
+                .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(format!("{live:02}")))
+        };
+        let header = div()
             .flex()
             .items_center()
+            .border_b_1()
+            .border_color(hx(tc.line));
+        let counters = [
+            self.counter("SSH", count(Kind::Ssh), kind_color(Kind::Ssh)),
+            self.counter("Serial", count(Kind::Serial), kind_color(Kind::Serial)),
+            self.counter("Telnet", count(Kind::Telnet), kind_color(Kind::Telnet)),
+        ];
+        let imports = || self.counter("ssh_config", self.imports.len(), tc.info);
+        if compact {
+            let atom = |item: Div| item.flex_shrink_0().whitespace_nowrap();
+            return header
+                .min_w_0()
+                .flex_shrink_0()
+                .flex_wrap()
+                .gap_x(px(10.))
+                .gap_y(px(4.))
+                .min_h(px(44.))
+                // Preserve the top-left chamfer when a short row is first.
+                .pl(px(cut::XL + 4.))
+                .pr(px(18.))
+                .py(px(7.))
+                .child(atom(div().flex().items_center().gap(px(8.)).child(dot()).child(title())))
+                .children(counters.into_iter().map(atom))
+                .when(!self.imports.is_empty(), |d| d.child(atom(imports())))
+                .child(atom(div()).child(self.render_agent_chip()))
+                .child(atom(live_links()));
+        }
+        header
             .gap(px(14.))
             .px(px(18.))
             .h(px(44.))
-            .border_b_1()
-            .border_color(hx(tc.line))
-            .child(div().w(px(8.)).h(px(8.)).bg(hx(tc.accent)))
-            .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(l10n.caps("Connections")))
+            .child(dot())
+            .child(title())
             .child(div().w(px(1.)).h(px(16.)).bg(hx(tc.line_strong)))
-            .child(self.counter("SSH", count(Kind::Ssh), kind_color(Kind::Ssh)))
-            .child(self.counter("Serial", count(Kind::Serial), kind_color(Kind::Serial)))
-            .child(self.counter("Telnet", count(Kind::Telnet), kind_color(Kind::Telnet)))
-            .when(!self.imports.is_empty(), |d| d.child(self.counter("ssh_config", self.imports.len(), tc.info)))
+            .children(counters)
+            .when(!self.imports.is_empty(), |d| d.child(imports()))
             .child(div().flex_1())
             .child(self.render_agent_chip())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(hx(if live > 0 { tc.success } else { tc.text_faint })))
-                    .child(l10n.label("Live links"))
-                    .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(format!("{live:02}"))),
-            )
+            .child(live_links())
     }
 
     fn render_agent_chip(&self) -> impl IntoElement {
@@ -751,7 +778,7 @@ impl RemoteHub {
             .flex()
             .flex_col()
             .size_full()
-            .child(self.render_header())
+            .child(self.render_header(compact_footer))
             .child(self.render_quick(cx))
             .child(
                 div()
