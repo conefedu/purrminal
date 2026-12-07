@@ -2385,16 +2385,20 @@ impl Workspace {
                     .child({
                         let fresh = !self.picker_back_escape_guard && !self.picker_back_enter_guard;
                         let hints = [
-                            fresh.then_some("Tab Placement"),
-                            (fresh && picker.can_filter()).then_some("← / → Group"),
-                            Some("↑ / ↓ Select"),
-                            Some("F2 Preview"),
-                            fresh.then_some("Enter Open"),
-                            Some(if self.picker_back_escape_guard { "Close profiles to exit" } else { "Esc Cancel" }),
+                            fresh.then_some(("Tab Placement", true)),
+                            (fresh && picker.can_filter()).then_some(("← / → Group", true)),
+                            Some(("↑ / ↓ Select", true)),
+                            Some(("F2 Preview", can_preview)),
+                            fresh.then_some(("Enter Open", can_preview)),
+                            Some((if self.picker_back_escape_guard { "Close profiles to exit" } else { "Esc Cancel" }, true)),
                         ];
                         div().flex().flex_wrap().gap_x_3().gap_y_1().text_xs().text_color(rgb(ui::TEXT_DIM()))
-                            .children(hints.into_iter().flatten().map(|hint| {
-                                div().flex_shrink_0().whitespace_nowrap().child(self.tr(hint))
+                            .children(hints.into_iter().flatten().map(|(hint, show)| {
+                                // Keep the localized label's layout space so eligibility changes
+                                // cannot rewrap the footer or clip the selected row.
+                                div().flex_shrink_0().whitespace_nowrap()
+                                    .when(!show, |d| d.invisible())
+                                    .child(self.tr(hint))
                             }))
                     }),
             )
