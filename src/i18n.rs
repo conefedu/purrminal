@@ -387,6 +387,7 @@ impl Locale {
             "Ungrouped" => "未分组",
             "Open a profile" => "打开连接配置",
             "Preview plan" => "预览连接方案",
+            "Options" => "选项",
             "Profiles changed. Close and reopen the list." => "配置已变更，请关闭并重新打开列表。",
             "Split target closed. Choose New tab." => "目标分屏已关闭，请选新标签页。",
             "Could not start the selected profile." => "无法启动所选配置。",

@@ -67,6 +67,9 @@ enum PickerDestination {
 }
 
 const DIVIDER_PX: f32 = 8.0;
+// The scroll handle counts direct children; child zero owns the controls
+// in the ultra-short layout and is an empty zero-height item otherwise.
+const PICKER_FIRST_PROFILE_ITEM: usize = 1;
 
 #[derive(Clone, Copy)]
 struct DividerDrag {
@@ -1093,10 +1096,17 @@ impl Workspace {
             }
             self.picker_scroll = ScrollHandle::new();
             let picker = ProfilePicker::new(&self.config);
-            self.picker_scroll.scroll_to_item(picker.selected_position());
+            if picker.selected_row().is_some() {
+                self.picker_scroll.scroll_to_item(PICKER_FIRST_PROFILE_ITEM + picker.selected_position());
+            }
             self.profile_picker = Some(picker);
             self.picker_config_generation = self.config_generation;
             self.picker_generation = self.picker_generation.wrapping_add(1);
+            if Self::picker_ultra_short(window.viewport_size().height, self.config.has_ambiguous_default()) {
+                // The new ScrollHandle does not know its clip until the first
+                // frame. Reveal a later default after that clip is measured.
+                self.picker_rearm_scroll_generation = Some(self.picker_generation);
+            }
             self.picker_split_target = self.tabs.active().map(|tab| tab.focused);
             self.matcher.reset();
         }
@@ -1106,7 +1116,7 @@ impl Workspace {
     fn picker_row_visible(&self, position: usize) -> bool {
         let clip = self.picker_scroll.bounds();
         let offset = self.picker_scroll.offset().y;
-        self.picker_scroll.bounds_for_item(position).is_some_and(|row| {
+        self.picker_scroll.bounds_for_item(PICKER_FIRST_PROFILE_ITEM + position).is_some_and(|row| {
             row.top() + offset >= clip.top() && row.bottom() + offset <= clip.bottom()
         })
     }
@@ -1114,8 +1124,12 @@ impl Workspace {
     fn picker_query_changed(&mut self, cx: &mut Context<Self>) {
         self.picker_generation = self.picker_generation.wrapping_add(1);
         self.picker_launch_failed = false;
-        if let Some(picker) = &self.profile_picker && picker.count() > 0 {
-            self.picker_scroll.scroll_to_item(picker.selected_position());
+        if let Some(picker) = &self.profile_picker {
+            if picker.selected_row().is_some() {
+                self.picker_scroll.scroll_to_item(PICKER_FIRST_PROFILE_ITEM + picker.selected_position());
+            } else {
+                self.picker_scroll.scroll_to_top_of_item(0);
+            }
         }
         cx.notify();
     }
@@ -1581,7 +1595,7 @@ impl Workspace {
                         self.picker_generation = self.picker_generation.wrapping_add(1);
                     }
                     if picker.count() > 0 {
-                        self.picker_scroll.scroll_to_item(picker.selected_position());
+                        self.picker_scroll.scroll_to_item(PICKER_FIRST_PROFILE_ITEM + picker.selected_position());
                         if reanchor {
                             self.picker_rearm_scroll_generation = Some(self.picker_generation);
                         }
@@ -2161,6 +2175,10 @@ impl Workspace {
                     )))))
     }
 
+    fn picker_ultra_short(height: Pixels, duplicate_default: bool) -> bool {
+        height < px(if duplicate_default { 399. } else { 360. })
+    }
+
     fn render_profile_picker(
         &self, picker: &ProfilePicker, wide: bool, height: Pixels, duplicate_default: bool, cx: &mut Context<Self>,
     ) -> Div {
@@ -2170,6 +2188,7 @@ impl Workspace {
         let banner_reserve = if duplicate_default { 48. } else { 0. };
         let short = height < px(480. + banner_reserve);
         let tight = height < px(400. + banner_reserve);
+        let ultra = Self::picker_ultra_short(height, duplicate_default);
         let has_target = self.picker_target().is_some();
         let use_split = self.picker_destination == PickerDestination::SplitRight;
         let stale_config = self.picker_config_generation != self.config_generation;
@@ -2206,58 +2225,6 @@ impl Workspace {
             .child(destination_button("picker-split-right", self.tr("Split right"), use_split, has_target).on_click(cx.listener(
                 |this, _, _, cx| this.set_picker_destination(PickerDestination::SplitRight, cx)
             )));
-        let mut rows = div()
-            .id("profile-picker-list")
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.picker_scroll);
-        for (row, profile) in picker.rows() {
-            let selected = Some(row) == picker.selected_row();
-            let available = picker.profile(row).is_some();
-            let can_select = !stale_config && !picker.composition.active();
-            let detail = picker.row_detail(row, &self.config, stale_config);
-            let kind = match &profile.kind {
-                purrminal_config::ProfileKind::Local(_) => "Local",
-                purrminal_config::ProfileKind::Ssh(_) => "SSH",
-                purrminal_config::ProfileKind::Serial(_) => "Serial",
-                purrminal_config::ProfileKind::Telnet(_) => "Telnet",
-            };
-            rows = rows.child(
-                div()
-                    .id(("profile-picker-row", row))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .min_h(px(52.))
-                    .flex_shrink_0()
-                    .px_3()
-                    .rounded_md()
-                    .border_1()
-                    .when(can_select, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
-                    .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { ui::BODY_BG() }))
-                    .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_picker_row(row, generation, cx)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().text_color(rgb(ui::TEXT())).child(profile.name.clone()))
-                            .child(div().truncate().text_xs().text_color(rgb(vector::DIM())).child(detail)),
-                    )
-                    .child(div().text_xs().text_color(rgb(vector::DIM())).child(self.tr(kind)))
-                    .when(!available, |d| {
-                        d.child(div().text_xs().text_color(rgb(crate::design::tk().c.warning)).child(self.tr("Duplicate ID")))
-                    })
-                    .when(available && profile.id == picker.default_id, |d| {
-                        d.child(div().text_xs().text_color(rgb(ui::ACCENT())).child(self.tr("Default")))
-                    }),
-            );
-        }
-
         let group_control = |id, label, enabled| div()
             .id(id)
             .flex_shrink_0()
@@ -2326,20 +2293,117 @@ impl Workspace {
                 ))
             ));
 
-        // In short windows, reclaim vertical spacing before the list shrinks.
-        let listing = div().flex().flex_col().gap_3().min_h_0()
-            .when(short, |d| d.gap_1())
-            .when(picker.can_filter(), |d| d.child(groups))
-            .child(search)
-            .when(count == 0, |d| d.child(div().px_2().py_3()
-                .text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("No matching profiles"))))
-            .child(rows.max_h(px(420.)));
-        let body = if wide {
-            div().flex().flex_row().gap_3().min_h_0().overflow_hidden()
-                .child(listing.w(px(318.)).flex_shrink_0())
-                .child(self.render_inline_picker_plan(picker))
+        let stale_warning = stale_config.then(|| div().text_sm().text_color(rgb(crate::design::tk().c.warning))
+            .child(self.tr("Profiles changed. Close and reopen the list.")));
+        let empty = (count == 0).then(|| div().px_2().py_3()
+            .text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("No matching profiles")));
+        let groups = picker.can_filter().then_some(groups);
+        let preview = div().id("profile-preview-plan").px_3().py_1().rounded_md()
+            .bg(rgb(vector::ACTIVE()))
+            .text_color(rgb(if can_preview { vector::ACCENT() } else { vector::DIM() }))
+            .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE()))))
+            .child(self.tr("Preview plan"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.preview_picker_row(generation, window, cx);
+            }));
+        let (header, prefix, destinations, stale_warning, groups, search, empty) = if ultra {
+            // Search (including the IME anchor) and both explicit actions
+            // stay reachable even when the list scrolls past its controls.
+            let options = group_control("picker-reveal-options", self.tr("Options"), true)
+                .text_xs()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.picker_preview.is_none() && this.profile_picker.is_some() {
+                        this.picker_scroll.scroll_to_top_of_item(0);
+                        cx.notify();
+                    }
+                }));
+            let header = div().flex().flex_shrink_0().items_center().gap_1()
+                .child(search.flex_1().min_w_0())
+                .child(options)
+                .child(preview.flex_shrink_0().px_2().text_xs());
+            let prefix = div().flex().flex_col().gap_1().pb_1().flex_shrink_0()
+                .when_some(empty, |d, empty| d.child(empty.py_1()))
+                .when_some(stale_warning, |d, warning| d.child(warning))
+                .child(destinations)
+                .when_some(groups, |d, groups| d.child(groups));
+            (header, prefix, None, None, None, None, None)
         } else {
-            listing
+            let header = div().flex().flex_wrap().items_center().gap_2()
+                .child(div().flex_1().min_w_0().text_xl().child(self.tr("Open a profile")))
+                .child(preview);
+            (header, div().h(px(0.)).flex_shrink_0(), Some(destinations), stale_warning, groups, Some(search), empty)
+        };
+        let mut rows = div()
+            .id("profile-picker-list")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.picker_scroll)
+            .child(prefix);
+        for (row, profile) in picker.rows() {
+            let selected = Some(row) == picker.selected_row();
+            let available = picker.profile(row).is_some();
+            let can_select = !stale_config && !picker.composition.active();
+            let detail = picker.row_detail(row, &self.config, stale_config);
+            let kind = match &profile.kind {
+                purrminal_config::ProfileKind::Local(_) => "Local",
+                purrminal_config::ProfileKind::Ssh(_) => "SSH",
+                purrminal_config::ProfileKind::Serial(_) => "Serial",
+                purrminal_config::ProfileKind::Telnet(_) => "Telnet",
+            };
+            rows = rows.child(
+                div()
+                    .id(("profile-picker-row", row))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_h(px(52.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .rounded_md()
+                    .border_1()
+                    .when(can_select, |d| d.cursor_pointer().hover(|s| s.bg(rgb(ui::TAB_ACTIVE_BG()))))
+                    .bg(rgb(if selected { crate::design::tk().c.accent_wash } else { ui::BODY_BG() }))
+                    .border_color(rgb(if selected { ui::ACCENT() } else { ui::DIVIDER() }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_picker_row(row, generation, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_color(rgb(ui::TEXT())).child(profile.name.clone()))
+                            .child(div().truncate().text_xs().text_color(rgb(vector::DIM())).child(detail)),
+                    )
+                    .child(div().text_xs().text_color(rgb(vector::DIM())).child(self.tr(kind)))
+                    .when(!available, |d| {
+                        d.child(div().text_xs().text_color(rgb(crate::design::tk().c.warning)).child(self.tr("Duplicate ID")))
+                    })
+                    .when(available && profile.id == picker.default_id, |d| {
+                        d.child(div().text_xs().text_color(rgb(ui::ACCENT())).child(self.tr("Default")))
+                    }),
+            );
+        }
+
+        let body = if ultra {
+            rows.flex_1().into_any_element()
+        } else {
+            // In short windows, reclaim vertical spacing before the list shrinks.
+            let listing = div().flex().flex_col().gap_3().min_h_0()
+                .when(short, |d| d.gap_1())
+                .when_some(groups, |d, groups| d.child(groups))
+                .when_some(search, |d, search| d.child(search))
+                .when_some(empty, |d, empty| d.child(empty))
+                .child(rows.max_h(px(420.)));
+            if wide {
+                div().flex().flex_row().gap_3().min_h_0().overflow_hidden()
+                    .child(listing.w(px(318.)).flex_shrink_0())
+                    .child(self.render_inline_picker_plan(picker)).into_any_element()
+            } else {
+                listing.into_any_element()
+            }
         };
 
         div()
@@ -2356,6 +2420,7 @@ impl Workspace {
                     .w_full()
                     .max_w(px(if wide { 860. } else { 570. }))
                     .max_h_full()
+                    .when(ultra, |d| d.h_full().overflow_hidden())
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2366,20 +2431,9 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(ui::DIVIDER()))
                     .bg(rgb(ui::TAB_BAR_BG()))
-                    .child(div().flex().flex_wrap().items_center().gap_2()
-                        .child(div().flex_1().min_w_0().text_xl().child(self.tr("Open a profile")))
-                        .child(div().id("profile-preview-plan").px_3().py_1().rounded_md()
-                            .bg(rgb(vector::ACTIVE()))
-                            .text_color(rgb(if can_preview { vector::ACCENT() } else { vector::DIM() }))
-                            .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE()))))
-                            .child(self.tr("Preview plan"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.preview_picker_row(generation, window, cx);
-                            }))))
-                    .child(destinations)
-                    .when(stale_config, |d| d.child(div().text_sm().text_color(rgb(crate::design::tk().c.warning))
-                        .child(self.tr("Profiles changed. Close and reopen the list."))))
+                    .child(header)
+                    .when_some(destinations, |d, controls| d.child(controls))
+                    .when_some(stale_warning, |d, warning| d.child(warning))
                     .child(body)
                     .child(div().flex().items_center().justify_between().gap_2().flex_shrink_0()
                         .border_t_1().border_color(rgb(ui::DIVIDER())).pt_2()
@@ -2418,7 +2472,7 @@ impl Workspace {
                                 }
                                 cx.stop_propagation();
                             }))))
-                    .child({
+                    .when(!ultra, |panel| panel.child({
                         let fresh = !self.picker_back_escape_guard && !self.picker_back_enter_guard;
                         let hints = [
                             fresh.then_some(("Tab Placement", true)),
@@ -2436,7 +2490,7 @@ impl Workspace {
                                     .when(!show, |d| d.invisible())
                                     .child(self.tr(hint))
                             }))
-                    }),
+                    })),
             )
     }
 
@@ -2840,7 +2894,7 @@ impl Render for Workspace {
                         && picker.selected_position() == position
                         && !this.picker_row_visible(position)
                     {
-                        this.picker_scroll.scroll_to_item(position);
+                        this.picker_scroll.scroll_to_item(PICKER_FIRST_PROFILE_ITEM + position);
                         cx.notify();
                     }
                 });
