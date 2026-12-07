@@ -116,6 +116,9 @@ pub struct Palette {
     items: Vec<Item>,
     // Sorted immutable catalog indices, not filtered result positions.
     recent_with_identity: Vec<usize>,
+    // Sparse localized subtitles keyed by immutable catalog index. Never
+    // enter search ranking, keyword matching, or hit/command identity.
+    recent_display: Vec<(usize, String)>,
     query: String,
     filter: Option<Source>,
     hits: Vec<Hit>,
@@ -173,9 +176,21 @@ fn recent_profile_rows_with_identity(items: &[Item]) -> Vec<usize> {
 impl Palette {
     pub fn new(items: Vec<Item>) -> Self {
         let recent_with_identity = recent_profile_rows_with_identity(&items);
-        let mut p = Self { items, recent_with_identity, query: String::new(), filter: None, hits: Vec::new(), selected: 0, page: 8 };
+        let mut p = Self { items, recent_with_identity, recent_display: Vec::new(),
+            query: String::new(), filter: None, hits: Vec::new(), selected: 0, page: 8 };
         p.refresh();
         p
+    }
+
+    /// The caller appends labels in catalog order, only for Recent items whose
+    /// display differs from the canonical search detail.
+    pub(crate) fn with_recent_display(mut self, labels: Vec<(usize, String)>) -> Self {
+        debug_assert!(labels.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        debug_assert!(labels.iter().all(|(index, _)| {
+            self.items.get(*index).is_some_and(|item| item.source == Source::Recent)
+        }));
+        self.recent_display = labels;
+        self
     }
 
     pub fn items(&self) -> &[Item] {
@@ -185,12 +200,14 @@ impl Palette {
     /// untouched, and do not use profile endpoints or launch options here.
     pub fn display_detail(&self, index: usize) -> String {
         let item = &self.items[index];
+        let detail = self.recent_display.binary_search_by_key(&index, |(row, _)| *row)
+            .ok().map_or(item.detail.as_str(), |position| self.recent_display[position].1.as_str());
         if self.recent_with_identity.binary_search(&index).is_ok()
             && let Command::OpenProfile(id) = &item.command
         {
-            if item.detail.is_empty() { id.clone() } else { format!("{id} · {}", item.detail) }
+            if detail.is_empty() { id.clone() } else { format!("{id} · {detail}") }
         } else {
-            item.detail.clone()
+            detail.to_owned()
         }
     }
     pub fn query(&self) -> &str {
@@ -460,6 +477,39 @@ mod tests {
             "local:alpha · 2 min ago", "local:bravo · 2 min ago",
             "3 min ago", "2 min ago", "2 min ago", "2 min ago", "2 min ago", "2 min ago",
         ]);
+    }
+
+    #[test]
+    fn localized_recent_age_never_changes_indexed_detail_or_target() {
+        let items = vec![
+            Item::new(Source::Recent, "同名", Command::OpenProfile("local:alpha".into()))
+                .detail("2 min ago").keywords("local:alpha recent 最近"),
+            Item::new(Source::Recent, "同名", Command::OpenProfile("local:bravo".into()))
+                .detail("2 min ago").keywords("local:bravo recent 最近"),
+            Item::new(Source::Recent, "普通", Command::OpenProfile("local:plain".into()))
+                .detail("1 h ago").keywords("local:plain recent 最近"),
+            Item::new(Source::Profile, "配置", Command::OpenProfile("local:base".into()))
+                .detail("local profile"),
+        ];
+        let mut original = Palette::new(items.clone());
+        let mut localized = Palette::new(items.clone()).with_recent_display(vec![
+            (0, "2 分钟前".into()),
+            (1, "2 分钟前".into()),
+            (2, "1 小时前".into()),
+        ]);
+        assert_eq!(localized.items(), items);
+        assert_eq!(original.display_detail(0), "local:alpha · 2 min ago");
+        assert_eq!(localized.display_detail(0), "local:alpha · 2 分钟前");
+        assert_eq!(localized.display_detail(1), "local:bravo · 2 分钟前");
+        assert_eq!(localized.display_detail(2), "1 小时前");
+        assert_eq!(localized.display_detail(3), "local profile");
+        for query in ["", "~", "同名", "分钟前", "2 min ago", "ago", "local:bravo", "1 h"] {
+            original.set_query(query);
+            localized.set_query(query);
+            assert_eq!(localized.hits(), original.hits(), "{query}");
+            assert_eq!(localized.selected_index(), original.selected_index(), "{query}");
+            assert_eq!(localized.accept(), original.accept(), "{query}");
+        }
     }
 
     #[test]

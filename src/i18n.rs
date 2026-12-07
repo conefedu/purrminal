@@ -567,6 +567,20 @@ impl Locale {
         }
     }
 
+    pub(crate) fn palette_recent_age(self, age: crate::recent::RelativeAge) -> String {
+        use crate::recent::RelativeAge::{Days, Hours, JustNow, Minutes};
+        match (self, age) {
+            (Self::English, JustNow) => "just now".into(),
+            (Self::English, Minutes(n)) => format!("{n} min ago"),
+            (Self::English, Hours(n)) => format!("{n} h ago"),
+            (Self::English, Days(n)) => format!("{n} d ago"),
+            (Self::SimplifiedChinese, JustNow) => "刚刚".into(),
+            (Self::SimplifiedChinese, Minutes(n)) => format!("{n} 分钟前"),
+            (Self::SimplifiedChinese, Hours(n)) => format!("{n} 小时前"),
+            (Self::SimplifiedChinese, Days(n)) => format!("{n} 天前"),
+        }
+    }
+
     pub(crate) fn picker_baud(self, rate: u32) -> String {
         if self == Self::SimplifiedChinese { format!("{rate} 波特") }
         else { format!("{rate} baud") }
@@ -658,6 +672,29 @@ impl Locale {
         if self == Self::SimplifiedChinese { format!("{count} 项配置") }
         else if count == 1 { "1 profile".into() }
         else { format!("{count} profiles") }
+    }
+}
+
+#[cfg(test)]
+mod palette_recent_age_tests {
+    use super::Locale;
+    use crate::recent::RelativeAge;
+
+    #[test]
+    fn palette_age_labels_match_legacy_english_and_literal_chinese() {
+        use RelativeAge::*;
+        for (age, en, zh) in [
+            (JustNow, "just now", "刚刚"),
+            (Minutes(1), "1 min ago", "1 分钟前"),
+            (Minutes(59), "59 min ago", "59 分钟前"),
+            (Hours(1), "1 h ago", "1 小时前"),
+            (Hours(23), "23 h ago", "23 小时前"),
+            (Days(1), "1 d ago", "1 天前"),
+            (Days(3), "3 d ago", "3 天前"),
+        ] {
+            assert_eq!(Locale::English.palette_recent_age(age), en);
+            assert_eq!(Locale::SimplifiedChinese.palette_recent_age(age), zh);
+        }
     }
 }
 

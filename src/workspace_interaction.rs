@@ -327,7 +327,10 @@ impl Workspace {
         km.bindings.get(id).and_then(|seqs| seqs.first()).map(|s| s.to_string().replace('-', "+"))
     }
 
-    fn palette_items(&self) -> Vec<PaletteItem> {
+    fn palette_items(&self) -> (Vec<PaletteItem>, Vec<(usize, String)>) {
+        use crate::i18n::Locale;
+        use crate::recent::RelativeAge;
+
         let locale = self.locale();
         let mut items = Vec::new();
         for a in crate::actions::ALL {
@@ -387,15 +390,22 @@ impl Workspace {
             );
         }
         let now = crate::recent::now_secs();
+        let mut recent_display = Vec::new();
         for e in self.ix.recent.borrow().entries() {
             let Some(p) = self.config.profile(&e.profile_id) else { continue };
+            let age = RelativeAge::between(e.at, now);
+            // Keep existing fuzzy-search hits and scores (including queries
+            // for the old English time detail) independent of UI language.
+            if locale != Locale::English {
+                recent_display.push((items.len(), locale.palette_recent_age(age)));
+            }
             items.push(
                 PaletteItem::new(Source::Recent, p.name.clone(), PaletteCommand::OpenProfile(p.id.clone()))
-                    .detail(crate::recent::relative(e.at, now))
+                    .detail(Locale::English.palette_recent_age(age))
                     .keywords(format!("recent history {} 最近", p.id)),
             );
         }
-        items
+        (items, recent_display)
     }
 
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,7 +417,8 @@ impl Workspace {
         #[cfg(feature = "settings-ui")]
         self.dismiss_settings();
         self.dismiss_profile_picker();
-        let mut model = Palette::new(self.palette_items());
+        let (items, recent_display) = self.palette_items();
+        let mut model = Palette::new(items).with_recent_display(recent_display);
         model.page = 9;
         self.ix.palette = Some(PaletteOverlay {
             model,

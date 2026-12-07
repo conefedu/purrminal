@@ -97,14 +97,26 @@ impl Recent {
     }
 }
 
-/// "just now", "5 min ago", "3 h ago", "2 d ago".
-pub fn relative(at: u64, now: u64) -> String {
-    let s = now.saturating_sub(at);
-    match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", s / 60),
-        3600..=86_399 => format!("{} h ago", s / 3600),
-        _ => format!("{} d ago", s / 86_400),
+/// A palette age bucket. Captured once when opening the palette; ordering
+/// still comes from the history, not the display label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelativeAge {
+    JustNow,
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+}
+
+impl RelativeAge {
+    pub(crate) fn between(at: u64, now: u64) -> Self {
+        // Restored timestamps can be ahead of the local clock.
+        let seconds = now.saturating_sub(at);
+        match seconds {
+            0..=59 => Self::JustNow,
+            60..=3599 => Self::Minutes(seconds / 60),
+            3600..=86_399 => Self::Hours(seconds / 3600),
+            _ => Self::Days(seconds / 86_400),
+        }
     }
 }
 
@@ -176,10 +188,20 @@ mod tests {
 
     #[test]
     fn relative_times() {
-        assert_eq!(relative(100, 130), "just now");
-        assert_eq!(relative(0, 300), "5 min ago");
-        assert_eq!(relative(0, 7200), "2 h ago");
-        assert_eq!(relative(0, 3 * 86_400), "3 d ago");
-        assert_eq!(relative(500, 100), "just now");
+        use RelativeAge::*;
+        for (seconds, expected) in [
+            (0, JustNow),
+            (59, JustNow),
+            (60, Minutes(1)),
+            (3_599, Minutes(59)),
+            (3_600, Hours(1)),
+            (86_399, Hours(23)),
+            (86_400, Days(1)),
+            (u64::MAX, Days(u64::MAX / 86_400)),
+        ] {
+            assert_eq!(RelativeAge::between(0, seconds), expected);
+        }
+        assert_eq!(RelativeAge::between(500, 100), JustNow);
+        assert_eq!(RelativeAge::between(u64::MAX, 0), JustNow);
     }
 }
