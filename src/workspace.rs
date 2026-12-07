@@ -2161,9 +2161,15 @@ impl Workspace {
                     )))))
     }
 
-    fn render_profile_picker(&self, picker: &ProfilePicker, wide: bool, height: Pixels, cx: &mut Context<Self>) -> Div {
-        let short = height < px(480.);
-        let tight = height < px(400.);
+    fn render_profile_picker(
+        &self, picker: &ProfilePicker, wide: bool, height: Pixels, duplicate_default: bool, cx: &mut Context<Self>,
+    ) -> Div {
+        // The duplicate-default banner is a sibling above this overlay. Keep
+        // the tighter spacing for longer so that warning does not consume the
+        // selected row at either compact-layout boundary.
+        let banner_reserve = if duplicate_default { 48. } else { 0. };
+        let short = height < px(480. + banner_reserve);
+        let tight = height < px(400. + banner_reserve);
         let has_target = self.picker_target().is_some();
         let use_split = self.picker_destination == PickerDestination::SplitRight;
         let stale_config = self.picker_config_generation != self.config_generation;
@@ -2842,13 +2848,14 @@ impl Render for Workspace {
             }
         }
         let picker_wide = viewport.width - rail_width >= px(840.) && viewport.height >= px(540.);
+        let duplicate_default = self.config.has_ambiguous_default();
         self.sync_inline_picker_plan(picker_wide);
         let content = if self.paste_confirmation.is_some() {
             self.render_paste_confirmation(cx).into_any_element()
         } else if let Some(preview) = &self.picker_preview {
             self.render_profile_preview(preview, cx).into_any_element()
         } else if let Some(picker) = &self.profile_picker {
-            self.render_profile_picker(picker, picker_wide, viewport.height, cx).into_any_element()
+            self.render_profile_picker(picker, picker_wide, viewport.height, duplicate_default, cx).into_any_element()
         } else {
             match self.tabs.active() {
                 Some(t) if t.maximized => self.render_panes(&PaneTree::Leaf(t.focused), t.focused, false, window, cx),
@@ -2909,7 +2916,7 @@ impl Render for Workspace {
                             cx.notify();
                         }))))
             })
-            .when(self.config.has_ambiguous_default(), |view| {
+            .when(duplicate_default, |view| {
                 view.child(div().px_3().py_2().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
                     .child(self.tr("Default profile ID is duplicated. New tabs and splits use the built-in local shell.")))
             })
