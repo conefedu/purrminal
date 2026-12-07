@@ -91,6 +91,10 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         use workspace::workspace_windows::{self as windows, Flavor, OpenArgs, Seed};
         windows::set_checkpoint_writable(cx, checkpoint_writable);
+        // The Linux backends stop their event loop when the last native
+        // window is dropped. Calling quit from the close callback instead
+        // can reenter X11 while the window-manager event holds its state.
+        #[cfg(not(target_os = "linux"))]
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
