@@ -309,8 +309,14 @@ pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&M
 }
 
 impl Query {
-    /// Census for the current query, or `None` when it cannot search.
-    pub fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
+    /// The counter and highlight layer are only shown for a match. Avoid a
+    /// full scrollback scan after a miss, including a cached miss.
+    pub fn census_for_result<T>(&mut self, term: &Term<T>, result: &ResultState) -> Option<Census> {
+        let hit = result.hit()?;
+        self.census(term, hit.validated_range(term))
+    }
+
+    fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
         let Prepared::Ready(pattern) = &mut self.prepared else { return None };
         Some(census(term, pattern, current))
     }
@@ -356,6 +362,33 @@ mod census_tests {
         assert!(q.census(&term, None).is_none());
         q.update(&"x".repeat(300));
         assert!(q.census(&term, None).is_none());
+    }
+
+    #[test]
+    fn census_is_only_created_for_matches_and_keeps_the_current_index() {
+        let mut term = term_with("err one\r\nok\r\nERR two err\r\n", 20, 6);
+        let mut q = Query::default();
+        q.update("missing");
+        let miss = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        assert!(matches!(miss, ResultState::NoMatch));
+        assert!(q.census_for_result(&term, &miss).is_none());
+        let cached_miss = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        assert!(matches!(cached_miss, ResultState::NoMatch));
+        assert!(q.census_for_result(&term, &cached_miss).is_none());
+
+        q.update("err");
+        let first = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        let counted = q.census_for_result(&term, &first).unwrap();
+        assert_eq!(counted.total, 3);
+        assert_eq!(counted.matches.len(), 3);
+        let next = q.find_for_revision(&mut term, first.hit(), Direction::Right, 1);
+        let counted = q.census_for_result(&term, &next).unwrap();
+        assert_eq!(counted.total, 3);
+        assert_eq!(counted.index, Some((q.census_for_result(&term, &first).unwrap().index.unwrap() + 1) % 3));
+
+        for status in [ResultState::Idle, ResultState::Updated, ResultState::TooLong, ResultState::Unavailable] {
+            assert!(q.census_for_result(&term, &status).is_none());
+        }
     }
 
     #[test]

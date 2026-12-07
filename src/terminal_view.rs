@@ -609,6 +609,7 @@ impl TerminalView {
     pub fn find_text(&mut self, query: &mut Query, nav: Option<FindDirection>, cx: &mut Context<Self>) {
         if let Some(result) = query.without_grid() {
             self.find_result = result;
+            self.find_census = None;
         } else {
             let mut grid = self.session.term.lock().unwrap();
             let revision = grid.content_revision();
@@ -617,8 +618,7 @@ impl TerminalView {
                 nav.unwrap_or(FindDirection::Right), revision,
             );
             self.find_revision = revision;
-            let current = self.find_result.hit().and_then(|hit| hit.validated_range(grid.view_mut())).cloned();
-            self.find_census = query.census(grid.view_mut(), current.as_ref()).map(std::sync::Arc::new);
+            self.find_census = query.census_for_result(grid.view_mut(), &self.find_result).map(std::sync::Arc::new);
         }
         cx.notify();
     }
