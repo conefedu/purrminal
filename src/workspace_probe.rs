@@ -33,8 +33,15 @@ impl Workspace {
             }
             None => (None, false, Vec::new(), None),
         };
+        #[cfg(feature = "settings-ui")]
+        let (hotkey_filter, hotkey_search, hotkey_listed, hotkey_strokes, hotkey_refused) = sp
+            .map(|s| (s.filter.to_string(), s.search, s.listed, s.strokes, s.rec_error))
+            .unwrap_or_default();
         #[cfg(not(feature = "settings-ui"))]
-        let (settings, recording_hotkey, hotkey_clashes, sp): (_, _, Vec<String>, Option<()>) = (None, false, Vec::new(), None);
+        let (settings, recording_hotkey, hotkey_clashes) = (None, false, Vec::new());
+        #[cfg(not(feature = "settings-ui"))]
+        let (hotkey_filter, hotkey_search, hotkey_listed, hotkey_strokes, hotkey_refused) =
+            (String::new(), String::new(), 0, 0, false);
         let km = crate::actions::editor_keymap(&self.config);
         let b = window.bounds();
         let hotkey_overrides = self
@@ -53,14 +60,14 @@ impl Workspace {
             palette,
             settings,
             recording_hotkey,
-            hotkey_filter: sp.as_ref().map(|s| s.filter.to_string()).unwrap_or_default(),
-            hotkey_search: sp.as_ref().map(|s| s.search.clone()).unwrap_or_default(),
-            hotkey_listed: sp.as_ref().map_or(0, |s| s.listed),
-            hotkey_strokes: sp.as_ref().map_or(0, |s| s.strokes),
+            hotkey_filter,
+            hotkey_search,
+            hotkey_listed,
+            hotkey_strokes,
             restore_session: self.config.appearance.restore_session,
             smooth_scroll: self.config.appearance.smooth_scroll,
             quake_hotkey: self.config.appearance.quake_hotkey.clone().unwrap_or_default(),
-            hotkey_refused: sp.as_ref().is_some_and(|s| s.rec_error),
+            hotkey_refused,
             window_bounds: vec![f32::from(b.origin.x) as i32, f32::from(b.origin.y) as i32, f32::from(b.size.width) as i32, f32::from(b.size.height) as i32],
             hotkey_clashes,
             hotkey_overrides,
