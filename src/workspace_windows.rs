@@ -56,7 +56,7 @@ impl RestoreReceipt {
 
 pub enum Seed<'a> {
     Fresh(Option<Profile>),
-    Adopt(Vec<TabTransfer>),
+    Adopt(AdoptedTabs),
     Restore(WindowState, &'a mut RestoreCounts),
 }
 
@@ -68,6 +68,26 @@ pub struct TabTransfer {
     schemes: Vec<(u64, Option<String>)>,
     profiles: Vec<(u64, Profile)>,
     broadcast: bool,
+}
+
+#[derive(Default)]
+pub struct AdoptedTabs {
+    tabs: Vec<TabTransfer>,
+    active_tab: Option<u64>,
+}
+
+impl AdoptedTabs {
+    fn single(tab: TabTransfer) -> Self {
+        Self { tabs: vec![tab], active_tab: None }
+    }
+}
+
+/// Restore selection by identity after pinning and adoption establish order.
+/// A missing ID leaves the selection made by normal adoption in place.
+fn select_adopted_tab(tabs: &mut TabModel<Tab>, active_tab: Option<u64>) {
+    if let Some(index) = active_tab.and_then(|id| tabs.position(|tab| tab.id == id)) {
+        tabs.select(index);
+    }
 }
 
 #[derive(Clone)]
@@ -82,7 +102,7 @@ pub struct Hub {
     windows: Vec<(WindowHandle<Workspace>, Flavor)>,
     quake: Option<WindowHandle<Workspace>>,
     /// Tabs of the hidden dropdown; they keep running while it is closed.
-    quake_stash: Vec<TabTransfer>,
+    quake_stash: AdoptedTabs,
     args: Option<OpenArgs>,
     save_pending: bool,
     /// None means restore was disabled at startup. Inspect before a later
@@ -213,12 +233,12 @@ pub fn move_tab(cx: &mut App, from: WindowHandle<Workspace>, tab_id: u64, to: Ta
             if ok.is_err()
                 && let Some(t) = transfer
             {
-                open_window(cx, args, Seed::Adopt(vec![t]), Flavor::Normal, None);
+                open_window(cx, args, Seed::Adopt(AdoptedTabs::single(t)), Flavor::Normal, None);
             }
         }
         Target::NewWindow(origin) => {
             let bounds = origin.map(|o| WindowBounds::Windowed(Bounds::new(o, size)));
-            open_window(cx, args, Seed::Adopt(vec![transfer]), Flavor::Normal, bounds);
+            open_window(cx, args, Seed::Adopt(AdoptedTabs::single(transfer)), Flavor::Normal, bounds);
         }
     }
     if empty {
@@ -460,10 +480,11 @@ impl Workspace {
                 let profile = profile.unwrap_or_else(|| self.config.default_profile());
                 self.new_tab(profile, window, cx);
             }
-            Seed::Adopt(tabs) => {
+            Seed::Adopt(AdoptedTabs { tabs, active_tab }) => {
                 for t in tabs {
                     self.adopt_tab(t, window, cx);
                 }
+                select_adopted_tab(&mut self.tabs, active_tab);
             }
             Seed::Restore(state, counts) => {
                 *counts = self.restore_window(state, window, cx);
@@ -794,6 +815,7 @@ impl Workspace {
             window.minimize_window();
             return;
         }
+        let active_tab = self.tabs.active().map(|tab| tab.id);
         let mut stash = Vec::new();
         while !self.tabs.is_empty() {
             if let Some(t) = self.take_tab(0, window, cx) {
@@ -801,7 +823,7 @@ impl Workspace {
             }
         }
         let hub = cx.default_global::<Hub>();
-        hub.quake_stash = stash;
+        hub.quake_stash = AdoptedTabs { tabs: stash, active_tab };
         hub.quake = None;
         window.remove_window();
     }
@@ -817,6 +839,55 @@ impl Workspace {
         }
         let h = f32::from(window.bounds().size.height);
         Some(-(1. - ease_out_cubic(v)) * h)
+    }
+}
+
+#[cfg(test)]
+mod adopted_tab_selection_tests {
+    use super::*;
+
+    fn tab(id: u64, pane: u64) -> Tab {
+        Tab { id, panes: PaneTree::Leaf(pane), focused: pane, maximized: false, name: None }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reselection_preserves_the_live_focused_pane_after_pin_reordering() {
+        let mut tabs = TabModel::new();
+        let mut first = tab(21, 31);
+        first.panes = PaneTree::Split {
+            id: 32, axis: Axis::Horizontal, ratio: 0.5,
+            first: Box::new(PaneTree::Leaf(31)),
+            second: Box::new(PaneTree::Leaf(32)),
+        };
+        first.focused = 32;
+        tabs.open(first);
+        let second = tabs.open(tab(22, 33));
+        tabs.open(tab(23, 34));
+        tabs.set_pinned(second, true);
+        assert_eq!(tabs.active().map(|tab| tab.id), Some(23));
+
+        select_adopted_tab(&mut tabs, Some(21));
+
+        assert_eq!(tabs.active_index(), Some(1));
+        assert_eq!(tabs.active().map(|tab| (tab.id, tab.focused)), Some((21, 32)));
+        assert_eq!(tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [22, 21, 23]);
+        assert!(tabs.is_pinned(0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn missing_or_unset_selection_keeps_the_adoption_default() {
+        let mut tabs = TabModel::new();
+        tabs.open(tab(21, 31));
+        tabs.open(tab(22, 32));
+
+        select_adopted_tab(&mut tabs, Some(93));
+        assert_eq!(tabs.active().map(|tab| tab.id), Some(22));
+        select_adopted_tab(&mut tabs, None);
+        assert_eq!(tabs.active().map(|tab| tab.id), Some(22));
+
+        let mut empty = TabModel::new();
+        select_adopted_tab(&mut empty, Some(21));
+        assert_eq!(empty.active_index(), None);
     }
 }
 
