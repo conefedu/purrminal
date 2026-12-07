@@ -1652,7 +1652,37 @@ impl Workspace {
             return;
         }
         let Some(stroke) = stroke else { return };
-        match self.matcher.push(stroke) {
+        let allowed_in_settings = |action| matches!(action,
+            Action::Settings | Action::ProfileSelector | Action::CommandPalette);
+        #[cfg(feature = "settings-ui")]
+        let problems_view = if !m.modified()
+            && matches!(key.as_str(), "home" | "end" | "pageup" | "pagedown")
+        {
+            self.settings.as_ref().filter(|view| view.read(cx).problems_open()).cloned()
+        } else {
+            None
+        };
+        #[cfg(feature = "settings-ui")]
+        if ev.is_held && problems_view.is_some() {
+            cx.stop_propagation();
+            self.overlay_transition_keys.insert(key);
+            return;
+        }
+        let matched = self.matcher.push(stroke);
+        #[cfg(feature = "settings-ui")]
+        if let Some(view) = problems_view
+            && !matches!(&matched, MatchResult::Action(id)
+                if Action::from_id(id).is_some_and(allowed_in_settings))
+        {
+            cx.stop_propagation();
+            // Keep an intercepted bare prefix pending without moving the page.
+            if !matches!(matched, MatchResult::Pending) {
+                view.update(cx, |editor, cx| editor.scroll_problems(&key, cx));
+            }
+            self.overlay_transition_keys.insert(key);
+            return;
+        }
+        match matched {
             MatchResult::Action(id) => match Action::from_id(&id) {
                 Some(action) => {
                     cx.stop_propagation();
@@ -1660,7 +1690,7 @@ impl Workspace {
                         | Action::Workbench | Action::CommandPalette | Action::RenameTab);
                     // Settings holds focus while the PTY is hidden. Do not
                     // activate terminal shortcuts in a pane the user cannot see.
-                    if (!settings_open || matches!(action, Action::Settings | Action::ProfileSelector | Action::CommandPalette))
+                    if (!settings_open || allowed_in_settings(action))
                         && (!toggles_overlay || !ev.is_held)
                     {
                         if toggles_overlay {

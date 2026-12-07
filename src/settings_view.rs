@@ -102,6 +102,7 @@ pub struct SettingsView {
     save_state: Rc<Cell<SaveIndicator>>,
     status: Option<String>,
     scheme_scroll: ScrollHandle,
+    problems_scroll: ScrollHandle,
     preview: Option<ImportPreview>,
     preview_error: Option<PreviewError>,
     preview_activity: Option<PreviewActivity>,
@@ -217,6 +218,7 @@ impl SettingsView {
             save_state,
             status: None,
             scheme_scroll: ScrollHandle::new(),
+            problems_scroll: ScrollHandle::new(),
             preview: None,
             preview_error: None,
             preview_activity: None,
@@ -470,6 +472,9 @@ impl SettingsView {
         if self.local_draft.is_some() { return; }
         if self.section == Section::Profiles && s != Section::Profiles {
             self.clear_preview(cx);
+        }
+        if s == Section::Problems && self.section != Section::Problems {
+            self.problems_scroll = ScrollHandle::new();
         }
         self.section = s;
         self.recording = None;
@@ -1581,9 +1586,31 @@ impl SettingsView {
                 .child(self.tr("Only local shells come back, with their folders; no secrets are saved.")))
     }
 
+    pub(crate) fn problems_open(&self) -> bool {
+        self.section == Section::Problems
+    }
+
+    pub(crate) fn scroll_problems(&self, key: &str, cx: &mut Context<Self>) {
+        let mut offset = self.problems_scroll.offset();
+        let lowest = -self.problems_scroll.max_offset().height;
+        let page = (self.problems_scroll.bounds().size.height - px(24.)).max(px(24.));
+        let y = match key {
+            "home" => px(0.),
+            "end" => lowest,
+            "pageup" => (offset.y + page).clamp(lowest, px(0.)),
+            "pagedown" => (offset.y - page).clamp(lowest, px(0.)),
+            _ => return,
+        };
+        if offset.y != y {
+            offset.y = y;
+            self.problems_scroll.set_offset(offset);
+            cx.notify();
+        }
+    }
+
     fn problems(&self) -> Stateful<Div> {
         let mut list = div().id("problems-list").flex().flex_col().flex_1().min_h_0()
-            .min_w_0().overflow_y_scroll().gap_1();
+            .min_w_0().overflow_y_scroll().track_scroll(&self.problems_scroll).gap_1();
         let issues = self.issues();
         if issues.is_empty() {
             return list.child(div().text_color(rgb(DIM()))
