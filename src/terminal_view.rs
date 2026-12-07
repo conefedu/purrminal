@@ -617,12 +617,13 @@ impl TerminalView {
         } else {
             let mut grid = self.session.term.lock().unwrap();
             let stamp = grid.find_stamp();
-            self.find_result = query.find_for_stamp(
+            let (result, census) = query.find_and_census_for_stamp(
                 grid.view_mut(), nav.and_then(|_| self.find_result.hit()),
                 nav.unwrap_or(FindDirection::Right), stamp,
             );
+            self.find_result = result;
             self.find_revision = stamp.revision;
-            self.find_census = query.census_for_result(grid.view_mut(), &self.find_result).map(std::sync::Arc::new);
+            self.find_census = census.map(std::sync::Arc::new);
         }
         cx.notify();
     }

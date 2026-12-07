@@ -314,11 +314,16 @@ pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&M
 }
 
 impl Query {
-    /// The counter and highlight layer are only shown for a match. Avoid a
-    /// full scrollback scan after a miss, including a cached miss.
-    pub fn census_for_result<T>(&mut self, term: &Term<T>, result: &ResultState) -> Option<Census> {
-        let hit = result.hit()?;
-        self.census(term, hit.validated_range(term))
+    /// Navigate and compute the counter/highlights in a single grid borrow.
+    /// A positive result has just passed span validation in `search_visible`.
+    /// Only viewport changes intervene before the hit is captured. Reuse that
+    /// exact span here, never a hit retained across a grid mutation or paint.
+    pub fn find_and_census_for_stamp<T: EventListener>(
+        &mut self, term: &mut Term<T>, previous: Option<&Hit>, direction: Direction, stamp: ContentStamp,
+    ) -> (ResultState, Option<Census>) {
+        let result = self.find_for_stamp(term, previous, direction, stamp);
+        let census = result.hit().and_then(|hit| self.census(term, Some(&hit.span)));
+        (result, census)
     }
 
     fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
@@ -374,27 +379,31 @@ mod census_tests {
         let mut term = term_with("err one\r\nok\r\nERR two err\r\n", 20, 6);
         let mut q = Query::default();
         let stamp = GridId::fresh().at(1);
-        q.update("missing");
-        let miss = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
-        assert!(matches!(miss, ResultState::NoMatch));
-        assert!(q.census_for_result(&term, &miss).is_none());
-        let cached_miss = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
-        assert!(matches!(cached_miss, ResultState::NoMatch));
-        assert!(q.census_for_result(&term, &cached_miss).is_none());
+        for (text, label) in [
+            ("", "Type to search"),
+            ("\n", "Limit: 256 bytes"),
+            ("missing", "No matches"),
+            ("missing", "No matches"),
+        ] {
+            q.update(text);
+            let (result, counted) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
+            assert_eq!(result.label(), label);
+            assert!(counted.is_none());
+        }
 
         q.update("err");
-        let first = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
-        let counted = q.census_for_result(&term, &first).unwrap();
+        let (first, counted) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
+        let counted = counted.unwrap();
         assert_eq!(counted.total, 3);
         assert_eq!(counted.matches.len(), 3);
-        let next = q.find_for_stamp(&mut term, first.hit(), Direction::Right, stamp);
-        let counted = q.census_for_result(&term, &next).unwrap();
-        assert_eq!(counted.total, 3);
-        assert_eq!(counted.index, Some((q.census_for_result(&term, &first).unwrap().index.unwrap() + 1) % 3));
+        let first_index = counted.index.unwrap();
 
-        for status in [ResultState::Idle, ResultState::Updated, ResultState::TooLong, ResultState::Unavailable] {
-            assert!(q.census_for_result(&term, &status).is_none());
-        }
+        let (next, counted) = q.find_and_census_for_stamp(&mut term, first.hit(), Direction::Right, stamp);
+        let counted = counted.unwrap();
+        assert_eq!(counted.total, 3);
+        assert_eq!(counted.index, Some((first_index + 1) % 3));
+        assert_eq!(counted.matches[counted.index.unwrap()], next.hit().unwrap().span);
+        assert_eq!(next.hit().unwrap().validated_range(&term), Some(&counted.matches[counted.index.unwrap()]));
     }
 
     #[test]
