@@ -2929,7 +2929,7 @@ impl Render for Workspace {
         let content = if self.paste_confirmation.is_some() {
             self.render_paste_confirmation(cx).into_any_element()
         } else if let Some(preview) = &self.picker_preview {
-            self.render_profile_preview(preview, cx).into_any_element()
+            self.render_profile_preview(preview, picker_available, cx).into_any_element()
         } else if let Some(picker) = &self.profile_picker {
             self.render_profile_picker(picker, picker_wide, picker_available, duplicate_default, cx).into_any_element()
         } else {

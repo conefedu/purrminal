@@ -249,8 +249,13 @@ impl Workspace {
         )
     }
 
-    pub(super) fn render_profile_preview(&self, preview: &PickerPreview, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_profile_preview(
+        &self, preview: &PickerPreview, available: Size<Pixels>, cx: &mut Context<Self>,
+    ) -> Div {
         let generation = preview.generation;
+        // On a very short window the fixed chrome can leave the plan with
+        // no scroll aperture, particularly underneath a wrapping warning.
+        let compact = available.height < px(340.);
         let content = match self.preview_placement(&preview.origin) {
             Ok(placement) => match &preview.plan {
                 Ok(plan) => render_plan(plan, placement, self.locale()),
@@ -259,14 +264,18 @@ impl Workspace {
             Err(error) => warning(self.tr(error.message())),
         };
         div().track_focus(&self.preview_focus).size_full().p_4().flex().justify_center().items_start()
+            .when(compact, |d| d.p_2())
             .child(div().w_full().max_w(px(620.)).max_h_full().overflow_hidden().flex().flex_col()
                 .rounded_lg().border_1().border_color(rgb(vector::LINE())).bg(rgb(vector::BAR()))
                 .child(div().flex().flex_wrap().items_center().gap_2().px_4().py_3().flex_shrink_0()
+                    .when(compact, |d| d.flex_nowrap().px_2().py_1())
                     .border_b_1().border_color(rgb(vector::LINE()))
-                    .child(div().flex_1().min_w_0().text_xl().child(self.tr("Connection plan")))
+                    .child(div().flex_1().min_w_0().text_xl()
+                        .when(compact, |d| d.text_sm().truncate()).child(self.tr("Connection plan")))
                     .child(div().id("profile-preview-back").px_3().py_1().rounded_md().cursor_pointer()
+                        .when(compact, |d| d.flex_shrink_0().px_2().text_xs())
                         .bg(rgb(vector::ACTIVE())).hover(|d| d.bg(rgb(vector::TAG_ACTIVE())))
-                        .child(self.tr("Back to profiles"))
+                        .child(self.tr(if compact { "Esc Back" } else { "Back to profiles" }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if this.picker_preview.as_ref().is_some_and(|review| review.generation == generation) {
@@ -274,11 +283,17 @@ impl Workspace {
                             }
                         }))))
                 .child(div().flex_shrink_0().px_4().py_2().text_sm().text_color(rgb(vector::ACCENT()))
-                    .child(self.tr("Offline preview · Viewing does not connect")))
+                    .when(compact, |d| d.px_2().py_1().text_xs())
+                    .child(self.tr(if compact {
+                        "Offline preview · No connection"
+                    } else {
+                        "Offline preview · Viewing does not connect"
+                    })))
                 .child(div().id("profile-preview-details").w_full().flex_1().min_h_0().overflow_y_scroll()
-                    .track_scroll(&self.preview_scroll).px_4().pb_3().child(content))
-                .child(div().flex_shrink_0().px_4().py_2().border_t_1().border_color(rgb(vector::LINE()))
-                    .text_xs().text_color(rgb(vector::DIM())).child(self.tr("Esc Back     PgUp / PgDn Scroll"))))
+                    .track_scroll(&self.preview_scroll).px_4().pb_3()
+                    .when(compact, |d| d.px_2().pb_2()).child(content))
+                .when(!compact, |d| d.child(div().flex_shrink_0().px_4().py_2().border_t_1().border_color(rgb(vector::LINE()))
+                    .text_xs().text_color(rgb(vector::DIM())).child(self.tr("Esc Back     PgUp / PgDn Scroll")))))
     }
 }
 
