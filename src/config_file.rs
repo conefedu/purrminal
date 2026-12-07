@@ -6,7 +6,7 @@ use purrminal_config::{Config, ConfigError};
 pub(crate) enum ConfigFile {
     Writable {
         path: PathBuf,
-        snapshot: Rc<RefCell<Option<String>>>,
+        snapshot: Rc<RefCell<Option<Rc<String>>>>,
     },
     LoadFailed(LoadBlocker),
     Unavailable,
@@ -64,7 +64,7 @@ impl ConfigFile {
                 config,
                 Self::Writable {
                     path,
-                    snapshot: Rc::new(RefCell::new(snapshot)),
+                    snapshot: Rc::new(RefCell::new(snapshot.map(Rc::new))),
                 },
             ),
             Err(error) => {
@@ -78,6 +78,19 @@ impl ConfigFile {
                 log::warn!("Settings could not be loaded: {reason:?}");
                 (Config::default(), Self::LoadFailed(reason))
             }
+        }
+    }
+
+    /// A newly created Workspace receives its own editable Config value.
+    /// Give it an independent save baseline, sharing only the immutable bytes
+    /// initially. Settings and RemoteHub within one workspace still share it.
+    pub(crate) fn fork_workspace(&self) -> Self {
+        match self {
+            Self::Writable { path, snapshot } => Self::Writable {
+                path: path.clone(),
+                snapshot: Rc::new(RefCell::new(snapshot.borrow().clone())),
+            },
+            other => other.clone(),
         }
     }
 
@@ -95,9 +108,9 @@ impl ConfigFile {
         };
         let mut snapshot = snapshot.borrow_mut();
         let saved = config
-            .save_if_unchanged(path, snapshot.as_deref())
+            .save_if_unchanged(path, snapshot.as_ref().map(|bytes| bytes.as_str()))
             .map_err(SaveFailure::from)?;
-        *snapshot = Some(saved);
+        *snapshot = Some(Rc::new(saved));
         Ok(path.clone())
     }
 }
@@ -223,6 +236,39 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), latest);
         assert_eq!(Config::load(&path).unwrap().appearance.font_size, first.appearance.font_size);
         assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn sibling_workspace_keeps_the_baseline_of_its_own_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"version = 1\n[appearance]\nlanguage = 'en'\n").unwrap();
+        let (mut a, loaded) = ConfigFile::load(Some(path.clone()));
+        let mut b = a.clone();
+        let file_a = loaded.fork_workspace();
+        let file_b = loaded.fork_workspace();
+        let b_open_before = file_b.clone();
+
+        a.appearance.language = Some("zh-CN".into());
+        file_a.clone().save(&a).unwrap();
+        let before = fs::read(&path).unwrap();
+        edit_font(&mut b);
+        for view in [b_open_before, file_b.clone()] {
+            assert_eq!(view.save(&b), Err(SaveFailure::Changed));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        // A reopened view can save again. A child created from A receives
+        // that same starting point but cannot advance A's baseline.
+        edit_font(&mut a);
+        file_a.clone().save(&a).unwrap();
+        let new_child = file_a.fork_workspace();
+        let mut child_cfg = a.clone();
+        edit_font(&mut child_cfg);
+        new_child.save(&child_cfg).unwrap();
+        assert_eq!(file_a.save(&a), Err(SaveFailure::Changed));
+        let persisted = Config::load(&path).unwrap();
+        assert_eq!(persisted.appearance.language.as_deref(), Some("zh-CN"));
+        assert_eq!(persisted.appearance.font_size, child_cfg.appearance.font_size);
     }
 
     #[test]

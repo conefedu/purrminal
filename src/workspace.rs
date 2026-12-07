@@ -204,6 +204,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let config_file = config_file.fork_workspace();
         let window_activation = cx.observe_window_activation(window, |ws, window, cx| {
             ws.bell_context_since = Instant::now();
             if !window.is_window_active() {
