@@ -15,7 +15,7 @@ mod view;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -128,8 +128,8 @@ pub struct RemoteHub {
     file: ConfigFile,
     vault: SharedVault,
     pub catalog: Catalog,
-    pub recents: Recents,
-    recents_path: Option<PathBuf>,
+    pub recents: Rc<Recents>,
+    history: RecentHistory,
     pub focus: FocusHandle,
     pub open: bool,
     pub mode: Mode,
@@ -156,6 +156,101 @@ pub struct RemoteHub {
     last_traffic: HashMap<u64, (u64, u64)>,
 }
 
+/// One mutable authority for each on-disk Remote Hub history in this app.
+#[derive(Default)]
+struct RecentHistories(HashMap<PathBuf, RecentHistory>);
+
+impl Global for RecentHistories {}
+
+impl RecentHistories {
+    fn for_path(&mut self, path: Option<&Path>) -> RecentHistory {
+        let Some(path) = path else { return RecentHistory::new(None) };
+        self.0.entry(path.to_path_buf())
+            .or_insert_with(|| RecentHistory::new(Some(path)))
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+struct RecentHistory {
+    path: Option<PathBuf>,
+    current: Rc<RefCell<Rc<Recents>>>,
+}
+
+impl RecentHistory {
+    fn new(path: Option<&Path>) -> Self {
+        Self {
+            path: path.map(Path::to_path_buf),
+            current: Rc::new(RefCell::new(Rc::new(path.map(Recents::load).unwrap_or_default()))),
+        }
+    }
+
+    fn snapshot(&self) -> Rc<Recents> {
+        self.current.borrow().clone()
+    }
+
+    fn edit(&self, persist: bool, edit: impl FnOnce(&mut Recents)) {
+        let mut current = self.current.borrow_mut();
+        edit(Rc::make_mut(&mut current));
+        if persist && let Some(path) = &self.path && let Err(e) = current.save(path) {
+            log::warn!("recents: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_history_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn sibling_connections_accumulate_without_reordering_a_held_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.toml");
+        let mut store = RecentHistories::default();
+        let left = store.for_path(Some(&path));
+        let right = store.for_path(Some(&path));
+        let empty = right.snapshot();
+
+        left.edit(true, |r| r.record("serial:a", 100, Outcome::Connected, None));
+        let visible = right.snapshot();
+        assert_eq!(visible.most_recent(4), ["serial:a"]);
+        right.edit(true, |r| r.record("serial:b", 101, Outcome::Connected, None));
+        left.edit(true, |r| r.record("serial:a", 102, Outcome::Connected, None));
+
+        assert!(empty.profiles.is_empty());
+        assert_eq!(visible.most_recent(4), ["serial:a"]);
+        assert_eq!(visible.get("serial:a").unwrap().count, 1);
+        let final_history = Recents::load(&path);
+        assert_eq!(final_history.most_recent(4), ["serial:a", "serial:b"]);
+        assert_eq!(final_history.get("serial:a").unwrap().count, 2);
+        assert_eq!(final_history.get("serial:b").unwrap().count, 1);
+        assert_eq!(left.snapshot(), right.snapshot());
+        assert_eq!(left.snapshot().as_ref(), &final_history);
+    }
+
+    #[::core::prelude::v1::test]
+    fn transient_edits_do_not_save_and_unrelated_paths_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("recents.toml");
+        let second_path = dir.path().join("other").join("recents.toml");
+        let mut store = RecentHistories::default();
+        let first = store.for_path(Some(&first_path));
+        let sibling = store.for_path(Some(&first_path));
+        let other = store.for_path(Some(&second_path));
+        let memory = store.for_path(None);
+        let separate_memory = store.for_path(None);
+        first.edit(false, |r| r.record_quick("synthetic.invalid"));
+        memory.edit(true, |r| r.record("local:memory", 1, Outcome::Connected, None));
+        assert!(!first_path.exists() && !second_path.exists());
+        assert_eq!(sibling.snapshot().quick, ["synthetic.invalid"]);
+        assert!(other.snapshot().quick.is_empty());
+        assert!(separate_memory.snapshot().profiles.is_empty());
+        sibling.edit(true, |r| r.record("serial:good", 1, Outcome::Connected, None));
+        assert_eq!(Recents::load(&first_path).quick, ["synthetic.invalid"]);
+        assert!(!second_path.exists());
+    }
+}
+
 const TICK: Duration = Duration::from_millis(120);
 
 impl RemoteHub {
@@ -165,7 +260,8 @@ impl RemoteHub {
             ConfigFile::Writable { path, .. } => Some(path.with_file_name("recents.toml")),
             _ => None,
         };
-        let recents = recents_path.as_deref().map(Recents::load).unwrap_or_default();
+        let history = cx.default_global::<RecentHistories>().for_path(recents_path.as_deref());
+        let recents = history.snapshot();
         let ticker = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
             cx.background_executor().timer(TICK).await;
             if this.update(cx, |hub, cx| hub.tick(cx)).is_err() {
@@ -178,7 +274,7 @@ impl RemoteHub {
             file,
             vault,
             recents,
-            recents_path,
+            history,
             focus: cx.focus_handle(),
             open: false,
             mode: Mode::Browse,
@@ -220,6 +316,9 @@ impl RemoteHub {
 
     pub fn refresh_rows(&mut self) {
         let keep = self.selected_id();
+        // Publish metadata and row order from the same snapshot. Unrelated
+        // repaints in this window do not move the keyboard target.
+        self.recents = self.history.snapshot();
         self.rows = self.catalog.rows(&self.query.text, &self.recents, &self.collapsed);
         self.selected = keep
             .and_then(|id| self.rows.iter().position(|r| r.profile_id() == Some(id.as_str())))
@@ -381,14 +480,6 @@ impl RemoteHub {
         cx.notify();
     }
 
-    fn save_recents(&self) {
-        if let Some(p) = &self.recents_path {
-            if let Err(e) = self.recents.save(p) {
-                log::warn!("recents: {e}");
-            }
-        }
-    }
-
     fn flash(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
@@ -438,7 +529,7 @@ impl RemoteHub {
         match purrminal_remote::parse_quick(&self.quick.text) {
             Ok(target) => {
                 self.quick_error = None;
-                self.recents.record_quick(&self.quick.text);
+                self.history.edit(false, |recent| recent.record_quick(&self.quick.text));
                 let profile = target.to_profile(&purrminal_remote::quick::local_user());
                 self.connect(profile, window, cx);
             }
@@ -458,8 +549,7 @@ impl RemoteHub {
     /// SSH goes through the connect card; serial and telnet open directly.
     pub fn connect(&mut self, profile: Profile, _window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(profile.kind, ProfileKind::Ssh(_)) {
-            self.recents.record(&profile.id, unix_now(), Outcome::Connected, None);
-            self.save_recents();
+            self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, None));
             self.hide(cx);
             let split = self.pending_split.take();
             cx.emit(RemoteEvent::Open { profile, link: Rc::default(), split });
@@ -558,6 +648,7 @@ impl RemoteHub {
         }
         self.mode = Mode::Browse;
         self.pending_split = None;
+        self.refresh_rows();
         if routed {
             self.hide(cx);
         }
@@ -589,8 +680,7 @@ impl RemoteHub {
             _ => profile.name.clone(),
         };
         let link = PreparedLink { parts: session.into_session_parts(), description };
-        self.recents.record(&profile.id, unix_now(), Outcome::Connected, Some(latency));
-        self.save_recents();
+        self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, Some(latency)));
         self.pending_bind = Some((profile.clone(), control, secrets));
         self.open = false;
         self.mode = Mode::Browse;
@@ -699,7 +789,9 @@ impl RemoteHub {
                     Msg::Done(Err(e)) => {
                         card.attempt = None;
                         let fe = classify(&e);
-                        self.recents.record(&card.profile.id, unix_now(), Outcome::Failed(fe.title.clone()), None);
+                        self.history.edit(false, |recent| {
+                            recent.record(&card.profile.id, unix_now(), Outcome::Failed(fe.title.clone()), None);
+                        });
                         card.flow.handle(FlowEvent::Failed(fe));
                     }
                 }
