@@ -119,7 +119,9 @@ fn slow_send_and_device_disappearing() {
     let s = SerialSession::open(cfg).unwrap();
     let mut dev = device(&pair.b);
     let t = Instant::now();
-    s.writer().write_all(b"0123456789").unwrap();
+    let mut writer = s.writer();
+    writer.write_all(b"0123456789").unwrap();
+    writer.flush().unwrap(); // waits for delivery; write itself only admits
     assert!(
         t.elapsed() >= Duration::from_millis(18),
         "slow send paces bytes"

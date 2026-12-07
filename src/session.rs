@@ -39,7 +39,7 @@ pub type Connector = Box<dyn FnOnce() -> Result<SessionParts, String> + Send>;
 /// What a tab connects to.
 pub enum Target {
     Local(LaunchSpec),
-    Remote { description: String, connect: Connector },
+    Remote { description: String, connect: Connector, pending_input_limit: Option<usize> },
 }
 
 impl Target {
@@ -61,6 +61,7 @@ impl Target {
                 let (config, id, vault) = (config.clone(), profile.id.clone(), vault.clone());
                 let options = o.clone();
                 Ok(Target::Remote {
+                    pending_input_limit: None,
                     description,
                     connect: Box::new(move || {
                         let password = |p: &Profile| -> Option<String> {
@@ -88,6 +89,7 @@ impl Target {
                 let o = o.clone();
                 Ok(Target::Remote {
                     description: format!("serial {}", o.port),
+                    pending_input_limit: Some(purrminal_serial::SERIAL_INPUT_BYTES),
                     connect: Box::new(move || {
                         let cfg = purrminal_serial::SerialConfig::from_profile(&o).map_err(|e| e.to_string())?;
                         Ok(purrminal_serial::SerialSession::open(cfg).map_err(|e| e.to_string())?.into_parts())
@@ -98,6 +100,7 @@ impl Target {
                 let o = o.clone();
                 Ok(Target::Remote {
                     description: format!("telnet {}:{}", o.host, o.port),
+                    pending_input_limit: None,
                     connect: Box::new(move || {
                         let cfg = purrminal_telnet::TelnetConfig::from_profile(&o);
                         Ok(purrminal_telnet::TelnetSession::connect(cfg).map_err(|e| e.to_string())?.into_parts())
@@ -160,7 +163,7 @@ pub enum SessionEvent {
     /// A write explicitly addressed to the system clipboard.
     ClipboardStore(String),
     Bell(std::time::Instant),
-    /// A local input transport failed after admission; delivery may be partial.
+    /// An input transport failed after admission; delivery may be partial.
     InputFailed,
     RemoteStart(RemoteStart),
     Exited,
@@ -242,10 +245,42 @@ impl VersionedTerm {
 
 pub type SharedTerm = Arc<Mutex<VersionedTerm>>;
 
+// Keep the write contract in the same slot as its matching handle. Separate
+// lookups during connection publication could otherwise flush a queued writer
+// on the UI thread. Before publication, a known limit bounds paste encoding.
+#[derive(Default)]
+struct WriterSlot {
+    writer: Option<Box<dyn Write + Send>>,
+    input_limit: Option<usize>,
+}
+
+impl WriterSlot {
+    fn submit(&mut self, bytes: &[u8]) -> InputAdmission {
+        let Some(writer) = self.writer.as_mut() else { return InputAdmission::Closed; };
+        if self.input_limit.is_some() {
+            // In packet mode write accepts the whole packet or refuses it.
+            // Explicit flush is a delivery barrier and must not run on the UI.
+            return match writer.write(bytes) {
+                Ok(n) if n == bytes.len() => InputAdmission::Accepted,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => InputAdmission::Full,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => InputAdmission::TooLarge,
+                _ => InputAdmission::Closed,
+            };
+        }
+        match writer.write_all(bytes).and_then(|_| writer.flush()) {
+            Ok(()) => InputAdmission::Accepted,
+            Err(e) => {
+                log::warn!("pty write failed: {e}");
+                InputAdmission::Closed
+            }
+        }
+    }
+}
+
 pub struct Session {
     pub term: SharedTerm,
     pub events: flume::Receiver<SessionEvent>,
-    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    writer: Arc<Mutex<WriterSlot>>,
     resizer: Arc<Mutex<Option<Resizer>>>,
     owner: Owner,
     size: Arc<Mutex<GridSize>>,
@@ -257,7 +292,7 @@ pub struct Session {
 pub(crate) use crate::pty_admission::InputAdmission;
 
 #[cfg(not(target_os = "linux"))]
-#[allow(dead_code)] // Queue errors are supported only by the Linux local backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputAdmission { Accepted, Full, TooLarge, Closed }
 
 #[cfg(target_os = "linux")]
@@ -499,7 +534,7 @@ impl Session {
         Ok(Self {
             term,
             events: rx,
-            writer: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(WriterSlot::default())),
             resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
             owner: Owner::LinuxChild(owner),
             size: Arc::new(Mutex::new(size)),
@@ -529,7 +564,7 @@ impl Session {
         Ok(Session {
             term,
             events: rx,
-            writer: Arc::new(Mutex::new(Some(writer))),
+            writer: Arc::new(Mutex::new(WriterSlot { writer: Some(writer), input_limit: None })),
             resizer: Arc::new(Mutex::new(Some(Resizer::Pty(pty.master)))),
             child_pid: child.process_id(),
             owner: Owner::Child(child),
@@ -540,7 +575,8 @@ impl Session {
     pub fn spawn_target_owned(target: Target, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
         match target {
             Target::Local(spec) => Self::spawn(&spec, size, options),
-            Target::Remote { description, connect } => Ok(Self::spawn_remote(description, connect, size, options)),
+            Target::Remote { description, connect, pending_input_limit } =>
+                Ok(Self::spawn_remote_with_limit(description, connect, size, options, pending_input_limit)),
         }
     }
 
@@ -548,8 +584,14 @@ impl Session {
     /// background thread; until connected, input is dropped and progress / errors are
     /// printed into the terminal.
     pub fn spawn_remote(description: String, connect: Connector, size: GridSize, options: TermConfig) -> Self {
+        Self::spawn_remote_with_limit(description, connect, size, options, None)
+    }
+
+    fn spawn_remote_with_limit(description: String, connect: Connector, size: GridSize, options: TermConfig,
+        pending_input_limit: Option<usize>,
+    ) -> Self {
         let (term, tx, rx) = new_term(size, options);
-        let writer: Arc<Mutex<Option<Box<dyn Write + Send>>>> = Arc::new(Mutex::new(None));
+        let writer = Arc::new(Mutex::new(WriterSlot { writer: None, input_limit: pending_input_limit }));
         let resizer = Arc::new(Mutex::new(Some(Resizer::Connecting)));
         let shared_size = Arc::new(Mutex::new(size));
         let (t, w, r, sz) = (term.clone(), writer.clone(), resizer.clone(), shared_size.clone());
@@ -572,7 +614,9 @@ impl Session {
                         }
                         let size = *sz.lock().unwrap();
                         if applied_size == Some(size) {
-                            *w.lock().unwrap() = Some(parts.writer);
+                            *w.lock().unwrap() = WriterSlot {
+                                writer: Some(parts.writer), input_limit: parts.control.input_limit(),
+                            };
                             *state = Some(Resizer::Remote(parts.control.clone()));
                             break;
                         }
@@ -586,6 +630,11 @@ impl Session {
                     // and controller and released its publication lock.
                     let _ = tx.send(SessionEvent::RemoteStart(RemoteStart::Connected));
                     pump(parts.reader, &t, &mut parser, &tx);
+                    // Reader EOF finalizes this connection's delivery state.
+                    // Publish uncertainty first so a pane is kept for review.
+                    if parts.control.input_failed() {
+                        let _ = tx.send(SessionEvent::InputFailed);
+                    }
                     let status = parts.control.exit_status();
                     log::info!("{description} closed (exit status {status:?})");
                     let _ = tx.send(SessionEvent::Exited);
@@ -608,7 +657,13 @@ impl Session {
     pub(crate) fn max_input_bytes(&self) -> Option<usize> {
         #[cfg(target_os = "linux")]
         if matches!(&self.owner, Owner::LinuxChild(_)) { return Some(LOCAL_INPUT_BYTES); }
-        None
+        self.writer.lock().unwrap().input_limit
+    }
+
+    pub(crate) fn reports_protocol_focus(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(&self.owner, Owner::LinuxChild(_)) { return true; }
+        false
     }
 
     pub(crate) fn write_owned_paste(&mut self, bytes: Vec<u8>) -> InputAdmission {
@@ -624,17 +679,7 @@ impl Session {
         if let Owner::LinuxChild(local) = &self.owner {
             return local.input.try_write(bytes);
         }
-        if let Some(w) = self.writer.lock().unwrap().as_mut() {
-            match w.write_all(bytes).and_then(|_| w.flush()) {
-                Ok(()) => InputAdmission::Accepted,
-                Err(e) => {
-                    log::warn!("pty write failed: {e}");
-                    InputAdmission::Closed
-                }
-            }
-        } else {
-            InputAdmission::Closed
-        }
+        self.writer.lock().unwrap().submit(bytes)
     }
 
     /// Keep the grid after the reader has drained its input, without keeping
@@ -654,7 +699,7 @@ impl Session {
         }
         // Take the controller first, in the same lock order as publication.
         let resizer = self.resizer.lock().unwrap().take();
-        let writer = self.writer.lock().unwrap().take();
+        let writer = self.writer.lock().unwrap().writer.take();
         std::thread::spawn(move || {
             match owner {
                 #[cfg(target_os = "linux")]
@@ -1453,6 +1498,80 @@ mod remote_lifecycle_tests {
     }
 
     #[test]
+    fn packet_admission_never_waits_for_flush_and_reports_refusal_without_retry() {
+        struct Probe(flume::Sender<Vec<u8>>);
+        impl Write for Probe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                match bytes {
+                    b"full" => Err(io::ErrorKind::WouldBlock.into()),
+                    b"large" => Err(io::ErrorKind::InvalidInput.into()),
+                    b"closed" => Err(io::ErrorKind::BrokenPipe.into()),
+                    _ => Ok(bytes.len()),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.send(b"flush".to_vec()).unwrap();
+                Ok(())
+            }
+        }
+
+        let (writes, seen) = flume::unbounded();
+        let mut slot = WriterSlot { writer: Some(Box::new(Probe(writes))), input_limit: Some(1024) };
+        use InputAdmission::{Accepted, Closed, Full, TooLarge};
+        for (packet, expected) in [
+            (&b"\x1b[A"[..], Accepted), (b"full", Full), (b"large", TooLarge), (b"closed", Closed),
+        ] {
+            assert_eq!(slot.submit(packet), expected);
+            assert_eq!(seen.try_recv().unwrap(), packet);
+            assert!(seen.is_empty(), "no retries and no flush on the caller");
+        }
+        slot.input_limit = None;
+        assert_eq!(slot.submit(b"key"), Accepted);
+        assert_eq!(seen.try_recv().unwrap(), b"key");
+        assert_eq!(seen.try_recv().unwrap(), b"flush", "legacy streams still flush");
+    }
+
+    #[test]
+    fn pending_serial_never_replays_and_delivery_failure_precedes_exit() {
+        struct Gate;
+        impl SessionControl for Gate {
+            fn resize(&self, _: u16, _: u16) {}
+            fn close(&self) {}
+            fn is_closed(&self) -> bool { true }
+            fn wait_closed(&self, _: Duration) -> bool { true }
+            fn input_limit(&self) -> Option<usize> { Some(128) }
+            fn input_failed(&self) -> bool { true }
+        }
+
+        let (ready, gate) = flume::bounded(1);
+        let (finish, wait) = flume::bounded(1);
+        let (trace, seen) = flume::unbounded();
+        let connect = Box::new(move || {
+            gate.recv_timeout(WAIT).unwrap();
+            Ok(SessionParts {
+                reader: Box::new(Reader { trace, closed: wait }),
+                writer: Box::new(io::sink()),
+                control: Arc::new(Gate),
+            })
+        });
+        let mut pane = Session::spawn_remote_with_limit(
+            "offline fixture".into(), connect, INITIAL, test_options(1), Some(128),
+        );
+        assert_eq!(pane.max_input_bytes(), Some(128));
+        assert_eq!(pane.write(b"before connection"), InputAdmission::Closed);
+        assert!(!pane.reports_protocol_focus());
+        ready.send(()).unwrap();
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::Wakeup)));
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::RemoteStart(RemoteStart::Connected))));
+        assert_eq!(seen.recv_timeout(WAIT), Ok(Trace::Read));
+        assert_eq!(pane.write(b"packet"), InputAdmission::Accepted);
+        finish.send(()).unwrap();
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::InputFailed)));
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::Exited)));
+    }
+
+    #[test]
     fn dropping_pending_pane_closes_late_transport_without_using_it() {
         let (pane, allow, trace) = pending(None);
         let events = pane.events.clone();
@@ -1494,12 +1613,12 @@ mod remote_lifecycle_tests {
         allow.send(()).unwrap();
         assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
         assert!(pane.events.try_iter().all(|ev| !matches!(ev, SessionEvent::RemoteStart(_))));
-        assert!(pane.writer.lock().unwrap().is_none());
+        assert!(pane.writer.lock().unwrap().writer.is_none());
 
         finish_resize.send(()).unwrap();
         let ev = pane.events.recv_timeout(WAIT).unwrap();
         assert!(matches!(ev, SessionEvent::RemoteStart(RemoteStart::Connected)));
-        assert!(pane.writer.lock().unwrap().is_some());
+        assert!(pane.writer.lock().unwrap().writer.is_some());
         assert!(matches!(pane.resizer.lock().unwrap().as_ref(), Some(Resizer::Remote(_))));
         drop(pane);
     }
@@ -1515,7 +1634,7 @@ mod remote_lifecycle_tests {
         // The term retains a sender, but this connector never installs a
         // writer or sends a fabricated success/exit after reporting failure.
         assert!(pane.events.try_recv().is_err());
-        assert!(pane.writer.lock().unwrap().is_none());
+        assert!(pane.writer.lock().unwrap().writer.is_none());
         assert!(tests::screen_text_pub(&pane.term).contains("fixture refused"));
     }
 
@@ -1554,7 +1673,7 @@ mod remote_lifecycle_tests {
         }).collect();
         assert_eq!(baseline, "Final output");
         session.retire_after_eof();
-        assert!(session.writer.lock().unwrap().is_none());
+        assert!(session.writer.lock().unwrap().writer.is_none());
         assert!(session.resizer.lock().unwrap().is_none());
         session.write(b"ignored");
         session.resize(RESIZED, 8, 16);

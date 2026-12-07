@@ -151,3 +151,54 @@ profiles:
     assert_eq!(fs::read(&source).unwrap(), yaml);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn telnet_inherited_endpoint_and_peer_writer_are_converted_without_opening() {
+    use purrminal_config::{Config, Newlines, ProfileKind, TelnetInputMode};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let yaml = br#"version: 8
+profileDefaults:
+  telnet:
+    options:
+      host: 127.0.0.1
+      port: 16010
+      inputMode: local-echo
+      inputNewlines: cr
+      outputNewlines: lf
+groups:
+  - id: lab
+    name: Offline fixture
+    defaults:
+      telnet:
+        options: { port: 16011 }
+profiles:
+  - { id: grouped, type: telnet, group: lab }
+  - { id: standalone, type: telnet, options: { inputMode: null, inputNewlines: null } }
+"#;
+    fs::write(&source, yaml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path())
+        .args(["source.yaml", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let warnings = std::str::from_utf8(&output.stderr).unwrap();
+    assert_eq!(warnings.matches("options.outputNewlines").count(), 2, "{warnings}");
+    let config = Config::from_toml_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    for (id, port, mode, newlines) in [
+        ("grouped", 16011, TelnetInputMode::LocalEcho, Newlines::Cr),
+        ("standalone", 16010, TelnetInputMode::Normal, Newlines::Keep),
+    ] {
+        let ProfileKind::Telnet(options) = &config.profile(id).unwrap().kind else {
+            panic!("expected a Telnet profile: {id}");
+        };
+        assert_eq!(options.host, "127.0.0.1", "{id}");
+        assert_eq!(options.port, port, "{id}");
+        assert_eq!(options.input_mode, mode, "{id}");
+        assert_eq!(options.output_newlines, newlines, "{id}");
+    }
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

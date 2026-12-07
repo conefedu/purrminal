@@ -8,10 +8,22 @@ use crate::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Display-safe facts about a serial conversion. No device names, option
+/// values, profile names or diagnostic strings are retained here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SerialImportReview {
+    pub send_newlines_fell_back: bool,
+    pub receive_newlines_fell_back: bool,
+    pub unsupported_framing: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportReport {
     pub config: Config,
     pub warnings: Vec<String>,
+    /// Profiles with serial import warnings, keyed by the final imported ID.
+    /// These decorate the existing warnings; they are not additional warnings.
+    pub serial_reviews: BTreeMap<String, SerialImportReview>,
     /// ID of a fallback local profile added by the importer, not present in the source.
     pub fallback_added: Option<String>,
     /// Profile names skipped because their type is not supported.
@@ -156,13 +168,38 @@ fn has_other_ssh_defaults(layer: &Value) -> bool {
     })
 }
 
+// Accept integral YAML numbers (including 9600.0) and decimal integer strings,
+// but never round a fraction or wrap an overflow into a different endpoint.
+fn option_uint(v: &Value) -> Option<u32> {
+    if let Some(s) = v.as_str() {
+        return s.parse().ok();
+    }
+    v.as_f64()
+        .filter(|x| (0.0..=u32::MAX as f64).contains(x) && x.fract() == 0.0)
+        .map(|x| x as u32)
+}
+
+fn option_newlines(v: &Value) -> Option<Newlines> {
+    if v.is_null() {
+        return Some(Newlines::Keep);
+    }
+    match v.as_str()? {
+        "cr" => Some(Newlines::Cr),
+        "lf" => Some(Newlines::Lf),
+        "crlf" => Some(Newlines::Crlf),
+        // Strip and the two distinct implicit transforms are not Keep.
+        _ => None,
+    }
+}
+
 /// Three immutable option maps, ordered profile → direct group → global.
-struct SerialFields<'a> {
+struct ProfileOptionFields<'a> {
     layers: [Option<&'a Value>; 3],
+    provider: &'static str,
     row: usize,
 }
 
-impl<'a> SerialFields<'a> {
+impl<'a> ProfileOptionFields<'a> {
     fn get(&self, field: &str) -> Option<&'a Value> {
         // Do not use get(): an explicit null leaf masks lower layers in Tabby.
         self.layers.iter().flatten().find_map(|map| map.get(field))
@@ -171,7 +208,7 @@ impl<'a> SerialFields<'a> {
     fn warn(&self, importer: &mut Importer, field: &str, message: &str) {
         // Only static field names and source row indices, never option contents.
         importer.warn(format!(
-            "serial profile at source row {}: options.{field} {message}", self.row
+            "{} profile at source row {}: options.{field} {message}", self.provider, self.row
         ));
     }
 
@@ -193,6 +230,7 @@ impl<'a> SerialFields<'a> {
 #[derive(Default)]
 struct Importer {
     warnings: Vec<String>,
+    serial_reviews: BTreeMap<String, SerialImportReview>,
     skipped: Vec<String>,
 }
 
@@ -242,6 +280,7 @@ impl Importer {
         ImportReport {
             config: cfg,
             warnings: self.warnings,
+            serial_reviews: self.serial_reviews,
             fallback_added,
             skipped_profiles: self.skipped,
         }
@@ -547,6 +586,7 @@ impl Importer {
         for (i, p) in seq.iter().enumerate() {
             let ty = s(p, "type").unwrap_or_default();
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
+            let mut serial_review = None;
             let kind = match ty.as_str() {
                 "local" => ProfileKind::Local(self.local(p)),
                 "ssh" => {
@@ -558,9 +598,20 @@ impl Importer {
                     let group = defaults("serial", p.get("group").and_then(Value::as_str));
                     let layers = [Some(p), group, global.and_then(|g| g.get("serial"))]
                         .map(|layer| layer.and_then(|l| l.get("options")));
-                    ProfileKind::Serial(self.serial(SerialFields { layers, row: i + 1 }))
+                    let (options, review) = self.serial(ProfileOptionFields {
+                        layers, provider: "serial", row: i + 1,
+                    });
+                    serial_review = review;
+                    ProfileKind::Serial(options)
                 }
-                "telnet" => ProfileKind::Telnet(self.telnet(p)),
+                "telnet" => {
+                    let group = defaults("telnet", p.get("group").and_then(Value::as_str));
+                    let layers = [Some(p), group, global.and_then(|g| g.get("telnet"))]
+                        .map(|layer| layer.and_then(|l| l.get("options")));
+                    ProfileKind::Telnet(self.telnet(ProfileOptionFields {
+                        layers, provider: "telnet", row: i + 1,
+                    }))
+                }
                 other => {
                     self.warn(format!(
                         "profile {name:?}: type {other:?} is not supported; skipped"
@@ -571,6 +622,9 @@ impl Importer {
             };
             let id = s(p, "id")
                 .unwrap_or_else(|| allocate_import_id(reserved, format!("{ty}:imported:{i}")));
+            if let Some(review) = serial_review {
+                self.serial_reviews.insert(id.clone(), review);
+            }
             let mut prof = Profile::new(&id, &name, kind);
             prof.icon = s(p, "icon");
             prof.color = s(p, "color");
@@ -710,20 +764,12 @@ impl Importer {
         }
     }
 
-    fn serial(&mut self, src: SerialFields<'_>) -> SerialOptions {
+    fn serial(&mut self, src: ProfileOptionFields<'_>) -> (SerialOptions, Option<SerialImportReview>) {
+        let before = self.warnings.len();
+        let mut review = SerialImportReview::default();
         let d = SerialOptions::default();
-        // Accept integral numeric scalars (including YAML 9600.0) and decimal
-        // integer strings, but never truncate a fraction or wrap an overflow.
-        let uint = |v: &Value| {
-            if let Some(s) = v.as_str() {
-                return s.parse::<u32>().ok();
-            }
-            v.as_f64()
-                .filter(|x| (0.0..=u32::MAX as f64).contains(x) && x.fract() == 0.0)
-                .map(|x| x as u32)
-        };
         let baud = src.get("baudrate");
-        let baudrate = baud.and_then(uint).filter(|n| *n > 0);
+        let baudrate = baud.and_then(option_uint).filter(|n| *n > 0);
         if baudrate.is_none() {
             let prompt = baud.is_none_or(|v| {
                 v.is_null() || v.as_bool() == Some(false) || v.as_f64() == Some(0.0) || v.as_str() == Some("")
@@ -740,17 +786,6 @@ impl Importer {
             src.warn(self, "port", "has no fixed device; choose a device before connecting");
         }
 
-        let newline = |v: &Value| match v {
-            Value::Null => Some(Newlines::Keep),
-            Value::String(s) => match s.as_str() {
-                "cr" => Some(Newlines::Cr),
-                "lf" => Some(Newlines::Lf),
-                "crlf" => Some(Newlines::Crlf),
-                // Strip and the two distinct implicit transforms are not Keep.
-                _ => None,
-            },
-            _ => None,
-        };
         for key in ["inputMode", "outputMode"] {
             if src.get(key).is_some_and(|v| !v.is_null()) {
                 src.warn(self, key, "is not supported; this stream mode was not imported");
@@ -766,7 +801,7 @@ impl Importer {
             port,
             baudrate: baudrate.unwrap_or(d.baudrate),
             databits: src.read(self, "databits", d.databits, |v| {
-                u8::try_from(uint(v)?).ok()
+                u8::try_from(option_uint(v)?).ok()
             }),
             stopbits: src.read(self, "stopbits", d.stopbits, |v| {
                 stop_bits::StopBits::from_f64(number_value(v)?)
@@ -783,16 +818,26 @@ impl Importer {
             xon: src.read(self, "xon", d.xon, Value::as_bool),
             xoff: src.read(self, "xoff", d.xoff, Value::as_bool),
             // Tabby input = keyboard → device; native input = device → terminal.
-            input_newlines: src.read(self, "outputNewlines", Newlines::Keep, newline),
-            output_newlines: src.read(self, "inputNewlines", Newlines::Keep, newline),
+            input_newlines: src.read(self, "outputNewlines", Newlines::Keep, |v| {
+                let mode = option_newlines(v);
+                review.receive_newlines_fell_back = mode.is_none();
+                mode
+            }),
+            output_newlines: src.read(self, "inputNewlines", Newlines::Keep, |v| {
+                let mode = option_newlines(v);
+                review.send_newlines_fell_back = mode.is_none();
+                mode
+            }),
             slow_send: src.read(self, "slowSend", d.slow_send, Value::as_bool),
         };
         // Keep valid source settings even where the present transport cannot
         // reproduce them. Never turn an unsupported framing into an openable one.
         if options.stopbits == stop_bits::StopBits::OnePointFive {
+            review.unsupported_framing = true;
             src.warn(self, "stopbits", "is saved, but this framing cannot be opened by the native serial backend");
         }
         if matches!(options.parity, Parity::Mark | Parity::Space) {
+            review.unsupported_framing = true;
             src.warn(self, "parity", "is saved, but this framing cannot be opened by the native serial backend");
         }
         if options.rtscts && (options.xon || options.xoff) {
@@ -800,26 +845,64 @@ impl Importer {
         } else if options.xon != options.xoff {
             src.warn(self, "xon/xoff", "is saved, but native software flow control enables both directions");
         }
-        options
+        (options, (self.warnings.len() != before).then_some(review))
     }
 
-    fn telnet(&mut self, p: &Value) -> TelnetOptions {
-        let d = TelnetOptions::default();
-        TelnetOptions {
-            host: s(p, "options.host").unwrap_or_default(),
-            port: u(p, "options.port").map(|x| x as u16).unwrap_or(d.port),
-            input_mode: match s(p, "options.inputMode").as_deref() {
+    fn telnet(&mut self, src: ProfileOptionFields<'_>) -> TelnetOptions {
+        let host = match src.get("host") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => {
+                src.warn(self, "host", "is not a hostname; set the host before connecting");
+                String::new()
+            }
+        };
+        let port = match src.get("port") {
+            // Tabby connects to options.port ?? 23, including explicit null.
+            None | Some(Value::Null) => 23,
+            Some(v) => option_uint(v)
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .unwrap_or_else(|| {
+                    // Port 0 is a validation error. Never wrap to a real endpoint.
+                    src.warn(self, "port", "is not a valid TCP port; set the port before connecting");
+                    0
+                }),
+        };
+        let input_mode = match src.get("inputMode") {
+            None => TelnetInputMode::LocalEcho, // provider default, not explicit null
+            Some(Value::Null) => TelnetInputMode::Normal,
+            Some(v) => match v.as_str() {
                 Some("normal") => TelnetInputMode::Normal,
-                Some(x) if x.starts_with("readline") => TelnetInputMode::Readline,
-                _ => TelnetInputMode::LocalEcho,
+                Some("local-echo") => TelnetInputMode::LocalEcho,
+                Some("readline") => {
+                    src.warn(self, "inputMode", "is saved as readline, but this version sends keystrokes before Enter");
+                    TelnetInputMode::Readline
+                }
+                Some("readline-hex") => {
+                    src.warn(self, "inputMode", "hex line editing is not supported; this version sends keystrokes before Enter without hex decoding");
+                    TelnetInputMode::Readline
+                }
+                _ => {
+                    src.warn(self, "inputMode", "is not supported; normal input will be used");
+                    TelnetInputMode::Normal
+                }
             },
-            output_newlines: match s(p, "options.outputNewlines").as_deref() {
-                Some("cr") => Newlines::Cr,
-                Some("lf") => Newlines::Lf,
-                None | Some("crlf") => Newlines::Crlf,
-                _ => Newlines::Keep,
-            },
+        };
+        // Tabby's inputNewlines is terminal → peer; outputNewlines is peer →
+        // terminal. Only the former has a native Telnet slot. In particular,
+        // the provider's default receive CRLF must not rewrite outgoing keys.
+        let output_newlines = src.read(self, "inputNewlines", Newlines::Keep, option_newlines);
+        if src.get("outputNewlines").is_none_or(|v| !v.is_null()) {
+            src.warn(self, "outputNewlines", "cannot be applied to received data; incoming line endings are kept");
         }
+        if src.get("outputMode").is_some_and(|v| !v.is_null()) {
+            src.warn(self, "outputMode", "is not supported; this stream mode was not imported");
+        }
+        if src.get("scripts").is_some_and(|v| !v.is_null() && v.as_sequence().is_none_or(|s| !s.is_empty())) {
+            src.warn(self, "scripts", "is not supported; login scripts were not imported");
+        }
+        TelnetOptions { host, port, input_mode, output_newlines }
     }
 }
 

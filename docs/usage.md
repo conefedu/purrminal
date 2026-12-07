@@ -195,6 +195,26 @@ and line endings before opening the connection.
 已有 Purrminal TOML 不会重写。旧版已导入的串口配置可以先离线重新转换并对照，
 核对命令行警告、设备、波特率和换行规则，再打开连接。
 
+With serial Slow Send enabled, you can still open Settings or use another
+terminal while the device is receiving data. Purrminal sends queued input
+in order; a full queue refuses new input rather than silently dropping or
+retrying it. Closing the connection cancels pending input, not bytes already
+handed to the device driver.
+
+串口慢速发送时仍可打开设置或操作其他终端。队列满时会明确拒绝新的输入；
+关闭连接可取消待发送内容，但无法收回已交给驱动的字节。
+
+For Telnet profiles, conversion also applies the exact group's defaults over
+the global defaults. Check the effective host and port before connecting.
+Purrminal does not yet reproduce Tabby's editable send-on-Enter mode, hex
+input, or peer-to-screen newline translation. Read the import warnings;
+do not type data intended to stay local until Enter. Existing native TOML
+still uses `output_newlines` for the terminal-to-peer direction.
+
+Telnet 配置也会继承全局和直属组默认值。连接前，请核对主机和端口并查看警告。
+本版还不支持原版的回车后整行发送、十六进制输入以及对端到屏幕的换行转换。
+已有原生 TOML 的 `output_newlines` 方向仍是终端到对端。
+
 ## Tests / 测试
 
 The quick-start test in the README checks the app, startup CLI and config

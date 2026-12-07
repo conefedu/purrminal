@@ -25,6 +25,19 @@ pub trait SessionControl: Send + Sync {
     fn exit_status(&self) -> Option<u32> {
         None
     }
+    /// Maximum encoded input packet size for a transport that queues writes.
+    ///
+    /// With a limit, the session writer's `write` admits a whole packet or
+    /// refuses it. A successful write does not confirm delivery. The UI must
+    /// not call `flush` on this path; it may wait for device I/O to finish.
+    fn input_limit(&self) -> Option<usize> {
+        None
+    }
+    /// The queued input pump failed while sending. Some bytes may have
+    /// reached the device; callers must not replay the failed input.
+    fn input_failed(&self) -> bool {
+        false
+    }
 }
 
 /// What a connected session hands to the terminal view.

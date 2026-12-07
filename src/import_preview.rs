@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use purrminal_config::{ConfigError, Severity, import::import_tabby_yaml};
+use purrminal_config::{ConfigError, Severity, import::{SerialImportReview, import_tabby_yaml}};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_ROWS: usize = 60;
@@ -15,9 +15,22 @@ pub struct PreviewRow {
     /// None is the built-in ungrouped label, not a user-provided name.
     pub group: Option<String>,
     pub needs_review: bool,
+    pub serial_review: Option<SerialImportReview>,
 }
 
 impl PreviewRow {
+    /// Only fixed translation keys cross into the UI, never raw warnings.
+    pub fn serial_review_labels(&self) -> impl Iterator<Item = &'static str> {
+        let review = self.serial_review.unwrap_or_default();
+        [
+            review.send_newlines_fell_back.then_some("Keyboard → device: newline rule skipped; line endings kept."),
+            review.receive_newlines_fell_back.then_some("Device → terminal: newline rule skipped; line endings kept."),
+            review.unsupported_framing.then_some("This version cannot open the saved serial framing."),
+            (self.serial_review == Some(SerialImportReview::default()))
+                .then_some("Review the serial settings before connecting."),
+        ].into_iter().flatten()
+    }
+
     pub fn group_label(&self, ungrouped: &str) -> String {
         self.group.as_deref().unwrap_or(ungrouped).to_owned()
     }
@@ -80,6 +93,7 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
             PreviewRow {
                 name: label(&p.name),
                 kind: p.type_name(),
+                serial_review: report.serial_reviews.get(&p.id).copied(),
                 group,
                 needs_review: issues.iter().any(|issue| {
                     issue.severity == Severity::Error && issue.path.starts_with(&prefix)
@@ -118,6 +132,61 @@ mod tests {
         assert_eq!((&proof.rows[0].name[..], proof.rows[0].kind, proof.rows[0].group.as_deref()), ("Demo", "ssh", Some("Labs")));
         assert!(!proof.rows[0].needs_review && proof.rows[1].needs_review);
         assert_eq!(fs::read(path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn serial_reviews_follow_imported_identity_and_never_expose_option_values() {
+        use crate::i18n::Locale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.yaml");
+        let source = r#"version: 8
+profileDefaults:
+  serial:
+    options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: strip}
+profiles:
+  - {type: unsupported, name: Hidden}
+  - {type: serial, name: Same}
+  - {type: serial, id: "serial:imported:1", name: Same, options: {inputNewlines: null, outputNewlines: PRIVATE_RULE}}
+  - {type: serial, name: Frame, options: {stopbits: 1.5, parity: mark}}
+  - {type: serial, name: Healthy, options: {inputNewlines: lf}}
+  - {type: serial, name: Prompt, options: {inputNewlines: null, baudrate: null}}
+"#;
+        fs::write(&path, source).unwrap();
+        let p = read_preview(&path).unwrap();
+        // One skipped type, two directional warnings, three warnings for the
+        // framing row (including its inherited send rule), and a baud warning.
+        assert_eq!((p.total, p.skipped, p.warnings, p.errors), (5, 1, 7, 0));
+        let named: Vec<_> = p.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(named, ["Same", "Same", "Frame", "Healthy", "Prompt"]);
+        for (idx, expected) in [
+            vec!["键盘 → 设备：未转换换行规则，将保留原换行。"],
+            vec!["设备 → 终端：未转换换行规则，将保留原换行。"],
+            vec!["键盘 → 设备：未转换换行规则，将保留原换行。", "当前版本不支持此串口帧格式，无法打开连接。"],
+            vec![],
+            vec!["连接前请核对串口设置。"],
+        ].into_iter().enumerate() {
+            let row = &p.rows[idx];
+            let safe: Vec<_> = row.serial_review_labels().collect();
+            assert!(safe.iter().all(|key| !key.contains("PRIVATE_")));
+            assert_eq!(safe.iter().map(|key| Locale::SimplifiedChinese.text(key)).collect::<Vec<_>>(), expected);
+            assert!(!row.needs_review);
+        }
+        assert_eq!(fs::read(path).unwrap(), source.as_bytes());
+    }
+
+    #[test]
+    fn hidden_serial_notices_count_once_without_leaking_to_visible_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capped.yaml");
+        let mut text = String::from("profiles:\n");
+        for i in 0..MAX_ROWS {
+            text.push_str(&format!("  - {{type: local, name: Row{i}}}\n"));
+        }
+        text.push_str("  - {type: serial, options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: strip}}\n");
+        fs::write(&path, text).unwrap();
+        let p = read_preview(&path).unwrap();
+        assert_eq!((p.total, p.rows.len(), p.warnings), (MAX_ROWS + 1, MAX_ROWS, 1));
+        assert!(p.rows.iter().all(|r| r.serial_review_labels().next().is_none()));
     }
 
     #[test]

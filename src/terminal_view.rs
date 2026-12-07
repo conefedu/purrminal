@@ -476,9 +476,9 @@ impl TerminalView {
 
     pub fn report_protocol_focus(&mut self, focused: bool) {
         if self.exited || self.input_failed
-            // Do not introduce blocking writes into UI focus handlers for
-            // transports that do not yet have bounded input admission.
-            || self.session.max_input_bytes().is_none()
+            // Opt-in focus reporting currently applies only to the local Linux
+            // PTY. Giving another transport admission limits is not a wire change.
+            || !self.session.reports_protocol_focus()
             || !self.modes().contains(TermMode::FOCUS_IN_OUT)
         {
             return;

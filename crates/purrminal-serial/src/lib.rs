@@ -5,10 +5,14 @@
 //! RTS/CTS or XON/XOFF flow control, input/output newline translation and
 //! "slow send" (one byte at a time, for devices without flow control).
 
+mod output;
+pub use output::SERIAL_INPUT_BYTES;
+use output::Output;
+
 use serialport::{DataBits, FlowControl, SerialPort, StopBits};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use purrminal_config::stop_bits::StopBits as CfgStopBits;
 use purrminal_config::{Newlines, Parity as CfgParity, SerialOptions};
@@ -115,9 +119,27 @@ pub fn available_ports() -> Vec<String> {
 }
 
 struct Shared {
-    port: Mutex<Box<dyn SerialPort>>,
-    closing: AtomicBool,
+    output: Output,
+    workers: AtomicU8,
     state: SessionState,
+}
+
+impl Shared {
+    fn worker_done(&self) {
+        if self.workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.mark_closed();
+        }
+    }
+}
+
+// Worker threads retain Shared, never Owner. Dropping both public handles
+// interrupts an idle or paced connection, even when no more data arrives.
+struct Owner(Arc<Shared>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.output.stop(true, None);
+    }
 }
 
 pub struct SerialSession {
@@ -137,24 +159,29 @@ impl SerialSession {
             .open()?;
         let read_port = port.try_clone()?;
         let shared = Arc::new(Shared {
-            port: Mutex::new(port),
-            closing: AtomicBool::new(false),
+            output: Output::default(),
+            workers: AtomicU8::new(2),
             state: SessionState::new(),
         });
+        let owner = Arc::new(Owner(shared.clone()));
+        let output = shared.clone();
+        let slow = cfg.slow_send.then_some(cfg.slow_send_delay);
+        std::thread::Builder::new()
+            .name("serial-write".into())
+            .spawn(move || {
+                output.output.run(port, cfg.output_newlines, slow);
+                output.worker_done();
+            })?;
         let (tx, reader) = ChunkReader::new();
-        let s2 = shared.clone();
         let input_nl = NewlineTranslator::new(cfg.input_newlines);
+        // If spawning fails, the local Owner drops and wakes the output thread.
         std::thread::Builder::new()
             .name("serial-read".into())
-            .spawn(move || read_loop(read_port, s2, tx, input_nl))?;
+            .spawn(move || read_loop(read_port, shared, tx, input_nl))?;
         Ok(Self {
             reader: Some(reader),
-            writer: SerialWriter {
-                shared: shared.clone(),
-                nl: Arc::new(Mutex::new(NewlineTranslator::new(cfg.output_newlines))),
-                slow: cfg.slow_send.then_some(cfg.slow_send_delay),
-            },
-            control: SerialControl { shared },
+            writer: SerialWriter { owner: owner.clone() },
+            control: SerialControl { owner },
         })
     }
 
@@ -183,7 +210,8 @@ fn read_loop(
     mut nl: NewlineTranslator,
 ) {
     let mut buf = [0u8; 4096];
-    while !shared.closing.load(Ordering::SeqCst) {
+    let mut read_error = None;
+    while !shared.output.stopped() {
         match port.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -200,77 +228,67 @@ fn read_loop(
                 ) => {}
             Err(e) => {
                 // e.g. EIO when the device (or the other pty end) goes away.
-                shared.state.set_error(e.to_string());
+                read_error = Some(e);
                 break;
             }
         }
     }
-    shared.state.mark_closed();
+    // Publish failure/uncertain outstanding input *before* the sender drops:
+    // the pane checks this status immediately upon reader EOF.
+    shared.output.stop(false, read_error);
+    drop(port);
+    shared.worker_done();
 }
 
+/// The nonblocking write accepts one entire FIFO packet, or refuses it
+/// without sending any of that packet. Success is **not** a device receipt.
+/// Use `flush` off the UI thread to wait for preceding accepted packets.
 #[derive(Clone)]
 pub struct SerialWriter {
-    shared: Arc<Shared>,
-    nl: Arc<Mutex<NewlineTranslator>>,
-    slow: Option<Duration>,
+    owner: Arc<Owner>,
 }
 
 impl Write for SerialWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.shared.state.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "serial port closed",
-            ));
-        }
-        let data = self.nl.lock().unwrap().translate(buf);
-        let mut port = self.shared.port.lock().unwrap();
-        match self.slow {
-            None => port.write_all(&data)?,
-            Some(d) => {
-                for b in data {
-                    port.write_all(&[b])?;
-                    port.flush()?;
-                    std::thread::sleep(d);
-                }
-            }
-        }
-        Ok(buf.len())
+        self.owner.0.output.write(buf)
     }
+
     fn flush(&mut self) -> io::Result<()> {
-        self.shared.port.lock().unwrap().flush()
+        self.owner.0.output.flush()
     }
 }
 
 #[derive(Clone)]
 pub struct SerialControl {
-    shared: Arc<Shared>,
+    owner: Arc<Owner>,
 }
 
 impl SerialControl {
-    /// Sends a break condition for `dur` (common "send break" menu item).
+    /// Queue a break at a packet boundary and wait for completion. This
+    /// synchronous control (like explicit flush) belongs off the UI thread.
     pub fn send_break(&self, dur: Duration) -> Result<(), SerialError> {
-        let p = self.shared.port.lock().unwrap();
-        p.set_break()?;
-        std::thread::sleep(dur);
-        p.clear_break()?;
-        Ok(())
+        Ok(self.owner.0.output.send_break(dur)?)
     }
     pub fn error(&self) -> Option<String> {
-        self.shared.state.error()
+        self.owner.0.output.error()
     }
 }
 
 impl SessionControl for SerialControl {
     fn resize(&self, _cols: u16, _rows: u16) {}
     fn close(&self) {
-        // The reader polls with a 100 ms timeout, so this ends it promptly.
-        self.shared.closing.store(true, Ordering::SeqCst);
+        self.owner.0.output.stop(true, None);
     }
     fn is_closed(&self) -> bool {
-        self.shared.state.is_closed()
+        self.owner.0.state.is_closed()
     }
     fn wait_closed(&self, timeout: Duration) -> bool {
-        self.shared.state.wait_closed(timeout)
+        self.owner.0.state.wait_closed(timeout)
+    }
+    fn input_limit(&self) -> Option<usize> {
+        Some(SERIAL_INPUT_BYTES)
+    }
+    fn input_failed(&self) -> bool {
+        self.owner.0.output.input_failed()
     }
 }

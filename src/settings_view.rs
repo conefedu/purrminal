@@ -1281,6 +1281,10 @@ impl SettingsView {
         panel = panel.child(div().flex().flex_wrap().gap_2().text_color(rgb(ACCENT()))
             .children(locale.yaml_preview_counts(preview.total, preview.skipped, preview.warnings, preview.errors)
                 .map(|count| div().flex_shrink_0().px_1().child(count))));
+        if preview.warnings != 0 {
+            panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
+                .child(self.tr("The import command lists warnings. Use - as the output to preview without saving.")));
+        }
         if let Some(cap) = locale.yaml_preview_cap(preview.rows.len(), preview.total) {
             panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(cap));
         }
@@ -1288,13 +1292,23 @@ impl SettingsView {
             panel = panel.child(div().text_color(rgb(DIM())).child(self.tr("No supported profiles found in this file.")));
         }
         for row in &preview.rows {
-            panel = panel.child(div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW()))
+            let header = div().flex().items_center().gap_3().px_3().py_2().rounded_sm().bg(rgb(ROW()))
                 .child(div().w(px(64.)).text_xs().text_color(rgb(ACCENT())).child(row.kind.to_uppercase()))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(TEXT())).child(row.name.clone()))
                 .child(div().text_xs().text_color(rgb(DIM())).child(row.group_label(self.tr("Ungrouped"))))
                 .when(row.needs_review, |d| {
                     d.child(div().text_xs().text_color(rgb(ERR())).child(self.tr("Needs review")))
-                }));
+                });
+            panel = if row.serial_review.is_some() {
+                panel.child(div().flex().flex_col().w_full().min_w_0().rounded_sm().bg(rgb(ROW()))
+                    .child(header)
+                    .child(div().px_3().pb_2().flex().flex_col().gap_1().min_w_0()
+                        .children(row.serial_review_labels().map(|label| {
+                            div().w_full().whitespace_normal().text_xs().text_color(rgb(WARN())).child(self.tr(label))
+                        }))))
+            } else {
+                panel.child(header)
+            };
         }
         panel
     }
