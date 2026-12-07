@@ -2180,15 +2180,20 @@ impl Workspace {
     }
 
     fn render_profile_picker(
-        &self, picker: &ProfilePicker, wide: bool, height: Pixels, duplicate_default: bool, cx: &mut Context<Self>,
+        &self, picker: &ProfilePicker, wide: bool, available: Size<Pixels>, duplicate_default: bool,
+        cx: &mut Context<Self>,
     ) -> Div {
         // The duplicate-default banner is a sibling above this overlay. Keep
         // the tighter spacing for longer so that warning does not consume the
         // selected row at either compact-layout boundary.
         let banner_reserve = if duplicate_default { 48. } else { 0. };
+        let height = available.height;
         let short = height < px(480. + banner_reserve);
         let tight = height < px(400. + banner_reserve);
         let ultra = Self::picker_ultra_short(height, duplicate_default);
+        // The side rail is already excluded; the two horizontal 16px
+        // paddings and card borders leave 250px at this cutoff.
+        let compact_header = ultra && available.width < px(316.);
         let has_target = self.picker_target().is_some();
         let use_split = self.picker_destination == PickerDestination::SplitRight;
         let stale_config = self.picker_config_generation != self.config_generation;
@@ -2248,15 +2253,22 @@ impl Workspace {
         let search = div().flex().items_center().gap_2().px_3().py_2().rounded_md()
             .when(tight, |d| d.py_1())
             .border_1().border_color(rgb(ui::ACCENT())).bg(rgb(ui::BODY_BG()))
-            .child(div().flex_shrink_0().text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Search")))
+            .when(compact_header, |d| d.gap_1().px_2())
+            .when(!compact_header, |d| d.child(
+                div().flex_shrink_0().text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Search"))
+            ))
             .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden()
-                .child(div().min_w_0().truncate().text_color(rgb(if query.is_empty() && marked.is_empty() {
-                    ui::TEXT_DIM()
-                } else { ui::TEXT() }))
+                .child(div().min_w_0().truncate()
+                    .text_color(rgb(if query.is_empty() && marked.is_empty() {
+                        ui::TEXT_DIM()
+                    } else { ui::TEXT() }))
                     .child(if query.is_empty() && marked.is_empty() {
-                        self.tr("Name, group, or ID").to_owned()
+                        self.tr(if compact_header { "Search" } else { "Name, group, or ID" }).to_owned()
                     } else { query.to_owned() }))
                 .when(!marked.is_empty(), |d| d.child(div().min_w_0().truncate()
+                    // A long committed query must not push live composition
+                    // out of view. Bound its share so both remain visible.
+                    .when(compact_header && !query.is_empty(), |d| d.flex_shrink_0().max_w(relative(0.55)))
                     .text_color(rgb(ui::ACCENT())).child(marked.to_owned())))
                 .child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                     if search_focus.is_focused(window) && let Some(entity) = search_entity.upgrade() {
@@ -2264,7 +2276,9 @@ impl Workspace {
                     }
                 }).w(px(1.)).h(px(18.)).flex_shrink_0()))
             .when(!query.is_empty(), |d| d.child(
-                group_control("profile-search-clear", self.tr("Clear"), picker.can_clear_query())
+                group_control("profile-search-clear", if compact_header { "×" } else { self.tr("Clear") }, picker.can_clear_query())
+                    .when(compact_header, |d| d.px_1().w(px(22.)).flex().justify_center()
+                        .tooltip(crate::design::components::tooltip(self.tr("Clear"), None)))
                     .when(picker.can_clear_query(), |control| control.on_click(cx.listener(|this, _, _, cx| {
                         if this.picker_preview.is_none()
                             && this.profile_picker.as_mut().is_some_and(|p| p.delete_query(true)) {
@@ -2302,7 +2316,10 @@ impl Workspace {
             .bg(rgb(vector::ACTIVE()))
             .text_color(rgb(if can_preview { vector::ACCENT() } else { vector::DIM() }))
             .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE()))))
-            .child(self.tr("Preview plan"))
+            .when(compact_header, |d| d.tooltip(crate::design::components::tooltip(
+                self.tr("Preview plan"), can_preview.then_some("F2")
+            )))
+            .child(if compact_header { "F2" } else { self.tr("Preview plan") })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.preview_picker_row(generation, window, cx);
@@ -2312,6 +2329,9 @@ impl Workspace {
             // stay reachable even when the list scrolls past its controls.
             let options = group_control("picker-reveal-options", self.tr("Options"), true)
                 .text_xs()
+                .when(compact_header, |d| d.px_1().tooltip(crate::design::components::tooltip_detail(
+                    self.tr("Options"), None, format!("{} · {}", self.tr("Open in"), self.tr("Group"))
+                )))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.picker_preview.is_none() && this.profile_picker.is_some() {
                         this.picker_scroll.scroll_to_top_of_item(0);
@@ -2901,7 +2921,8 @@ impl Render for Workspace {
                 window.request_animation_frame();
             }
         }
-        let picker_wide = viewport.width - rail_width >= px(840.) && viewport.height >= px(540.);
+        let picker_available = size(viewport.width - rail_width, viewport.height);
+        let picker_wide = picker_available.width >= px(840.) && viewport.height >= px(540.);
         let duplicate_default = self.config.has_ambiguous_default();
         self.sync_inline_picker_plan(picker_wide);
         let content = if self.paste_confirmation.is_some() {
@@ -2909,7 +2930,7 @@ impl Render for Workspace {
         } else if let Some(preview) = &self.picker_preview {
             self.render_profile_preview(preview, cx).into_any_element()
         } else if let Some(picker) = &self.profile_picker {
-            self.render_profile_picker(picker, picker_wide, viewport.height, duplicate_default, cx).into_any_element()
+            self.render_profile_picker(picker, picker_wide, picker_available, duplicate_default, cx).into_any_element()
         } else {
             match self.tabs.active() {
                 Some(t) if t.maximized => self.render_panes(&PaneTree::Leaf(t.focused), t.focused, false, window, cx),
