@@ -150,6 +150,8 @@ pub struct SettingsView {
     program_focus: FocusHandle,
     /// Keybinding editor: the action being recorded, if any.
     recording: Option<Recording>,
+    /// Idle timer IDs stay unique across recordings in this Settings view.
+    next_sequence_token: u64,
     /// The action whose binding just changed (row flash).
     rebound: Option<String>,
     /// Keybinding editor: which rows are listed.
@@ -173,8 +175,38 @@ struct Recording {
     /// Multi-press mode: presses pile up until Done, the limit, or a pause.
     sequence: bool,
     strokes: crate::keybind_edit::Strokes,
-    /// Bumped on every press so a stale idle timer does nothing.
-    epoch: u64,
+    /// The only press allowed to finish this sequence, if one is pending.
+    sequence_token: Option<u64>,
+}
+
+impl Recording {
+    fn new(action: &str, sequence: bool) -> Self {
+        Self {
+            action: action.to_string(),
+            captured: None,
+            clashes: Vec::new(),
+            sequence,
+            strokes: Default::default(),
+            sequence_token: None,
+        }
+    }
+
+    fn push_sequence_stroke(&mut self, next_token: &mut u64, chord: &str) -> u64 {
+        self.strokes.push(chord);
+        let token = *next_token;
+        *next_token = next_token.wrapping_add(1);
+        self.sequence_token = Some(token);
+        token
+    }
+
+    fn take_sequence(&mut self, token: u64) -> Option<purrminal_keymap::KeySequence> {
+        if self.captured.is_some() || self.sequence_token != Some(token) {
+            return None;
+        }
+        let sequence = self.strokes.sequence()?;
+        self.sequence_token = None;
+        Some(sequence)
+    }
 }
 
 /// Plain facts about the editor, for `PURRMINAL_UI_PROBE` scripted checks.
@@ -271,6 +303,7 @@ impl SettingsView {
             name_focus: cx.focus_handle(),
             program_focus: cx.focus_handle(),
             recording: None,
+            next_sequence_token: 0,
             rebound: None,
             filter: Default::default(),
             hk_search: Default::default(),
@@ -343,17 +376,15 @@ impl SettingsView {
                     return self.finish_quake_record(text, cx);
                 }
                 if rec.sequence {
-                    rec.strokes.push(&text);
-                    rec.epoch += 1;
-                    let epoch = rec.epoch;
+                    let token = rec.push_sequence_stroke(&mut self.next_sequence_token, &text);
                     if rec.strokes.len() >= crate::keybind_edit::MAX_STROKES {
-                        return self.finish_sequence(epoch, cx);
+                        return self.finish_sequence(token, cx);
                     }
                     // A pause after a press ends the sequence.
                     let timer = cx.background_executor().timer(Duration::from_millis(1500));
                     cx.spawn(async move |this, cx| {
                         timer.await;
-                        let _ = this.update(cx, |t, cx| t.finish_sequence(epoch, cx));
+                        let _ = this.update(cx, |t, cx| t.finish_sequence(token, cx));
                     })
                     .detach();
                     cx.notify();
@@ -367,14 +398,9 @@ impl SettingsView {
     }
 
     /// The idle timer or Done button: the pressed keys are the new sequence.
-    fn finish_sequence(&mut self, epoch: u64, cx: &mut Context<Self>) {
-        let Some(rec) = self.recording.as_ref() else { return };
-        if rec.epoch != epoch || rec.captured.is_some() {
-            return;
-        }
-        match rec.strokes.sequence() {
-            Some(seq) => self.propose(seq, cx),
-            None => {}
+    fn finish_sequence(&mut self, token: u64, cx: &mut Context<Self>) {
+        if let Some(seq) = self.recording.as_mut().and_then(|rec| rec.take_sequence(token)) {
+            self.propose(seq, cx);
         }
     }
 
@@ -425,14 +451,7 @@ impl SettingsView {
     }
 
     fn start_recording(&mut self, action: &str, sequence: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = Some(Recording {
-            action: action.to_string(),
-            captured: None,
-            clashes: Vec::new(),
-            sequence,
-            strokes: Default::default(),
-            epoch: 0,
-        });
+        self.recording = Some(Recording::new(action, sequence));
         self.rebound = None;
         self.rec_error = None;
         // The recorder owns the keyboard; leave the search box.
@@ -1599,10 +1618,9 @@ impl SettingsView {
             let mut actions = div().flex().flex_row().items_center().gap(px(6.))
                 .when(compact, |actions| actions.min_w_0().flex_wrap());
             if let Some(r) = rec {
-                if r.captured.is_none() && !r.strokes.is_empty() {
-                    let epoch = r.epoch;
+                if !r.strokes.is_empty() && let Some(token) = r.sequence_token {
                     actions = actions.child(dc::button(("hk-done", idx), self.tr("Done"), ButtonKind::Primary).size(ButtonSize::Small).on(c.raised).build()
-                        .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.finish_sequence(epoch, cx))));
+                        .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.finish_sequence(token, cx))));
                 }
                 actions = actions.child(dc::button(("hk-cancel", idx), self.tr("Cancel"), ButtonKind::Ghost).size(ButtonSize::Small).on(c.raised).build()
                     .on_click(cx.listener(|t, _: &ClickEvent, _, cx| { t.recording = None; cx.notify(); })));
@@ -2021,9 +2039,35 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Locale, Profile, ProfileKind, ProfileRows, Section, SettingsControl,
+    use super::{Config, Locale, Profile, ProfileKind, ProfileRows, Recording, Section, SettingsControl,
         SettingsView, step_settings_focus};
     use purrminal_config::ProfileGroup;
+
+    #[test]
+    fn sequence_completion_rejects_timers_from_cancelled_recordings_and_older_strokes() {
+        use purrminal_keymap::KeySequence;
+
+        for restarted_action in ["settings", "new-tab"] {
+            let mut next_token = 0;
+            let mut cancelled = Recording::new("settings", true);
+            let cancelled_token = cancelled.push_sequence_stroke(&mut next_token, "Ctrl-Shift-F7");
+            drop(cancelled);
+
+            let mut recording = Recording::new(restarted_action, true);
+            assert_eq!(recording.take_sequence(cancelled_token), None);
+            let first = recording.push_sequence_stroke(&mut next_token, "Ctrl-Shift-F8");
+            assert_eq!(recording.take_sequence(cancelled_token), None);
+            assert_eq!(recording.strokes.len(), 1);
+
+            let latest = recording.push_sequence_stroke(&mut next_token, "Ctrl-Shift-F9");
+            assert_eq!(recording.take_sequence(first), None);
+            assert_eq!(recording.strokes.len(), 2);
+            assert_eq!(recording.take_sequence(latest), Some(
+                KeySequence::parse("Ctrl-Shift-F8 Ctrl-Shift-F9").unwrap()
+            ));
+            assert_eq!(recording.take_sequence(latest), None);
+        }
+    }
 
     #[test]
     fn language_focus_order_and_wrap_are_reversible() {
