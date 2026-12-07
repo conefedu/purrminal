@@ -253,9 +253,14 @@ impl Workspace {
             }
             Choice::Jump(target) => {
                 let Some((index, pane)) = self.resolve_deck_target(target) else { return false; };
+                let changed = self.tabs.active_index() != Some(index)
+                    || self.tabs.get(index).is_some_and(|tab| tab.focused != pane);
                 self.dismiss_deck(cx);
                 self.tabs.select(index);
                 if let Some(tab) = self.tabs.active_mut() { tab.focused = pane; }
+                if changed {
+                    self.schedule_session_save(cx);
+                }
             }
         }
         self.focus_active(window, cx);
