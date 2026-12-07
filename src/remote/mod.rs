@@ -250,6 +250,8 @@ pub struct RemoteHub {
     pub collapsed: HashSet<CatalogSection>,
     pub scroll: ScrollHandle,
     short_browse_preview: bool,
+    // Only the currently visible compact detail owns this wheel/keyboard offset.
+    short_preview_scroll: Option<(Size<Pixels>, String, ScrollHandle)>,
     short_edit_scroll: ScrollHandle,
     pub links: HashMap<u64, LiveLink>,
     /// Profile waiting for its pane id after `Open`.
@@ -455,6 +457,7 @@ impl RemoteHub {
             collapsed: HashSet::new(),
             scroll: ScrollHandle::new(),
             short_browse_preview: false,
+            short_preview_scroll: None,
             short_edit_scroll: ScrollHandle::new(),
             links: HashMap::new(),
             pending_bind: None,

@@ -21,6 +21,11 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 | Web、自托管与同步 | 没有可引用的 Purrminal Web 发布验收。 | 单独验收部署、认证、同步冲突/回滚、凭据隔离和迁移；不能复用桌面测试作为 Web 发布证据。 |
 | 发布工程 | 仓库已有 Linux 与 Windows 预览构建脚本；预览不等于正式包。 | 对每个声明支持的平台验证可复现构建、干净安装、启动、升级、回滚和卸载，核对安装包来源、许可、校验和、必要的签名与发布说明。 |
 
+## 已复现的迁移阻断项
+
+- **串口配置继承。** 在离线 Tabby YAML 样本中，全局串口默认值开启了 RTS/CTS，组默认值设置为 7 数据位，单个连接另行覆盖波特率。当前导入器保留了显式波特率，却将继承值导入为关闭 RTS/CTS、8 数据位，而且没有警告。发布验收应分别测试全局默认、组覆盖、连接覆盖、显式关闭与未覆盖波特率，并检查原 YAML 字节未修改。此项无需连接串口设备。[Tabby 配置解析](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L382-L414)
+- **串口换行方向。** Tabby 分开定义键盘到设备与设备到屏幕的换行规则；当前导入按字段同名映射，但本地配置字段的方向约定相反。优先在导入边界修复并用两个不同换行选项逐字节验收，不静默反转已有 Purrminal TOML。另列 Strip、两种 implicit 模式与跨块行为。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-terminal/src/middleware/streamProcessing.ts#L51-L139)
+
 ## 允许进入正式发布的条件
 
 - 声称支持的每个系统和架构均有对应构建、安装与原生验收记录；Windows 单列 ConPTY 双向输入输出和 resize，macOS 单列原生窗口与 IME，Linux X11 和 Wayland 分开。

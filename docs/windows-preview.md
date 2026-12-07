@@ -1,35 +1,39 @@
 # Windows x64 私有试用验收 / Private Windows x64 preview
 
-此流程不会自动发布或上传文件。发布构建、ConPTY 本地终端测试和桌面输入法是三个独立的验收项。ZIP 只在前两项通过后生成，不代表桌面输入法已经通过。
+此流程不会自动发布或上传文件。发布构建、ConPTY 本地终端测试和桌面输入法是三个独立的验收项。原生 ConPTY 测试须收到子进程对写入输入的回执，只有它与构建均通过才生成 ZIP。窗口缩放、原生桌面和真实输入法仍需单独验收。
 
 ## 构建
 
-在干净的原生 x64 Windows 工作区使用 PowerShell 7、Rust MSVC 工具链、C++ 构建工具和 Windows SDK。固定私有源码提交并锁定 Cargo 依赖版本，不要混用构建目录。默认 SDK 为 10.0.26100.0；如果安装了其他版本，明确传入该 SDK 的 x64 `fxc.exe`，不要从 PATH 任选一个。
+在干净的原生 x64 Windows 工作区使用 PowerShell 7、Rust MSVC 工具链、C++ 构建工具和 Windows SDK。固定已审核的源码提交并锁定 Cargo 依赖版本，不要混用构建目录。默认 SDK 为 10.0.26100.0；如果安装了其他版本，明确传入该 SDK 的 x64 `fxc.exe`，不要从 PATH 任选一个。
 
 ```powershell
-$commit = (git rev-parse HEAD).Trim()
-pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit -OutputDir "$env:TEMP\tabby-preview-$($commit.Substring(0,12))"
+$commit = Read-Host '请输入已审核的 Purrminal 完整提交 SHA（40 位）'
+$out = Join-Path $env:TEMP ("purrminal-preview-" + [Guid]::NewGuid())
+pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit -OutputDir $out
 ```
 
-正式验收时应使用已审核的完整提交 SHA 来代替示例中的自动取值。构建目录保留两份日志。ZIP 和 SHA-256 文件位于输出目录，包内记录 Rust、SDK、源码与 EXE 校验值。试用前先核对 ZIP 的 SHA-256。此私有试用包不是公开 Release 或安装程序。
+构建脚本只写本机，在输出目录保留 `conpty.log`、`build.log`、ZIP 与旁边的 `.sha256` 文件。包内 `build-info.txt` 列出项目仓库、该提交的源码链接、工具链和 EXE SHA-256；项目双授权及仓库已记录的第三方声明、许可原文也随包提供。这些声明不是全部传递依赖的授权清单；此试用包不是正式 Release 或安装程序。
+
+解压前比较 `Get-FileHash -Algorithm SHA256 -LiteralPath <ZIP路径>` 与预期 SHA-256；解压后可再核对 EXE 与 `build-info.txt`。一同收到的校验文件只能检出内容差异，不能替代可信来源或签名。
 
 ## 实机输入验收（只用本地分屏）
 
 1. 解压后，在**专用的临时 PowerShell 终端**中运行下列命令，从空的测试配置启动。测试期间不启用密码库，不使用 SSH、串口、Telnet 或真实账号。
 
    ```powershell
-   $scratch = Join-Path $env:TEMP ("tabby-ime-" + [Guid]::NewGuid())
+   $scratch = Join-Path $env:TEMP ("purrminal-ime-" + [Guid]::NewGuid())
    New-Item -ItemType Directory -Path $scratch | Out-Null
    $env:PURRMINAL_CONFIG = Join-Path $scratch 'config.toml'
    $env:PURRMINAL_SESSION = Join-Path $scratch 'session.toml'
    $env:PURRMINAL_NO_RESTORE = '1'
    $env:PURRMINAL_RECENT = Join-Path $scratch 'recent.tsv'
    Remove-Item Env:PURRMINAL_VAULT_PASSPHRASE -ErrorAction SilentlyContinue
-   Remove-Item Env:PURRMINAL_VAULT -ErrorAction SilentlyContinue
+   $env:PURRMINAL_VAULT = Join-Path $scratch 'vault'
+   Remove-Item Env:PURRMINAL_UI_PROBE -ErrorAction SilentlyContinue
    .\purrminal.exe
    ```
 
-   即使关闭会话恢复，也保留上述临时会话文件路径，不让试用接触平时的会话记录或最近连接。
+   会话和最近配置各有独立的存储路径；连接中心的最近记录与临时配置同目录。即使关闭会话恢复，也必须保留临时会话路径。请勿直接双击 EXE，否则不会继承这组测试环境变量。
 
 2. 确认本地默认 shell 能启动。按 `Ctrl+Shift+S` 打开右侧分屏。在两个窗格都启动 `powershell.exe -NoProfile`，并分别执行以下相同命令。等各自显示 `IME` 提示；它只回显收到的字符码点，不执行输入内容。
 

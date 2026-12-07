@@ -999,6 +999,108 @@ mod tests {
         assert!(text.contains("hello world"), "{text}");
     }
 
+    const INPUT_PROBE_FLAG: &str = "PURRMINAL_TEST_LOCAL_PTY_INPUT_PROBE";
+    const INPUT_PROBE_READY: &str = "PURRMINAL_INPUT_READY";
+    const INPUT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+    const INPUT_TOKEN_LEN: usize = 24;
+
+    #[test]
+    #[ignore = "child of the local PTY round-trip test"]
+    fn local_pty_input_probe_child() {
+        use std::io::{self, BufRead, Read, Write};
+        use std::sync::mpsc;
+        if std::env::var(INPUT_PROBE_FLAG).as_deref() != Ok("1") {
+            return;
+        }
+
+        // An abandoned test must not leave a child blocked on cooked console input.
+        let (_guard, life) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = life.recv_timeout(INPUT_PROBE_TIMEOUT) {
+                std::process::exit(1);
+            }
+        });
+        let mut out = io::stdout();
+        write!(out, "\r\n{INPUT_PROBE_READY}\r\n").unwrap();
+        out.flush().unwrap();
+
+        let mut line = Vec::new();
+        io::stdin().lock().take((INPUT_TOKEN_LEN + 3) as u64)
+            .read_until(b'\n', &mut line).unwrap();
+        // Allow the console's single CRLF or LF terminator, not arbitrary trimming.
+        let bytes = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n"))
+            .expect("complete input line");
+        assert_eq!(bytes.len(), INPUT_TOKEN_LEN);
+        assert!(bytes.iter().all(u8::is_ascii_hexdigit));
+        let token = std::str::from_utf8(bytes).unwrap();
+        write!(out, "\r\nPURRMINAL_INPUT_ACK:{token}\r\n").unwrap();
+        out.flush().unwrap();
+    }
+
+    fn drive_local_pty_input() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        let deadline = Instant::now() + INPUT_PROBE_TIMEOUT;
+        let executable = std::env::current_exe().expect("current test executable");
+        let spec = LaunchSpec {
+            program: executable.into_os_string().into_string().expect("Unicode executable path"),
+            args: ["--exact", "session::tests::local_pty_input_probe_child", "--ignored", "--nocapture"]
+                .map(str::to_owned).to_vec(),
+            cwd: None,
+            env: BTreeMap::from([(INPUT_PROBE_FLAG.into(), "1".into())]),
+        };
+        let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
+        let wait_for_line = |s: &Session, expected: &str| {
+            let mut stopped = false;
+            loop {
+                let text = screen_text(&s.term);
+                if text.lines().any(|line| line.trim_end_matches(' ') == expected) {
+                    return;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!stopped && !left.is_zero(), "missing child line {expected:?}: {text}");
+                match s.events.recv_timeout(left) {
+                    Ok(SessionEvent::InputFailed) => panic!("local PTY delivery failed"),
+                    Ok(SessionEvent::Exited) | Err(_) => stopped = true, // check final grid once
+                    Ok(_) => {}
+                }
+            }
+        };
+        wait_for_line(&s, INPUT_PROBE_READY);
+
+        // Generated after READY; never present in child args, environment or plain echo as an ACK.
+        let token = format!("{:08X}{:016x}", std::process::id(), RandomState::new().hash_one(0u8));
+        let mut input = token.as_bytes().to_vec();
+        input.push(if cfg!(windows) { b'\r' } else { b'\n' });
+        assert!(matches!(s.write(&input), InputAdmission::Accepted), "PTY rejected input");
+        wait_for_line(&s, &format!("PURRMINAL_INPUT_ACK:{token}"));
+    }
+
+    fn exercise_local_pty_input() {
+        use std::sync::mpsc;
+        // Windows' production write/flush is synchronous: the test runner itself
+        // must still be able to fail if an OS call stalls. Normal completion includes Drop.
+        let (done, rx) = mpsc::channel();
+        let driver = std::thread::spawn(move || {
+            drive_local_pty_input();
+            let _ = done.send(());
+        });
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(INPUT_PROBE_TIMEOUT + Duration::from_secs(5))
+        {
+            panic!("local PTY round-trip driver did not finish");
+        }
+        if let Err(panic) = driver.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_pty_input_reaches_the_child() {
+        exercise_local_pty_input();
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_default_shell_runs_in_the_pty() {
@@ -1024,6 +1126,9 @@ mod tests {
             assert!(Instant::now() < deadline, "shell output not received: {text}");
             let _ = s.events.recv_timeout(Duration::from_millis(100));
         }
+        drop(s);
+        exercise_local_pty_input();
+        println!("PURRMINAL_CONPTY_INPUT_VERIFIED");
     }
 }
 

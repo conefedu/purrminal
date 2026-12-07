@@ -91,6 +91,14 @@ impl RemoteHub {
                 }
                 return;
             }
+        }
+        // A nonempty filter keeps Home/End for its caret. Only bare keys
+        // page the detail, and never before the platform gets preedit keys.
+        if !ctrl && !m.alt && !m.shift && self.scroll_short_preview(k, window.viewport_size(), cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(entry) = self.ime_entry_mut() {
             if !m.alt && ctrl && k == "a" {
                 entry.select_all();
                 cx.stop_propagation();
@@ -226,9 +234,38 @@ impl RemoteHub {
         cx.notify();
     }
 
+    fn scroll_short_preview(&self, k: &str, viewport: Size<Pixels>, cx: &mut Context<Self>) -> bool {
+        if !self.short_browse_preview || !matches!(self.mode, Mode::Browse) || self.pane != Pane::Search
+            || !short_browse_layout(viewport) || self.selected.is_none()
+            || !(matches!(k, "pageup" | "pagedown") || (self.query.text().is_empty() && matches!(k, "home" | "end"))) {
+            return false;
+        }
+        let Some((size, id, scroll)) = &self.short_preview_scroll else { return true };
+        // Between a filter/resize event and layout, never use the old detail.
+        if *size != viewport || self.selected.and_then(|i| self.rows.get(i)).and_then(CatalogRow::profile_id) != Some(id.as_str()) {
+            return true;
+        }
+        let mut offset = scroll.offset();
+        let bottom = -scroll.max_offset().height;
+        let page = (scroll.bounds().size.height - px(24.)).max(px(1.));
+        let y = match k {
+            "pageup" => (offset.y + page).clamp(bottom, px(0.)),
+            "pagedown" => (offset.y - page).clamp(bottom, px(0.)),
+            "home" => px(0.),
+            _ => bottom,
+        };
+        if offset.y != y {
+            offset.y = y;
+            scroll.set_offset(offset);
+            cx.notify();
+        }
+        true
+    }
+
     fn toggle_short_preview(&mut self, cx: &mut Context<Self>) {
         if self.pane == Pane::Search && self.selected.is_some() {
             self.short_browse_preview = !self.short_browse_preview;
+            self.short_preview_scroll = None;
             self.delete_armed = None;
             cx.notify();
         }
@@ -875,7 +912,7 @@ impl RemoteHub {
                 )
             });
         if short {
-            let preview = search_focus && self.short_browse_preview && !empty;
+            let preview = self.short_preview_scroll.as_ref().map(|(_, _, scroll)| scroll);
             let tab = |id: &'static str, text: &'static str, active| {
                 div().id(id).flex().flex_shrink_0().items_center().h(px(24.)).px(px(7.))
                     .font_family(MONO).text_size(px(11.)).whitespace_nowrap().cursor_pointer()
@@ -894,8 +931,8 @@ impl RemoteHub {
                 .child(if search_focus {
                     div().flex_shrink_0().min_w_0().px(px(8.)).py(px(3.)).child(search).into_any_element()
                 } else { self.render_quick(true, cx).into_any_element() })
-                .child(if preview {
-                    div().id("compact-browse-preview").flex_1().min_h_0().overflow_y_scroll()
+                .child(if let Some(scroll) = preview {
+                    div().id("compact-browse-preview").flex_1().min_h_0().overflow_y_scroll().track_scroll(scroll)
                         .child(self.render_detail(cx)).into_any_element()
                 } else { catalog.into_any_element() })
                 .when_some(self.delete_error, |d, err| d.child(self.render_write_error(err, false)))
@@ -903,7 +940,7 @@ impl RemoteHub {
                     .h(px(26.)).pl(px(9.)).pr(px(cut::XL + 3.)).bg(hx(tc.chrome)).border_t_1().border_color(hx(tc.line))
                     .child(l10n.hint("Ctrl+N", "new").id("compact-new").cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.edit(None, DraftKind::Ssh, cx))))
-                    .child(l10n.hint("F2", if preview { "Results" } else { "Preview" }).id("compact-preview-toggle")
+                    .child(l10n.hint("F2", if preview.is_some() { "Results" } else { "Preview" }).id("compact-preview-toggle")
                         .when(!search_focus || empty, |d| d.opacity(0.45))
                         .when(search_focus && !empty, |d| d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.toggle_short_preview(cx)))))
                     .child(l10n.hint("Tab", if search_focus { "Quick connect" } else { "Filter" })))
@@ -1615,6 +1652,16 @@ impl Render for RemoteHub {
         let compact_footer = viewport.width < px(900.);
         let short_browse = short_browse_layout(viewport) && matches!(self.mode, Mode::Browse);
         let short_edit = compact_footer && viewport.height < px(340.) && matches!(self.mode, Mode::Edit(_));
+        let preview_id = if short_browse && self.short_browse_preview && self.pane == Pane::Search {
+            self.selected.and_then(|i| self.rows.get(i)).and_then(CatalogRow::profile_id)
+        } else { None };
+        match preview_id {
+            Some(id) if !self.short_preview_scroll.as_ref().is_some_and(|(size, old_id, _)| *size == viewport && old_id == id) => {
+                self.short_preview_scroll = Some((viewport, id.to_owned(), ScrollHandle::new()));
+            }
+            None => self.short_preview_scroll = None,
+            _ => {}
+        }
         let content: AnyElement = match &self.mode {
             Mode::Browse => self.render_browse(compact_footer, short_browse, cx).into_any_element(),
             Mode::Edit(e) => self.render_edit(e, compact_footer, short_edit, cx).into_any_element(),

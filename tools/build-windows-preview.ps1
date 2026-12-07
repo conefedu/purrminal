@@ -69,11 +69,14 @@ try {
     $env:GPUI_FXC_PATH = $fxc.FullName
 
     $tested = Join-Path $out 'conpty.log'
-    cargo test --locked --target $target -p purrminal windows_default_shell_runs_in_the_pty -- --nocapture *> $tested
+    # Replay successful output separately so the marker cannot interleave with libtest's status line.
+    $nativeTest = 'session::tests::windows_default_shell_runs_in_the_pty'
+    cargo test --locked --target $target -p purrminal --bin purrminal $nativeTest -- --exact --show-output --color never *> $tested
     if ($LASTEXITCODE -ne 0 -or
-        !(Select-String -LiteralPath $tested -Quiet -Pattern '^test session::tests::windows_default_shell_runs_in_the_pty \.\.\. ok$') -or
-        !(Select-String -LiteralPath $tested -Quiet -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
-        throw "ConPTY did not pass one native test. See $tested"
+        !(Select-String -LiteralPath $tested -CaseSensitive -Quiet -Pattern '^test session::tests::windows_default_shell_runs_in_the_pty \.\.\. ok$') -or
+        !(Select-String -LiteralPath $tested -CaseSensitive -Quiet -Pattern '^PURRMINAL_CONPTY_INPUT_VERIFIED$') -or
+        !(Select-String -LiteralPath $tested -CaseSensitive -Quiet -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+        throw "Missing a successful, exact ConPTY input/output test or its round-trip receipt. See $tested"
     }
 
     $built = Join-Path $out 'build.log'
@@ -82,38 +85,66 @@ try {
 
     $exe = Join-Path $env:CARGO_TARGET_DIR "$target/release/purrminal.exe"
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    $staging = Join-Path $out 'preview'
-    New-Item -ItemType Directory -Path $staging | Out-Null
-    Copy-Item -LiteralPath $exe -Destination $staging
-    Copy-Item -LiteralPath 'docs/windows-preview.md' -Destination $staging
-    Copy-Item -LiteralPath 'crates/purrminal-themes/README.md' -Destination (Join-Path $staging 'THIRD-PARTY-NOTICES.md')
+    $buildInfo = Join-Path $out 'build-info.txt'
+    # Use the project's canonical URL, never a local remote URL (which could contain credentials).
+    $repository = 'https://github.com/conefedu/purrminal'
     $fxcHash = (Get-FileHash -LiteralPath $fxc.FullName -Algorithm SHA256).Hash
     @(
+        "Repository: $repository"
         "Commit: $commit"
+        "Source revision: $repository/tree/$commit"
+        'Project license: MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE)'
+        'Known upstream notices: THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES (not a full dependency inventory)'
         "Target: $target"
         "SDK directory: $($fxc.Directory.Parent.Name)"
         "FXC SHA-256: $fxcHash"
         "EXE SHA-256: $exeHash"
-        'ConPTY: 1 native smoke test passed'
+        'ConPTY: 1 native startup/output and child-acknowledged input test passed; resize not tested'
         'Interactive desktop and IME: not tested by this script'
         $cargo.Trim()
         $rust.Trim()
-    ) | Set-Content -LiteralPath (Join-Path $staging 'build-info.txt') -Encoding utf8
+    ) | Set-Content -LiteralPath $buildInfo -Encoding utf8
 
     $zip = Join-Path $out "purrminal-preview-$($commit.Substring(0, 12))-windows-x64.zip"
     $pendingZip = Join-Path $out 'pending.zip'
-    Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $pendingZip
+    # Exact members only; preserve the original paths for the known notices.
+    $files = [ordered]@{
+        'purrminal.exe' = $exe
+        'build-info.txt' = $buildInfo
+        'windows-preview.md' = (Join-Path $root 'docs/windows-preview.md')
+    }
+    foreach ($name in @(
+        'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES',
+        'crates/purrminal-themes/README.md', 'patches/LICENSE-GPUI-APACHE-2.0.txt',
+        'patches/xattr-0.2.3/LICENSE-MIT', 'patches/xattr-0.2.3/LICENSE-APACHE'
+    )) {
+        $files.Add($name, (Join-Path $root $name))
+    }
+    $archive = [System.IO.Compression.ZipFile]::Open($pendingZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in $files.Keys) {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $files[$name], $name) | Out-Null
+        }
+    }
+    finally { $archive.Dispose() }
+
     $archive = [System.IO.Compression.ZipFile]::OpenRead($pendingZip)
     try {
-        $entry = $archive.GetEntry('purrminal.exe')
-        if ($null -eq $entry -or $archive.Entries.Count -ne 4) { throw 'Preview ZIP contents are incomplete.' }
-        $stream = $entry.Open()
-        try {
-            if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $exeHash) {
-                throw 'Preview ZIP executable did not match the build.'
+        if ($archive.Entries.Count -ne $files.Count) { throw 'Unexpected preview ZIP entry count.' }
+        foreach ($name in $files.Keys) {
+            $entry = $archive.GetEntry($name)
+            if ($null -eq $entry) { throw "Missing preview ZIP entry: $name" }
+            $expected = if ($name -ceq 'purrminal.exe') { $exeHash } else {
+                (Get-FileHash -LiteralPath $files[$name] -Algorithm SHA256).Hash
             }
+            $stream = $entry.Open()
+            try {
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $expected) {
+                    throw "Preview ZIP data did not match its source: $name"
+                }
+            }
+            finally { $stream.Dispose() }
         }
-        finally { $stream.Dispose() }
     }
     finally { $archive.Dispose() }
 
