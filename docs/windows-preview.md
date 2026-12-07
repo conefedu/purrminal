@@ -21,10 +21,15 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
    $scratch = Join-Path $env:TEMP ("tabby-ime-" + [Guid]::NewGuid())
    New-Item -ItemType Directory -Path $scratch | Out-Null
    $env:PURRMINAL_CONFIG = Join-Path $scratch 'config.toml'
+   $env:PURRMINAL_SESSION = Join-Path $scratch 'session.toml'
+   $env:PURRMINAL_NO_RESTORE = '1'
+   $env:PURRMINAL_RECENT = Join-Path $scratch 'recent.tsv'
    Remove-Item Env:PURRMINAL_VAULT_PASSPHRASE -ErrorAction SilentlyContinue
    Remove-Item Env:PURRMINAL_VAULT -ErrorAction SilentlyContinue
    .\purrminal.exe
    ```
+
+   即使关闭会话恢复，也保留上述临时会话文件路径，不让试用接触平时的会话记录或最近连接。
 
 2. 确认本地默认 shell 能启动。按 `Ctrl+Shift+S` 打开右侧分屏。在两个窗格都启动 `powershell.exe -NoProfile`，并分别执行以下相同命令。等各自显示 `IME` 提示；它只回显收到的字符码点，不执行输入内容。
 
@@ -34,6 +39,6 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
 
 3. 点左边，用实际中文输入法键入拼音，确认「中文」但先不要提交终端行。再起一次组合并按 Esc 取消，确认没有多出拼音或汉字。再起一个组合，组合未确认时点右边。右边用实际输入法确认「右边」，不要粘贴代替组词。回左边时，未确认的残留组合不应进入任一窗格。
 4. 切回确认输入已结束，分别用 Enter 提交两行；左边应该恰好两行码点 `4E2D`、`6587`，右边恰好 `53F3`、`8FB9`。任何额外码点、遗漏或发错窗格都算失败。再确认普通英文、箭头键、Enter 和粘贴可用，快捷键只触发一次。
-5. 记录 Windows 版本、输入法、提交 SHA、各窗格结果和是否观察到候选/预编辑。不必收集真实终端记录。退出 Tabby，删除本次创建的测试目录，关闭临时 PowerShell。
+5. 记录 Windows 版本、输入法、提交 SHA、各窗格结果和是否观察到候选/预编辑。不必收集真实终端记录。退出 Purrminal，删除本次创建的测试目录，关闭临时 PowerShell。
 
 绘制字体、IME 候选窗位置和输入写入是不同能力；如果字符缺字或候选窗位置错误，请单独记录。自动键入 Unicode 或粘贴中文不能替代实际输入法验收。

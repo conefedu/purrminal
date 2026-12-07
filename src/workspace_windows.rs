@@ -465,7 +465,7 @@ impl Workspace {
 
     /// The last tab closed: close this window (the app quits with the last one).
     pub(super) fn close_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flavor == Flavor::Normal {
+        if self.flavor == Flavor::Normal && self.config.appearance.restore_session && sr::enabled() {
             let others = cx.windows().len() > 1;
             if !others && let Some(path) = sr::default_path() {
                 // Closing the last tab on purpose means "start fresh next time".
