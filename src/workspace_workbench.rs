@@ -244,6 +244,7 @@ impl Workspace {
                 if !active.panes.swap_leaves(source, destination) { return false; }
                 // Keep the same focused terminal Entity. Only its tree leaf moves.
                 self.dismiss_deck(cx);
+                self.schedule_session_save(cx);
             }
             Choice::Action(action) => {
                 if self.deck_disabled_reason(action, cx).is_some() { return false; }
