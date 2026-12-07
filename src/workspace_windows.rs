@@ -523,11 +523,15 @@ impl Workspace {
     fn restore_window(&mut self, state: WindowState, window: &mut Window, cx: &mut Context<Self>) {
         self.ix.restoring = true;
         let mut opened = Vec::new();
+        let mut active = sr::RestoreIndex::new(state.active);
         for t in state.tabs {
-            let Some(tree) = self.build_layout(&t.layout, window, cx) else { continue };
+            let mut focused = sr::RestoreIndex::new(t.focused);
+            let tree = self.build_layout(&t.layout, &mut focused, window, cx);
+            active.visit(tree.is_some());
+            let Some(tree) = tree else { continue };
             let leaves = tree.leaves();
             let id = leaves[0];
-            let focused = leaves.get(t.focused).copied().unwrap_or(id);
+            let focused = leaves.get(focused.remapped.unwrap_or(t.focused)).copied().unwrap_or(id);
             let mut index = self.tabs.open(Tab { id, panes: tree, focused, maximized: false, name: t.name });
             if t.pinned {
                 index = self.tabs.set_pinned(index, true).unwrap_or(index);
@@ -535,7 +539,7 @@ impl Workspace {
             opened.push(id);
             let _ = index;
         }
-        if let Some(active) = opened.get(state.active)
+        if let Some(active) = opened.get(active.remapped.unwrap_or(state.active))
             && let Some(i) = self.tabs.position(|t| t.id == *active)
         {
             self.tabs.select(i);
@@ -544,20 +548,26 @@ impl Workspace {
         self.sync_window_title(window, cx);
     }
 
-    fn build_layout(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneTree> {
+    fn build_layout(
+        &mut self, layout: &Layout, focused: &mut sr::RestoreIndex,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<PaneTree> {
         match layout {
             Layout::Leaf { profile, cwd } => {
-                let mut p = self.config.profile(profile)?.clone();
-                if let (ProfileKind::Local(opts), Some(dir)) = (&mut p.kind, cwd)
-                    && std::path::Path::new(dir).is_dir()
-                {
-                    opts.cwd = Some(dir.clone());
-                }
-                self.spawn_terminal(&p, window, cx).map(PaneTree::Leaf)
+                let leaf = self.config.profile(profile).cloned().and_then(|mut p| {
+                    if let (ProfileKind::Local(opts), Some(dir)) = (&mut p.kind, cwd)
+                        && std::path::Path::new(dir).is_dir()
+                    {
+                        opts.cwd = Some(dir.clone());
+                    }
+                    self.spawn_terminal(&p, window, cx).map(PaneTree::Leaf)
+                });
+                focused.visit(leaf.is_some());
+                leaf
             }
             Layout::Split { axis, ratio, first, second } => {
-                let a = self.build_layout(first, window, cx);
-                let b = self.build_layout(second, window, cx);
+                let a = self.build_layout(first, focused, window, cx);
+                let b = self.build_layout(second, focused, window, cx);
                 match (a, b) {
                     (Some(a), Some(b)) => Some(PaneTree::Split {
                         id: b.leaves()[0],

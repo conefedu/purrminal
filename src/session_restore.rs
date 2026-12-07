@@ -99,7 +99,7 @@ impl Layout {
     }
 
     /// Drop leaves `keep` rejects; a split with one surviving side collapses into it.
-    pub fn prune(self, keep: &dyn Fn(&str) -> bool) -> Option<Layout> {
+    fn prune(self, keep: &mut dyn FnMut(&str) -> bool) -> Option<Layout> {
         match self {
             Layout::Leaf { ref profile, .. } => keep(profile).then_some(self),
             Layout::Split { axis, ratio, first, second } => match (first.prune(keep), second.prune(keep)) {
@@ -108,6 +108,32 @@ impl Layout {
                 (None, None) => None,
             },
         }
+    }
+}
+
+/// Maps a surviving target's original position to its position after
+/// filtering. A removed target has no mapping, so each caller can keep
+/// its existing fallback policy.
+pub(crate) struct RestoreIndex {
+    target: usize,
+    pub(crate) visited: usize,
+    pub(crate) kept: usize,
+    pub(crate) remapped: Option<usize>,
+}
+
+impl RestoreIndex {
+    pub(crate) fn new(target: usize) -> Self {
+        Self { target, visited: 0, kept: 0, remapped: None }
+    }
+
+    pub(crate) fn visit(&mut self, survived: bool) {
+        if survived {
+            if self.visited == self.target {
+                self.remapped = Some(self.kept);
+            }
+            self.kept += 1;
+        }
+        self.visited += 1;
     }
 }
 
@@ -130,15 +156,19 @@ impl SessionFile {
             let mut tabs = Vec::new();
             let mut active = w.active;
             for (i, t) in w.tabs.into_iter().enumerate() {
-                let before = t.layout.leaves().len();
-                match t.layout.prune(keep) {
+                let mut index = RestoreIndex::new(t.focused);
+                let layout = t.layout.prune(&mut |id| {
+                    let survived = keep(id);
+                    index.visit(survived);
+                    survived
+                });
+                skipped += index.visited - index.kept;
+                match layout {
                     Some(layout) => {
-                        skipped += before - layout.leaves().len();
-                        let focused = t.focused.min(layout.leaves().len() - 1);
+                        let focused = index.remapped.unwrap_or_else(|| t.focused.min(index.kept - 1));
                         tabs.push(TabState { layout, focused, ..t });
                     }
                     None => {
-                        skipped += before;
                         if i < w.active {
                             active = active.saturating_sub(1);
                         }
@@ -240,6 +270,45 @@ mod tests {
         assert_eq!(w.active, 1);
         assert_eq!(clean.tab_count(), 2);
         assert_eq!(clean.pane_count(), 2);
+    }
+
+    #[test]
+    fn prune_preserves_a_surviving_leaf_with_a_duplicate_profile() {
+        let work = Layout::leaf("local:same", Some("/work".into()));
+        let logs = Layout::leaf("local:same", Some("/logs".into()));
+        let file = SessionFile {
+            version: VERSION,
+            windows: vec![WindowState {
+                tabs: vec![TabState {
+                    name: None, pinned: false, focused: 1,
+                    layout: split(Layout::leaf("local:deleted", None), split(work, logs)),
+                }],
+                ..WindowState::default()
+            }],
+        };
+        let (restored, skipped) = file.restorable(&|id| id == "local:same");
+        let tab = &restored.windows[0].tabs[0];
+        assert_eq!(skipped, 1);
+        assert_eq!(tab.focused, 0);
+        assert_eq!(tab.layout.leaves(), vec![("local:same", Some("/work")), ("local:same", Some("/logs"))]);
+    }
+
+    #[test]
+    fn restore_index_maps_only_the_original_survivor_exhaustively() {
+        for len in 1..=6 {
+            for mask in 0..(1 << len) {
+                let survivors: Vec<usize> = (0..len).filter(|i| mask & (1 << i) != 0).collect();
+                for target in 0..=len {
+                    let mut index = RestoreIndex::new(target);
+                    for i in 0..len {
+                        index.visit(mask & (1 << i) != 0);
+                    }
+                    assert_eq!(index.visited, len);
+                    assert_eq!(index.kept, survivors.len());
+                    assert_eq!(index.remapped, survivors.iter().position(|i| *i == target));
+                }
+            }
+        }
     }
 
     #[test]
