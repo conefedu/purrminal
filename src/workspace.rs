@@ -1700,7 +1700,6 @@ impl Workspace {
             && !matches!(&matched, MatchResult::Pending)
             && !matches!(&matched, MatchResult::Action(id)
                 if Action::from_id(id).is_some_and(allowed_in_settings))
-            && !view.read(cx).search_has_focus(window)
             && view.update(cx, |editor, cx| editor.on_control_key(&key, m.shift, ev.is_held, window, cx))
         {
             // Consume the physical release as well; focus may have moved to

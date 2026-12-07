@@ -68,6 +68,7 @@ impl Section {
 enum SettingsControl {
     Section(usize),
     Language(usize),
+    HotkeysSearch,
     Save,
 }
 
@@ -79,6 +80,7 @@ fn settings_controls(section: Section, can_save: bool) -> impl DoubleEndedIterat
     (0..Section::ALL.len()).map(SettingsControl::Section)
         .chain((0..if section == Section::Language { LANGUAGES.len() } else { 0 })
             .map(SettingsControl::Language))
+        .chain((section == Section::Hotkeys).then_some(SettingsControl::HotkeysSearch))
         .chain(can_save.then_some(SettingsControl::Save))
 }
 
@@ -134,6 +136,7 @@ pub struct SettingsView {
     status: Option<String>,
     nav_scroll: ScrollHandle,
     language_scroll: ScrollHandle,
+    hotkeys_scroll: ScrollHandle,
     reveal_control: bool,
     nav_focus: [FocusHandle; Section::ALL.len()],
     language_focus: [FocusHandle; LANGUAGES.len()],
@@ -288,6 +291,7 @@ impl SettingsView {
             status: None,
             nav_scroll: ScrollHandle::new(),
             language_scroll: ScrollHandle::new(),
+            hotkeys_scroll: ScrollHandle::new(),
             reveal_control: false,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             language_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -490,6 +494,11 @@ impl SettingsView {
             cx.notify();
             return true;
         }
+        // Let the workspace matcher see Tab once no preedit owns it,
+        // even if a backend supplies a tab character with the key event.
+        if key == "tab" {
+            return false;
+        }
         if defer_key_to_platform(cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref()) {
             return true;
         }
@@ -538,6 +547,7 @@ impl SettingsView {
         match control {
             SettingsControl::Section(index) => &self.nav_focus[index],
             SettingsControl::Language(index) => &self.language_focus[index],
+            SettingsControl::HotkeysSearch => &self.search_focus,
             SettingsControl::Save => &self.save_focus,
         }
     }
@@ -561,7 +571,7 @@ impl SettingsView {
             return true;
         }
         if !shift && matches!(key, "enter" | "space")
-            && let Some(control) = focused
+            && let Some(control) = focused.filter(|control| *control != SettingsControl::HotkeysSearch)
         {
             if !held {
                 self.activate_control(control, cx);
@@ -1488,6 +1498,7 @@ impl SettingsView {
         let total = Self::editor_actions().count();
         let rows = self.hotkey_rows(&km, &conflicted);
         let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll()
+            .track_scroll(&self.hotkeys_scroll)
             .when(compact, |list| list.min_w_0());
 
         // Header: what to do, and the keymap's health at a glance.
@@ -1991,6 +2002,9 @@ impl Render for SettingsView {
             // Reveal that shelf, not the whole card (which can be taller
             // than the viewport and alternate between top and bottom).
             Some(SettingsControl::Language(_)) => self.language_scroll.scroll_to_bottom(),
+            // Find is near the top of the first panel; do not try to fit the
+            // whole panel into a viewport shorter than the panel itself.
+            Some(SettingsControl::HotkeysSearch) => self.hotkeys_scroll.scroll_to_top_of_item(0),
             None => {}
         }
 
@@ -2079,6 +2093,20 @@ mod tests {
         for (index, here) in order.into_iter().enumerate() {
             assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
             assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
+        }
+    }
+
+    #[test]
+    fn hotkeys_find_joins_both_tab_directions_only_on_its_page() {
+        use SettingsControl::{HotkeysSearch as Find, Save, Section as Nav};
+
+        for (can_save, following) in [(true, Save), (false, Nav(0))] {
+            let step = |current, back| step_settings_focus(Section::Hotkeys, can_save, current, back);
+            assert_eq!(step(Some(Nav(7)), false), Find);
+            assert_eq!(step(Some(Find), false), following);
+            assert_eq!(step(Some(following), true), Find);
+            assert_eq!(step(Some(Find), true), Nav(7));
+            assert_ne!(step_settings_focus(Section::Appearance, can_save, Some(Nav(7)), false), Find);
         }
     }
 
