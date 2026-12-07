@@ -5,18 +5,24 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::terminal_ime::{Composition, byte_at_utf16, valid_range};
 
-#[derive(Default)]
 pub(crate) struct Entry {
     text: String,
     anchor: usize,
     caret: usize,
+    max_bytes: usize,
     pub composition: Composition,
 }
 
+impl Default for Entry {
+    fn default() -> Self { Self::new(String::new()) }
+}
+
 impl Entry {
-    pub fn new(text: String) -> Self {
+    pub fn new(text: String) -> Self { Self::with_limit(text, 2048) }
+
+    pub fn with_limit(text: String, max_bytes: usize) -> Self {
         let end = text.len();
-        Self { text, anchor: end, caret: end, composition: Composition::default() }
+        Self { text, anchor: end, caret: end, max_bytes, composition: Composition::default() }
     }
 
     pub fn text(&self) -> &str { &self.text }
@@ -70,7 +76,7 @@ impl Entry {
 
     fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
         let Some(old) = self.text.get(range.clone()) else { return false; };
-        if text.chars().any(char::is_control) || self.text.len() - old.len() + text.len() > 2048 {
+        if text.chars().any(char::is_control) || self.text.len() - old.len() + text.len() > self.max_bytes {
             return false;
         }
         let end = range.start + text.len();

@@ -1,6 +1,5 @@
 //! Minimal single-line text editing for the remote views (end-of-line
-//! cursor, word delete, paste). IME composition is handled by the
-//! workspace's own inputs; these fields take plain typed characters.
+//! cursor, word delete, paste) for fields outside platform composition.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextField {
@@ -31,14 +30,7 @@ impl TextField {
             return Edit::Unchanged;
         }
         if word {
-            let trimmed = self.text.trim_end_matches(|c: char| c.is_whitespace());
-            let cut = trimmed
-                .char_indices()
-                .rev()
-                .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-                .map(|(i, c)| i + c.len_utf8())
-                .unwrap_or(0);
-            let cut = if cut == trimmed.len() { trimmed.len() - trimmed.chars().last().map(char::len_utf8).unwrap_or(0) } else { cut };
+            let cut = word_start(&self.text);
             self.text.truncate(cut);
         } else {
             self.text.pop();
@@ -58,6 +50,17 @@ impl TextField {
     /// `•` per character, for secrets.
     pub fn masked(&self) -> String {
         "•".repeat(self.text.chars().count())
+    }
+}
+
+pub(super) fn word_start(text: &str) -> usize {
+    let trimmed = text.trim_end_matches(char::is_whitespace);
+    let cut = trimmed.char_indices().rev().find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    if cut == trimmed.len() {
+        cut - trimmed.chars().last().map_or(0, char::len_utf8)
+    } else {
+        cut
     }
 }
 

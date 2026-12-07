@@ -239,7 +239,7 @@ impl Workspace {
         });
         let window_bounds = cx.observe_window_bounds(window, |ws, _window, cx| ws.schedule_session_save(cx));
         let copy_drag = Rc::new(CopyDrag::for_platform(config.terminal.copy_on_select));
-        let remote = cx.new(|cx| RemoteHub::new(config.clone(), config_file.clone(), vault.clone(), cx));
+        let remote = cx.new(|cx| RemoteHub::new(config.clone(), config_file.clone(), vault.clone(), window, cx));
         let remote_events = cx.subscribe_in(&remote, window, Self::on_remote_event);
         let remote_observe = cx.observe(&remote, |_, _, cx| cx.notify());
         let ix = Interaction::new(&config, cx);

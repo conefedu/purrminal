@@ -11,6 +11,7 @@ pub mod sftp_panel;
 pub mod status;
 pub mod style;
 pub mod text_field;
+mod ime;
 mod view;
 
 use std::cell::RefCell;
@@ -31,6 +32,7 @@ use purrminal_ssh::{HostKeyDecision, SshControl};
 use crate::config_file::{ConfigFile, SaveFailure};
 use crate::session::{RemoteStart, SharedVault};
 use connect::{AttemptHandle, Msg, Secrets};
+use ime::FieldInput;
 use text_field::TextField;
 
 /// A connected SSH session waiting to become a pane.
@@ -67,14 +69,14 @@ pub struct EditState {
     pub errors: Vec<FieldError>,
     save_error: Option<SaveFailure>,
     /// Text fields mirror the draft while editing.
-    pub buffer: TextField,
+    buffer: FieldInput,
 }
 
 impl EditState {
     fn sync_buffer(&mut self) {
         if let Some(f) = self.draft.fields().get(self.field) {
             if let Some(t) = self.draft.text_mut(*f) {
-                *t = self.buffer.text.clone();
+                *t = self.buffer.text().to_owned();
             }
         }
     }
@@ -88,7 +90,7 @@ impl EditState {
         if let Some(first) = self.errors.first() {
             if let Some(i) = self.draft.fields().iter().position(|f| *f == first.field) {
                 self.field = i;
-                self.buffer = TextField::new(self.draft.text(first.field).unwrap_or(""));
+                self.buffer = FieldInput::draft(first.field, self.draft.text(first.field).unwrap_or(""));
             }
             return None;
         }
@@ -114,7 +116,7 @@ mod profile_write_tests {
             field: 0,
             errors: vec![],
             save_error: None,
-            buffer: TextField::new(new_name),
+            buffer: FieldInput::draft(Field::Name, new_name),
         }
     }
 
@@ -141,7 +143,7 @@ mod profile_write_tests {
         assert_eq!(edit.save_error, Some(SaveFailure::Changed));
         assert!(edit.errors.is_empty());
         assert_eq!(edit.field, 0);
-        assert_eq!(edit.buffer.text, "Unsaved fixture");
+        assert_eq!(edit.buffer.text(), "Unsaved fixture");
         assert_eq!(edit.draft.name, "Unsaved fixture");
         assert_eq!(edit.draft.id.as_deref(), Some(profile.id.as_str()));
         assert_eq!(fs::read(&path).unwrap(), latest_bytes);
@@ -161,7 +163,7 @@ mod profile_write_tests {
 
         assert!(edit.save(&config, &file).is_none());
         assert_eq!(edit.save_error, Some(SaveFailure::Busy));
-        assert_eq!(edit.buffer.text, "Retry fixture");
+        assert_eq!(edit.buffer.text(), "Retry fixture");
         assert!(!path.exists());
 
         drop(lock);
@@ -238,8 +240,10 @@ pub struct RemoteHub {
     pub open: bool,
     pub mode: Mode,
     pub pane: Pane,
-    pub query: TextField,
-    pub quick: TextField,
+    query: FieldInput,
+    quick: FieldInput,
+    ime_generation: u64,
+    _ime_activation: Subscription,
     pub quick_error: Option<String>,
     pub rows: Vec<CatalogRow>,
     pub selected: Option<usize>,
@@ -408,7 +412,15 @@ impl RemoteHub {
         i18n::Translator(crate::i18n::Locale::for_config(&self.config))
     }
 
-    pub fn new(config: Config, file: ConfigFile, vault: SharedVault, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: Config, file: ConfigFile, vault: SharedVault, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ime_activation = cx.observe_window_activation(window, |hub, window, cx| {
+            // A native window switch can dismiss its candidate without an
+            // unmark callback to the currently rendered editor.
+            if !window.is_window_active() && hub.ime_entry_mut().is_some() {
+                hub.reset_ime_target();
+                cx.notify();
+            }
+        });
         let recents_path = match &file {
             ConfigFile::Writable { path, .. } => Some(path.with_file_name("recents.toml")),
             _ => None,
@@ -432,8 +444,10 @@ impl RemoteHub {
             open: false,
             mode: Mode::Browse,
             pane: Pane::Search,
-            query: TextField::default(),
-            quick: TextField::default(),
+            query: FieldInput::ime(""),
+            quick: FieldInput::plain(""),
+            ime_generation: 0,
+            _ime_activation: ime_activation,
             quick_error: None,
             rows: vec![],
             selected: None,
@@ -473,7 +487,7 @@ impl RemoteHub {
         // Publish metadata and row order from the same snapshot. Unrelated
         // repaints in this window do not move the keyboard target.
         self.recents = self.history.snapshot();
-        self.rows = self.catalog.rows(&self.query.text, &self.recents, &self.collapsed);
+        self.rows = self.catalog.rows(self.query.text(), &self.recents, &self.collapsed);
         self.selected = keep
             .and_then(|id| self.rows.iter().position(|r| r.profile_id() == Some(id.as_str())))
             .or_else(|| step_selection(&self.rows, None, 1));
@@ -484,13 +498,14 @@ impl RemoteHub {
     }
 
     pub fn show(&mut self, query: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         self.open = true;
         if !matches!(self.mode, Mode::Connect(_)) {
             self.mode = Mode::Browse;
         }
         // A fresh open starts from an empty filter so stale searches never
         // hide profiles; callers can still seed one (e.g. `type:ssh`).
-        self.query = TextField::new(query.unwrap_or(""));
+        self.query = FieldInput::ime(query.unwrap_or(""));
         self.pane = Pane::Search;
         self.delete_error = None;
         self.reload_sources(cx);
@@ -618,6 +633,7 @@ impl RemoteHub {
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         if !self.open {
             return;
         }
@@ -685,10 +701,10 @@ impl RemoteHub {
     }
 
     pub fn quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match purrminal_remote::parse_quick(&self.quick.text) {
+        match purrminal_remote::parse_quick(self.quick.text()) {
             Ok(target) => {
                 self.quick_error = None;
-                self.history.edit(false, |recent| recent.record_quick(&self.quick.text));
+                self.history.edit(false, |recent| recent.record_quick(self.quick.text()));
                 let profile = target.to_profile(&purrminal_remote::quick::local_user());
                 self.connect(profile, window, cx);
             }
@@ -707,6 +723,7 @@ impl RemoteHub {
 
     /// SSH goes through the connect card; serial and telnet open directly.
     pub fn connect(&mut self, profile: Profile, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         if !matches!(profile.kind, ProfileKind::Ssh(_)) {
             let recent = if matches!(profile.kind, ProfileKind::Serial(_) | ProfileKind::Telnet(_)) {
                 Some(DirectRecent { history: self.history.clone(), profile_id: profile.id.clone() })
@@ -802,6 +819,7 @@ impl RemoteHub {
     }
 
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         let routed = matches!(&self.mode, Mode::Connect(c) if c.routed);
         if let Mode::Connect(card) = &mut self.mode {
             card.flow.handle(FlowEvent::Cancel);
@@ -1018,8 +1036,9 @@ impl RemoteHub {
     // ---- editor ---------------------------------------------------------
 
     pub fn edit(&mut self, id: Option<&str>, kind: DraftKind, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
-        let buffer = TextField::new(draft.text(Field::Name).unwrap_or(""));
+        let buffer = FieldInput::draft(Field::Name, draft.text(Field::Name).unwrap_or(""));
         self.delete_error = None;
         self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer }));
         self.short_edit_scroll = ScrollHandle::new();
@@ -1028,22 +1047,24 @@ impl RemoteHub {
     }
 
     pub fn focus_field(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.reset_ime_target();
         let Mode::Edit(edit) = &mut self.mode else { return };
         edit.sync_buffer();
         let n = edit.draft.fields().len();
         edit.field = index.min(n - 1);
         let f = edit.draft.fields()[edit.field];
-        edit.buffer = TextField::new(edit.draft.text(f).unwrap_or(""));
+        edit.buffer = FieldInput::draft(f, edit.draft.text(f).unwrap_or(""));
         // Attached only in a short editor: preserve the existing wide scroll.
         self.short_edit_scroll.scroll_to_item(edit.field);
         cx.notify();
     }
 
     pub fn set_draft_kind(&mut self, kind: DraftKind, cx: &mut Context<Self>) {
-        let Mode::Edit(edit) = &mut self.mode else { return };
-        if edit.draft.id.is_some() || edit.draft.kind == kind {
+        if !matches!(&self.mode, Mode::Edit(edit) if edit.draft.id.is_none() && edit.draft.kind != kind) {
             return;
         }
+        self.reset_ime_target();
+        let Mode::Edit(edit) = &mut self.mode else { return };
         edit.sync_buffer();
         let name = edit.draft.name.clone();
         let mut d = Draft::new(kind);
@@ -1052,7 +1073,7 @@ impl RemoteHub {
         d.tags = edit.draft.tags.clone();
         edit.draft = d;
         edit.field = 0;
-        edit.buffer = TextField::new(&edit.draft.name);
+        edit.buffer = FieldInput::draft(Field::Name, &edit.draft.name);
         edit.errors.clear();
         self.short_edit_scroll = ScrollHandle::new();
         cx.notify();
@@ -1090,11 +1111,11 @@ impl RemoteHub {
                 edit.draft.parity = opts[step(opts.len(), cur)];
             }
             Field::Baud => {
-                let cur = edit.buffer.text.trim().parse::<u32>().ok();
+                let cur = edit.buffer.text().trim().parse::<u32>().ok();
                 let presets = purrminal_remote::editor::BAUD_PRESETS;
                 let i = cur.and_then(|c| presets.iter().position(|p| *p == c)).unwrap_or(7);
-                edit.buffer = TextField::new(&presets[step(presets.len(), i)].to_string());
-                edit.draft.baud = edit.buffer.text.clone();
+                edit.buffer = FieldInput::plain(&presets[step(presets.len(), i)].to_string());
+                edit.draft.baud = edit.buffer.text().to_owned();
             }
             _ => return,
         }
@@ -1103,6 +1124,12 @@ impl RemoteHub {
     }
 
     pub fn save_draft(&mut self, connect_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Some backends cancel preedit on click before dispatch (X11),
+        // but never save or connect while a mark is still live here.
+        if self.ime_entry_mut().is_some_and(|entry| entry.composition.active()) {
+            return;
+        }
+        self.reset_ime_target();
         let Mode::Edit(edit) = &mut self.mode else { return };
         let Some((next, profile)) = edit.save(&self.config, &self.file) else {
             if edit.save_error.is_some() {

@@ -10,9 +10,10 @@ use purrminal_remote::editor::{DraftKind, Field};
 use purrminal_remote::flow::{ErrorClass, FlowState, HostKeyView, Secret, Stage};
 
 use crate::i18n::Locale;
+use crate::terminal_ime::defer_key_to_platform;
 
 use super::style::*;
-use super::text_field::TextField;
+use super::ime::FieldInput;
 use super::{ConnectCard, EditState, Mode, Pane, RemoteHub};
 
 const ROW_H: f32 = 34.;
@@ -68,10 +69,43 @@ impl RemoteHub {
         if !self.open {
             return;
         }
-        let k = ev.keystroke.key.as_str();
+        let key = crate::input::normalize_key(&ev.keystroke.key);
+        let k = key.as_str();
         let m = ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
         let typed = ev.keystroke.key_char.clone().filter(|_| !ctrl && !m.alt);
+        if let Some(entry) = self.ime_entry_mut() {
+            if entry.composition.active() {
+                // The platform gets first refusal on ordinary composition
+                // keys. Do not navigate, save, delete or connect under preedit.
+                if k == "escape" {
+                    entry.composition.clear();
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if ctrl || m.alt {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if !m.alt && ctrl && k == "a" {
+                entry.select_all();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !ctrl && !m.alt && matches!(k, "left" | "right" | "home" | "end") {
+                entry.move_to(k, m.shift);
+                cx.stop_propagation();
+                cx.notify();
+                window.invalidate_character_coordinates();
+                return;
+            }
+            if !ctrl && !m.alt && defer_key_to_platform(
+                cfg!(target_os = "windows"), false, false, k, typed.as_deref(),
+            ) {
+                return;
+            }
+        }
         cx.stop_propagation();
         // Paste into whatever has the text cursor.
         let paste = (ctrl && k == "v") || (m.shift && k == "insert");
@@ -92,7 +126,7 @@ impl RemoteHub {
         let mut changed = false;
         match (k, ctrl) {
             ("escape", _) => {
-                if !field.text.is_empty() {
+                if !field.text().is_empty() {
                     field.clear();
                     changed = true;
                 } else {
@@ -101,7 +135,7 @@ impl RemoteHub {
                 }
             }
             ("tab", _) => {
-                self.pane = if self.pane == Pane::Search { Pane::Quick } else { Pane::Search };
+                self.set_input_pane(if self.pane == Pane::Search { Pane::Quick } else { Pane::Search });
             }
             ("up", _) => {
                 self.selected = step_selection(&self.rows, self.selected, -1);
@@ -187,6 +221,7 @@ impl RemoteHub {
         let cur = edit.field;
         match (k, ctrl) {
             ("escape", _) => {
+                self.reset_ime_target();
                 self.mode = Mode::Browse;
                 cx.notify();
                 return;
@@ -454,7 +489,7 @@ impl RemoteHub {
         let l10n = self.translator();
         let tc = tk();
         let focused = self.pane == Pane::Quick;
-        let parsed = purrminal_remote::parse_quick(&self.quick.text).ok();
+        let parsed = purrminal_remote::parse_quick(self.quick.text()).ok();
         let preview = match (&parsed, &self.quick_error) {
             (_, Some(e)) => div().text_color(hx(tc.danger)).child(e.clone()),
             (Some(q), None) => div().text_color(hx(tc.text_muted)).child(format!("→ {}", q.label())),
@@ -471,11 +506,11 @@ impl RemoteHub {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        input_well("quick", "⟩", &self.quick.text, l10n.t("Quick connect"), focused, self.quick_error.is_some())
+                        input_well("quick", "⟩", self.quick.text(), l10n.t("Quick connect"), focused, self.quick_error.is_some())
                             .flex_1()
                             .cursor_text()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.pane = Pane::Quick;
+                                this.set_input_pane(Pane::Quick);
                                 cx.notify();
                             })),
                     )
@@ -497,7 +532,7 @@ impl RemoteHub {
                             .on_click(cx.listener(|this, _, window, cx| this.quick_connect(window, cx))),
                     ),
             )
-            .child(div().flex().gap(px(10.)).font_family(MONO).text_size(px(11.)).child(preview).when(!self.recents.quick.is_empty() && self.quick.text.is_empty(), |d| {
+            .child(div().flex().gap(px(10.)).font_family(MONO).text_size(px(11.)).child(preview).when(!self.recents.quick.is_empty() && self.quick.text().is_empty(), |d| {
                 d.child(div().flex_1()).child(l10n.label("history")).children(self.recents.quick.iter().take(3).enumerate().map(|(i, q)| {
                     let q2 = q.clone();
                     div()
@@ -510,8 +545,8 @@ impl RemoteHub {
                         .hover(|d| d.border_color(hx(tc.accent)))
                         .child(q.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.quick = TextField::new(&q2);
-                            this.pane = Pane::Quick;
+                            this.quick = FieldInput::plain(&q2);
+                            this.set_input_pane(Pane::Quick);
                             cx.notify();
                         }))
                 }))
@@ -604,7 +639,7 @@ impl RemoteHub {
                     .when(armed, |d| d.child(div().absolute().inset_0().bg(hxa(tc.danger, 0.18)).flex().items_center().justify_end().pr(px(12.)).child(l10n.badge("Del again to delete", tc.danger))))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         this.selected = this.rows.iter().position(|r| r.profile_id() == Some(id2.as_str()));
-                        this.pane = Pane::Search;
+                        this.set_input_pane(Pane::Search);
                         if ev.click_count() >= 2 {
                             this.connect_selected(window, cx);
                         }
@@ -762,7 +797,21 @@ impl RemoteHub {
         let tc = tk();
         let rows: Vec<AnyElement> = self.rows.clone().iter().enumerate().map(|(i, r)| self.render_row(i, r, cx)).collect();
         let empty = self.rows.iter().all(|r| r.profile_id().is_none());
-        let has_query = !self.query.text.is_empty();
+        let has_query = !self.query.text().is_empty();
+        let search_focus = self.pane == Pane::Search;
+        let placeholder = l10n.t("Filter  ·  #tag  type:serial  is:fav  @group");
+        let search = if search_focus {
+            let entry = self.query.entry().expect("Filter uses the scoped IME field");
+            let content = div().flex().items_center().gap(px(4.)).min_w_0().overflow_hidden()
+                .font_family(MONO).text_size(px(13.)).text_color(hx(tc.text))
+                .child(self.ime_run(entry, cx))
+                .when(!has_query && !entry.composition.active(), |d| {
+                    d.child(div().min_w_0().truncate().text_color(hx(tc.text_faint)).child(placeholder))
+                });
+            dc::input_frame("search", "⌕", content, true, false).h(px(34.))
+        } else {
+            input_well("search", "⌕", self.query.text(), placeholder, false, false)
+        };
         div()
             .flex()
             .flex_col()
@@ -787,10 +836,10 @@ impl RemoteHub {
                             .border_color(hx(tc.line))
                             .child(
                                 div().p(px(12.)).child(
-                                    input_well("search", "⌕", &self.query.text, l10n.t("Filter  ·  #tag  type:serial  is:fav  @group"), self.pane == Pane::Search, false)
+                                    search
                                         .cursor_text()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pane = Pane::Search;
+                                            this.set_input_pane(Pane::Search);
                                             cx.notify();
                                         })),
                                 ),
@@ -1203,7 +1252,7 @@ impl RemoteHub {
             Field::JumpHost => choice(if d.jump_host.is_empty() { l10n.t("direct").into() } else { self.config.profile(&d.jump_host).map(|p| p.name.clone()).unwrap_or(d.jump_host.clone()) }),
             Field::Parity => choice(l10n.serial_parity_label(d.parity).into()),
             _ => {
-                let text = if focused { edit.buffer.text.clone() } else { d.text(f).unwrap_or("").to_string() };
+                let text = if focused { edit.buffer.text().to_owned() } else { d.text(f).unwrap_or("").to_string() };
                 (text, false)
             }
         }
@@ -1229,6 +1278,11 @@ impl RemoteHub {
                 Field::SerialPort => "/dev/ttyUSB0 or COM3",
                 _ => "",
             };
+            let ime = edit.buffer.entry().filter(|_| focused).map(|entry| {
+                self.ime_run(entry, cx).font_family(MONO).text_size(px(12.5))
+                    .text_color(hx(tc.text)).into_any_element()
+            });
+            let show_plain = ime.is_none();
             let n_lines = lines.len();
             div()
                 .id(("field", i))
@@ -1248,7 +1302,8 @@ impl RemoteHub {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .children(lines.into_iter().enumerate().map(|(li, line)| {
+                        .children(ime)
+                        .children(lines.into_iter().enumerate().filter(|_| show_plain).map(|(li, line)| {
                             let last = li + 1 == n_lines;
                             div()
                                 .flex()
@@ -1495,12 +1550,7 @@ impl Render for RemoteHub {
         let short_edit = compact_footer && viewport.height < px(340.) && matches!(self.mode, Mode::Edit(_));
         let content: AnyElement = match &self.mode {
             Mode::Browse => self.render_browse(compact_footer, cx).into_any_element(),
-            Mode::Edit(e) => {
-                let e: &EditState = e;
-                // Render needs &self and the edit state together.
-                let e = EditState { draft: e.draft.clone(), field: e.field, errors: e.errors.clone(), save_error: e.save_error, buffer: e.buffer.clone() };
-                self.render_edit(&e, compact_footer, short_edit, cx).into_any_element()
-            }
+            Mode::Edit(e) => self.render_edit(e, compact_footer, short_edit, cx).into_any_element(),
             Mode::Connect(_) => {
                 let Mode::Connect(card) = std::mem::replace(&mut self.mode, Mode::Browse) else { unreachable!() };
                 let el = self.render_connect(&card, cx).into_any_element();
