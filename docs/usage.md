@@ -18,16 +18,30 @@ successful Save. Restart Purrminal to load the new file. This also covers an
 editor creating the file during first run. Tabby writers share a sibling lock
 file; external editors are checked before saving but do not take that lock.
 
-### Roll back with a separate configuration / 回退时使用独立配置
+### Roll back with separate app state / 回退时隔离应用状态
 
-Keep a copy of your current `config.toml` before running an older build. Give
-that build its own writable copy with `PURRMINAL_CONFIG`; leave the file used
-by the newer build untouched. For example, on Linux or macOS, copy the file to
-`config.rollback.toml` and start the older executable with:
+Keep your current config, session and Recent history untouched while testing
+an older build. First verify that the older build honors all four environment
+variables below (check that version's documentation or source). If you cannot
+verify support, test it under a separate OS account instead.
+
+For example, on Linux or macOS, from a directory containing a copy named
+`config.rollback.toml` and the older executable:
 
 ```sh
-PURRMINAL_CONFIG="$PWD/config.rollback.toml" ./purrminal-old
+rollback_dir=$(mktemp -d) &&
+cp ./config.rollback.toml "$rollback_dir/config.toml" &&
+PURRMINAL_CONFIG="$rollback_dir/config.toml" \
+PURRMINAL_SESSION="$rollback_dir/session.toml" \
+PURRMINAL_RECENT="$rollback_dir/recent.tsv" \
+PURRMINAL_NO_RESTORE=1 \
+  ./purrminal-old
 ```
+
+To test session restore deliberately, copy a saved session to
+`"$rollback_dir/session.toml"`, enable session restore in the scratch config,
+and set `PURRMINAL_NO_RESTORE=0` in the command. Use only a layout you intend
+the older build to open. Keep both scratch state overrides in place.
 
 The same `version = 1` does not guarantee a lossless round trip. When you
 click **Save changes**, a build can drop keys it does not recognize. A build
@@ -41,7 +55,9 @@ carry forward unrecognized top-level keys and direct keys under `[appearance]`.
 It does not preserve comments or formatting, merge profile arrays or other
 known tables, or fix older binaries. Keep a separate copy for rollback anyway.
 
-回退前先备份当前的 `config.toml`，用 `PURRMINAL_CONFIG` 让旧版只读写独立副本。
+回退测试应隔离配置、会话和最近使用记录。先确认旧版支持上面的四个环境变量；无法确认时，用独立的操作系统账户测试。
+如需测试会话恢复，将存档复制到临时目录中的 `session.toml`，在临时配置中开启会话恢复，并在命令中设置 `PURRMINAL_NO_RESTORE=0`。
+保留会话和最近使用记录的临时路径，只恢复确实想让旧版打开的布局。
 即使两版都使用 `version = 1`，旧版保存时也可能丢弃不认识的配置项。
 例如，不支持界面语言设置的旧版保存字号后，可能移除 `appearance.language`，
 新版随后打开这份副本会退回英文。切回新版时，请使用未被旧版保存过的原文件。

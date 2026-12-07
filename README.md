@@ -39,10 +39,19 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json cargo run --locked
 
 ```sh
 cargo run --locked -- --help
-PURRMINAL_CONFIG=./config.demo.toml cargo run --locked -- --profile local:demo
+demo_dir=$(mktemp -d) &&
+PURRMINAL_CONFIG="$PWD/config.demo.toml" \
+PURRMINAL_SESSION="$demo_dir/session.toml" \
+PURRMINAL_RECENT="$demo_dir/recent.tsv" \
+PURRMINAL_NO_RESTORE=1 \
+  cargo run --locked -- --profile local:demo
 ```
 
 ## 配置 / Config
+
+将下面的示例保存为 `config.demo.toml`，即可运行上面的演示。演示不读取或覆盖日常会话与最近使用记录。
+
+Save the example below as `config.demo.toml` for the demo above. The demo leaves your usual session and Recent history alone.
 
 Linux 默认读取 `${XDG_CONFIG_HOME:-$HOME/.config}/purrminal/config.toml`，也可用 `PURRMINAL_CONFIG` 指定独立文件。
 
