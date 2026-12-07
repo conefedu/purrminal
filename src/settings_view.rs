@@ -1933,13 +1933,26 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem_count = self.issues().len();
+        let viewport_width = window.viewport_size().width;
+        let hotkeys_page = self.section == Section::Hotkeys;
+        let hotkeys_compact = hotkeys_page && viewport_width < px(840.);
+        // At phone-sized widths the fixed 210 px sidebar can take more than
+        // half the client and leave too little room for the search or keycaps.
+        // Keep the compact action shelf and give it a majority of the width.
+        let narrow_hotkeys_nav = hotkeys_page && viewport_width < px(500.);
+        let nav_width = if narrow_hotkeys_nav {
+            (viewport_width * 0.42).clamp(px(120.), px(210.))
+        } else {
+            px(210.)
+        };
         let reveal = std::mem::take(&mut self.reveal_control).then(|| self.focused_control(window)).flatten();
         let mut save_row = 1 + Section::ALL.len() + 1; // heading, section rows, flex spacer
         // Keep the section list and the save/recovery controls reachable on
         // short windows. This scrolls independently of the settings page.
         let mut nav = div()
             .id("settings-navigation")
-            .flex().flex_col().gap_1().w(px(210.)).min_h_0().p_3().bg(rgb(PANEL()))
+            .flex().flex_col().gap_1().w(nav_width).min_h_0().p_3().bg(rgb(PANEL()))
+            .when(narrow_hotkeys_nav, |nav| nav.px_2())
             .overflow_y_scroll().track_scroll(&self.nav_scroll);
         nav = nav.child(div().text_lg().text_color(rgb(TEXT())).mb_3().child(self.tr("Settings")));
         for (index, s) in Section::ALL.into_iter().enumerate() {
@@ -1959,6 +1972,7 @@ impl Render for SettingsView {
                 .text_color(rgb(if active { crate::design::tk().c.text } else { DIM() }))
                 .when(active, |d| d.bg(rgb(crate::design::tk().c.accent_wash)))
                 .hover(|d| d.bg(rgb(ROW())))
+                .when(narrow_hotkeys_nav, |link| link.px_2().whitespace_normal())
                 .child(label)
                 .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                     if !click.is_keyboard() { this.activate_control(control, cx); }
@@ -2010,9 +2024,6 @@ impl Render for SettingsView {
             None => {}
         }
 
-        // Use the same compact breakpoint as the other split Settings
-        // pages: the left navigation consumes part of the viewport.
-        let hotkeys_compact = self.section == Section::Hotkeys && window.viewport_size().width < px(840.);
         let body: AnyElement = match self.section {
             Section::Appearance => self.appearance(cx).into_any_element(),
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),

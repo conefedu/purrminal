@@ -637,10 +637,7 @@ impl RemoteHub {
         let kc = kind_color(e.kind);
         let (auth, keys, fwd): (String, Vec<String>, Vec<String>) = match profile.as_ref().map(|p| &p.kind) {
             Some(ProfileKind::Ssh(o)) => (
-                match o.auth {
-                    None => l10n.t("auto").into(),
-                    Some(a) => format!("{a:?}").to_lowercase(),
-                },
+                l10n.ssh_auth_readout(o.auth),
                 o.private_keys.clone(),
                 o.forwarded_ports.iter().map(purrminal_remote::forwards::describe).collect(),
             ),
@@ -1201,10 +1198,10 @@ impl RemoteHub {
             Field::Group => choice(if d.group.is_empty() { l10n.t("none").into() } else { self.config.groups.iter().find(|g| g.id == d.group).map(|g| g.name.clone()).unwrap_or(d.group.clone()) }),
             Field::Auth => choice(match d.auth {
                 None => l10n.t("auto (agent → keys → password)").into(),
-                Some(a) => format!("{a:?}"),
+                Some(a) => l10n.ssh_auth_label(a).into(),
             }),
             Field::JumpHost => choice(if d.jump_host.is_empty() { l10n.t("direct").into() } else { self.config.profile(&d.jump_host).map(|p| p.name.clone()).unwrap_or(d.jump_host.clone()) }),
-            Field::Parity => choice(format!("{:?}", d.parity)),
+            Field::Parity => choice(l10n.serial_parity_label(d.parity).into()),
             _ => {
                 let text = if focused { edit.buffer.text.clone() } else { d.text(f).unwrap_or("").to_string() };
                 (text, false)

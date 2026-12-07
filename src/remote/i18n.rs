@@ -8,6 +8,7 @@
 
 use std::fmt::Display;
 use crate::i18n::Locale;
+use purrminal_config::{Parity, SshAuth};
 use purrminal_remote::catalog::CatalogSection;
 
 /// A cheap, immutable language selector belonging to one UI owner.
@@ -61,6 +62,34 @@ impl Translator {
             out.push_str(part);
         }
         out
+    }
+
+    /// App-owned values from the typed profile, not profile data or serialized keys.
+    pub(super) fn ssh_auth_label(self, auth: SshAuth) -> &'static str {
+        self.t(match auth {
+            SshAuth::Password => "Password",
+            SshAuth::PublicKey => "PublicKey",
+            SshAuth::Agent => "Agent",
+            SshAuth::KeyboardInteractive => "KeyboardInteractive",
+        })
+    }
+
+    pub(super) fn ssh_auth_readout(self, auth: Option<SshAuth>) -> String {
+        match auth {
+            None => self.t("auto").into(),
+            Some(auth) if self.0 == Locale::English => self.ssh_auth_label(auth).to_ascii_lowercase(),
+            Some(auth) => self.ssh_auth_label(auth).into(),
+        }
+    }
+
+    pub(super) fn serial_parity_label(self, parity: Parity) -> &'static str {
+        self.t(match parity {
+            Parity::None => "None",
+            Parity::Even => "Even",
+            Parity::Odd => "Odd",
+            Parity::Mark => "Mark",
+            Parity::Space => "Space",
+        })
     }
 
     /// Quick-connect parse errors.
@@ -191,6 +220,35 @@ mod tests {
         let missing: Vec<_> = RUNTIME.iter().filter(|s| zh(s).is_none()).collect();
         assert!(missing.is_empty(), "untranslated: {missing:#?}");
         assert_eq!(Translator(Locale::SimplifiedChinese).td("Connection refused (via j@b:22)"), "连接被拒绝（经由 j@b:22）");
+    }
+
+    #[test]
+    fn profile_choices_and_auth_readout_follow_the_owner_locale() {
+        let en = Translator(Locale::English);
+        let zh = Translator(Locale::SimplifiedChinese);
+        for (auth, old_name, localized) in [
+            (SshAuth::Password, "Password", "密码"),
+            (SshAuth::PublicKey, "PublicKey", "公钥"),
+            (SshAuth::Agent, "Agent", "SSH 代理"),
+            (SshAuth::KeyboardInteractive, "KeyboardInteractive", "键盘交互"),
+        ] {
+            assert_eq!(en.ssh_auth_label(auth), old_name);
+            assert_eq!(en.ssh_auth_readout(Some(auth)), old_name.to_ascii_lowercase());
+            assert_eq!(zh.ssh_auth_label(auth), localized);
+            assert_eq!(zh.ssh_auth_readout(Some(auth)), localized);
+        }
+        assert_eq!(en.ssh_auth_readout(None), "auto");
+        assert_eq!(zh.ssh_auth_readout(None), "自动");
+        for (parity, old_name, localized) in [
+            (Parity::None, "None", "无校验"),
+            (Parity::Even, "Even", "偶校验"),
+            (Parity::Odd, "Odd", "奇校验"),
+            (Parity::Mark, "Mark", "标记校验"),
+            (Parity::Space, "Space", "空格校验"),
+        ] {
+            assert_eq!(en.serial_parity_label(parity), old_name);
+            assert_eq!(zh.serial_parity_label(parity), localized);
+        }
     }
 
     #[test]
