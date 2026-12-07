@@ -6,6 +6,11 @@ use alacritty_terminal::{
     event::EventListener,
 };
 
+use crate::terminal_stamp::ContentStamp;
+
+#[cfg(test)]
+use crate::terminal_stamp::GridId;
+
 const MAX_QUERY_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Default)]
@@ -150,7 +155,7 @@ pub(crate) struct Query {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MissKey {
-    revision: u64,
+    stamp: ContentStamp,
     offset: usize,
     direction: Direction,
 }
@@ -193,15 +198,15 @@ impl Query {
         }
     }
 
-    /// The caller owns the pane and holds the grid lock when reading its
-    /// revision and invoking this function. Navigation from a previous hit
-    /// has a different origin and never reuses the viewport-based cache.
-    pub fn find_for_revision<T: EventListener>(
-        &mut self, term: &mut Term<T>, previous: Option<&Hit>, direction: Direction, revision: u64,
+    /// Read the stamp and search the grid under the same lock. A pane can
+    /// retain this query across session replacement; the grid ID cannot.
+    /// Navigation from a previous hit never reuses the viewport-based cache.
+    pub fn find_for_stamp<T: EventListener>(
+        &mut self, term: &mut Term<T>, previous: Option<&Hit>, direction: Direction, stamp: ContentStamp,
     ) -> ResultState {
         if let Some(result) = self.without_grid() { return result; }
         let key = previous.is_none().then(|| MissKey {
-            revision, offset: term.grid().display_offset(), direction,
+            stamp, offset: term.grid().display_offset(), direction,
         });
         if key.is_some() && self.last_miss == key {
             return ResultState::NoMatch;
@@ -368,20 +373,21 @@ mod census_tests {
     fn census_is_only_created_for_matches_and_keeps_the_current_index() {
         let mut term = term_with("err one\r\nok\r\nERR two err\r\n", 20, 6);
         let mut q = Query::default();
+        let stamp = GridId::fresh().at(1);
         q.update("missing");
-        let miss = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        let miss = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
         assert!(matches!(miss, ResultState::NoMatch));
         assert!(q.census_for_result(&term, &miss).is_none());
-        let cached_miss = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        let cached_miss = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
         assert!(matches!(cached_miss, ResultState::NoMatch));
         assert!(q.census_for_result(&term, &cached_miss).is_none());
 
         q.update("err");
-        let first = q.find_for_revision(&mut term, None, Direction::Right, 1);
+        let first = q.find_for_stamp(&mut term, None, Direction::Right, stamp);
         let counted = q.census_for_result(&term, &first).unwrap();
         assert_eq!(counted.total, 3);
         assert_eq!(counted.matches.len(), 3);
-        let next = q.find_for_revision(&mut term, first.hit(), Direction::Right, 1);
+        let next = q.find_for_stamp(&mut term, first.hit(), Direction::Right, stamp);
         let counted = q.census_for_result(&term, &next).unwrap();
         assert_eq!(counted.total, 3);
         assert_eq!(counted.index, Some((q.census_for_result(&term, &first).unwrap().index.unwrap() + 1) % 3));
@@ -464,10 +470,11 @@ mod tests {
         // a platform-specific failure in the regex engine.
         query.prepared = Prepared::Uncompiled;
         let offset = term.grid().display_offset();
+        let stamp = GridId::fresh().at(1);
         for _ in 0..2 {
             query.update("needle");
             assert!(matches!(query.without_grid(), Some(ResultState::Unavailable)));
-            let mut result = query.find_for_revision(&mut term, None, Direction::Right, 1);
+            let mut result = query.find_for_stamp(&mut term, None, Direction::Right, stamp);
             assert!(matches!(result, ResultState::Unavailable));
             assert_eq!(Locale::English.text(result.label()), "Search unavailable · Try another query");
             assert_eq!(Locale::SimplifiedChinese.text(result.label()), "暂时无法查找 · 请换一个关键词");
@@ -479,7 +486,7 @@ mod tests {
         }
         query.update("NEEDLE");
         assert!(query.without_grid().is_none());
-        let result = query.find_for_revision(&mut term, None, Direction::Right, 1);
+        let result = query.find_for_stamp(&mut term, None, Direction::Right, stamp);
         assert_eq!(result.hit().unwrap().text, "needle");
     }
 
@@ -504,12 +511,13 @@ mod tests {
         parser.advance(&mut term, b"fixture row\r\n".repeat(40).as_slice());
         let mut query = Query::default();
         query.update("Missing [42]");
+        let grid = GridId::fresh();
         let run = |q: &mut Query, t: &mut Term<VoidListener>, dir, revision|
-            q.find_for_revision(t, None, dir, revision);
+            q.find_for_stamp(t, None, dir, grid.at(revision));
 
         for _ in 0..2 {
             assert!(matches!(run(&mut query, &mut term, Direction::Right, 1), ResultState::NoMatch));
-            assert!(query.last_miss.is_some_and(|m| m.revision == 1 && m.offset == 0
+            assert!(query.last_miss.is_some_and(|m| m.stamp == grid.at(1) && m.offset == 0
                 && m.direction == Direction::Right));
         }
         term.scroll_display(Scroll::Top);

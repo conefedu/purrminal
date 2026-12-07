@@ -16,6 +16,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use purrminal_config::{Config, Profile, ProfileKind};
 use purrminal_session::{SessionControl, SessionParts};
+use crate::terminal_stamp::{ContentStamp, GridId};
 
 /// A fully resolved local command line to run in a PTY.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +182,7 @@ impl EventListener for Listener {
 pub struct VersionedTerm {
     term: Term<Listener>,
     options: TermConfig,
+    grid_id: GridId,
     content_revision: u64,
 }
 
@@ -194,6 +196,9 @@ impl VersionedTerm {
     /// Read while holding the same lock as the cells. This is a per-grid
     /// in-memory stamp, not a terminal ID.
     pub(crate) fn content_revision(&self) -> u64 { self.content_revision }
+
+    /// Find caches may outlive a grid when a pane is respawned in place.
+    pub(crate) fn find_stamp(&self) -> ContentStamp { self.grid_id.at(self.content_revision) }
 
     /// Selection and viewport changes only. No mutable deref: new grid
     /// mutators must opt into mutation under the stamped lock below.
@@ -356,6 +361,7 @@ fn new_term(size: GridSize, options: TermConfig) -> (SharedTerm, flume::Sender<S
     let term = Arc::new(Mutex::new(VersionedTerm {
         term: Term::new(options.clone(), &size, Listener { tx: tx.clone() }),
         options,
+        grid_id: GridId::fresh(),
         content_revision: 0,
     }));
     (term, tx, rx)
@@ -829,6 +835,39 @@ mod tests {
     }
 
     #[test]
+    fn respawned_find_grid_cannot_reuse_a_same_revision_miss() {
+        use crate::terminal_find::{Query, ResultState};
+        use alacritty_terminal::index::Direction;
+
+        // Simulate the FindBar retaining the same compiled query while its
+        // pane ID is reused for a fresh session. Use real stamped grids.
+        let size = GridSize { cols: 24, rows: 5 };
+        let (old, _, _) = new_term(size, test_options(10));
+        let (new, _, _) = new_term(size, test_options(10));
+        old.lock().unwrap().apply_output(&mut Processor::new(), b"background");
+        new.lock().unwrap().apply_output(&mut Processor::new(), b"needle");
+        let old_stamp = old.lock().unwrap().find_stamp();
+        let new_stamp = new.lock().unwrap().find_stamp();
+        assert_eq!(old_stamp.revision, new_stamp.revision);
+        assert_ne!(old_stamp, new_stamp);
+        assert_eq!(old.lock().unwrap().grid().display_offset(), 0);
+        assert_eq!(new.lock().unwrap().grid().display_offset(), 0);
+
+        let mut query = Query::default();
+        query.update("needle");
+        let lookup = |query: &mut Query, term: &SharedTerm| {
+            let mut grid = term.lock().unwrap();
+            let stamp = grid.find_stamp();
+            query.find_for_stamp(grid.view_mut(), None, Direction::Right, stamp)
+        };
+        assert!(matches!(lookup(&mut query, &old), ResultState::NoMatch));
+        assert!(matches!(lookup(&mut query, &old), ResultState::NoMatch));
+        assert!(matches!(lookup(&mut query, &new), ResultState::Match(_)));
+        assert!(matches!(lookup(&mut query, &old), ResultState::NoMatch));
+        assert!(matches!(lookup(&mut query, &new), ResultState::Match(_)));
+    }
+
+    #[test]
     fn delayed_wakeup_preserves_a_newer_search_on_the_already_current_grid() {
         use crate::terminal_find::{Query, ResultState};
         use alacritty_terminal::{grid::Scroll, index::Direction};
@@ -840,13 +879,14 @@ mod tests {
         parse_and_wake(&term, &mut parser, b" output", &tx);
         let (revision, mut hit, mut miss) = {
             let mut grid = term.lock().unwrap();
-            let revision = grid.content_revision();
+            let stamp = grid.find_stamp();
+            let revision = stamp.revision;
             let mut present = Query::default();
             let mut absent = Query::default();
             present.update("CURRENT");
             absent.update("ABSENT");
-            let hit = present.find_for_revision(grid.view_mut(), None, Direction::Right, revision);
-            let miss = absent.find_for_revision(grid.view_mut(), None, Direction::Right, revision);
+            let hit = present.find_for_stamp(grid.view_mut(), None, Direction::Right, stamp);
+            let miss = absent.find_for_stamp(grid.view_mut(), None, Direction::Right, stamp);
             (revision, hit, miss)
         };
         assert_eq!(hit.label(), "Match found");

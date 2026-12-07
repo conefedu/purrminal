@@ -38,6 +38,7 @@ mod tearoff;
 mod ui_probe;
 mod terminal_copy;
 mod terminal_find;
+mod terminal_stamp;
 mod terminal_ime;
 mod terminal_view;
 mod theme;
