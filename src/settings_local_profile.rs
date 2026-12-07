@@ -94,7 +94,7 @@ impl Draft {
         // resolved as the default. Preserve the user's explicit default ID.
         let fallback = cfg.default_profile();
         if !cfg.has_ambiguous_default() && cfg.profile(&fallback.id).is_none() {
-            let mut safe = fallback;
+            let mut safe = Profile::default_local();
             safe.id = Self::allocate(cfg, "local:default");
             cfg.profiles.push(safe);
         }
@@ -144,7 +144,9 @@ mod tests {
         assert_eq!(form.apply(&mut cfg), Err(DraftProblem::UnavailableTarget));
         cfg.profiles.pop();
         assert_eq!(form.apply(&mut cfg), Ok(true));
-        assert_eq!(cfg.profiles[0], Profile { name: "Night terminal".into(), ..old });
+        let mut expected = old;
+        expected.name = "Night terminal".into();
+        assert_eq!(cfg.profiles[0], expected);
     }
 
     #[test]

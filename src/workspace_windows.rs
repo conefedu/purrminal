@@ -600,7 +600,11 @@ impl Workspace {
                     ProfileKind::Local(_) => self.terminals.get(id).and_then(|v| v.read(cx).cwd()),
                     _ => None,
                 };
-                Some(Layout::leaf(profile.id.clone(), cwd))
+                Some(if profile.is_builtin_local() {
+                    Layout::BuiltinLocal { cwd }
+                } else {
+                    Layout::leaf(profile.id.clone(), cwd)
+                })
             }
             PaneTree::Split { axis, ratio, first, second, .. } => {
                 let a = self.layout_of(first, cx);
@@ -655,8 +659,16 @@ impl Workspace {
         window: &mut Window, cx: &mut Context<Self>,
     ) -> Option<PaneTree> {
         match layout {
-            Layout::Leaf { profile, cwd } => {
-                let leaf = self.config.profile(profile).cloned().and_then(|mut p| {
+            Layout::Leaf { .. } | Layout::BuiltinLocal { .. } => {
+                let (profile, cwd) = match layout {
+                    Layout::Leaf { profile, cwd } => (
+                        self.config.profile(profile).filter(|p| matches!(p.kind, ProfileKind::Local(_))).cloned(),
+                        cwd,
+                    ),
+                    Layout::BuiltinLocal { cwd } => (Some(self.config.builtin_local_profile()), cwd),
+                    Layout::Split { .. } => unreachable!("not a session leaf"),
+                };
+                let leaf = profile.and_then(|mut p| {
                     if let (ProfileKind::Local(opts), Some(dir)) = (&mut p.kind, cwd)
                         && std::path::Path::new(dir).is_dir()
                     {

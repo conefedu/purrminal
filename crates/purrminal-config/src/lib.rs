@@ -311,9 +311,11 @@ impl Config {
         id
     }
 
-    fn builtin_local_profile(&self) -> Profile {
+    /// A fresh built-in shell, independent of saved commands and the default ID.
+    pub fn builtin_local_profile(&self) -> Profile {
         let mut local = Profile::default_local();
         local.id = self.fresh_profile_id(&local.id);
+        local.builtin_local = true;
         local
     }
 

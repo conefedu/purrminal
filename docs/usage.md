@@ -13,6 +13,13 @@ your settings. To exercise the live Linux behavior using only disposable local
 profiles, run `tools/check-profile-identity.sh [OUT_DIR]` (same X11/OCR tools
 as the Settings check).
 
+New session checkpoints identify a built-in shell separately from a saved
+profile ID. This keeps the built-in pane on restart, even if its former
+temporary ID now belongs to a saved profile. Older checkpoints that only
+saved an ID cannot recover that distinction. Older builds may not read a
+checkpoint containing the new built-in pane type; use separate state when
+rolling back as described below.
+
 Settings will not overwrite a config that changed since startup or the last
 successful Save. Restart Purrminal to load the new file. This also covers an
 editor creating the file during first run. Tabby writers share a sibling lock

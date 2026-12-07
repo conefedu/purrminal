@@ -356,6 +356,9 @@ pub enum SessionEndBehavior {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    /// A generated shell is not a configured connection, regardless of ID.
+    #[serde(skip)]
+    pub(crate) builtin_local: bool,
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +387,10 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn is_builtin_local(&self) -> bool {
+        self.builtin_local
+    }
+
     pub fn default_local() -> Self {
         Self::new(
             "local:default",
@@ -405,6 +412,7 @@ impl Profile {
             color_scheme: None,
             tags: vec![],
             favorite: false,
+            builtin_local: false,
             kind,
         }
     }
