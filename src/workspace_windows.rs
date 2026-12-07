@@ -90,6 +90,21 @@ fn select_adopted_tab(tabs: &mut TabModel<Tab>, active_tab: Option<u64>) {
     }
 }
 
+/// Links such as SSH reconnect and SFTP belong to the source window's hub.
+fn tab_has_window_link(tab: &Tab, has_link: impl FnMut(u64) -> bool) -> bool {
+    tab.panes.leaves().into_iter().any(has_link)
+}
+
+/// A retained dropdown must keep every tab in its original workspace.
+/// Preflight the whole set before detaching even a movable first tab.
+fn quake_stash_len(tabs: &TabModel<Tab>, only_window: bool, mut has_link: impl FnMut(u64) -> bool) -> Option<usize> {
+    if only_window || tabs.iter().any(|tab| tab_has_window_link(tab, &mut has_link)) {
+        None
+    } else {
+        Some(tabs.len())
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenArgs {
     pub config: Config,
@@ -506,14 +521,17 @@ impl Workspace {
 
     /// Detach tab `i` with its live panes, for another window.
     pub(super) fn take_tab(&mut self, i: usize, _window: &mut Window, cx: &mut Context<Self>) -> Option<TabTransfer> {
-        // SSH links (reconnect, SFTP) belong to this window's connection hub.
-        let remote = self.tabs.get(i).is_some_and(|t| {
-            t.panes.leaves().into_iter().any(|id| self.remote.read(cx).link(id).is_some())
-        });
-        if remote {
+        let tab = self.tabs.get(i)?;
+        let remote = self.remote.read(cx);
+        if tab_has_window_link(tab, |id| remote.link(id).is_some()) {
             self.toast(self.tr("SSH tabs stay in their window").to_string(), None, ToastTone::Warning, cx);
             return None;
         }
+        self.detach_tab(i, cx)
+    }
+
+    /// Transfer a tab whose link ownership has already been checked.
+    fn detach_tab(&mut self, i: usize, cx: &mut Context<Self>) -> Option<TabTransfer> {
         let pinned = self.tabs.is_pinned(i);
         let tab = self.tabs.close(i)?;
         if self.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab.id) {
@@ -809,19 +827,17 @@ impl Workspace {
         if !self.ix.quake.as_ref().is_some_and(|p| p.is_exiting()) {
             return;
         }
-        let only_window = cx.windows().len() <= 1;
-        if only_window {
-            // Never quit the app (and its shells) just to hide the dropdown.
+        let remote = self.remote.read(cx);
+        let Some(tab_count) = quake_stash_len(&self.tabs, cx.windows().len() <= 1, |id| remote.link(id).is_some()) else {
+            // Preserve the same workspace, either because it is the only
+            // window or because closing it would drop a window-owned link.
             window.minimize_window();
             return;
-        }
+        };
         let active_tab = self.tabs.active().map(|tab| tab.id);
-        let mut stash = Vec::new();
-        while !self.tabs.is_empty() {
-            if let Some(t) = self.take_tab(0, window, cx) {
-                stash.push(t);
-            }
-        }
+        // This is one synchronous workspace update. Each detachment removes
+        // the first tab, preserving pin and transfer order.
+        let stash = (0..tab_count).filter_map(|_| self.detach_tab(0, cx)).collect();
         let hub = cx.default_global::<Hub>();
         hub.quake_stash = AdoptedTabs { tabs: stash, active_tab };
         hub.quake = None;
@@ -848,6 +864,44 @@ mod adopted_tab_selection_tests {
 
     fn tab(id: u64, pane: u64) -> Tab {
         Tab { id, panes: PaneTree::Leaf(pane), focused: pane, maximized: false, name: None }
+    }
+
+    #[::core::prelude::v1::test]
+    fn quake_preflight_keeps_earlier_tabs_when_a_later_split_has_a_window_link() {
+        let mut tabs = TabModel::new();
+        let pinned = tabs.open(tab(21, 31));
+        tabs.set_pinned(pinned, true);
+        let mut later = tab(22, 32);
+        later.panes = PaneTree::Split {
+            id: 33, axis: Axis::Horizontal, ratio: 0.5,
+            first: Box::new(PaneTree::Leaf(32)),
+            second: Box::new(PaneTree::Leaf(33)),
+        };
+        later.focused = 32;
+        tabs.open(later);
+        let mut checked = Vec::new();
+
+        assert_eq!(quake_stash_len(&tabs, false, |id| {
+            checked.push(id);
+            id == 33 // Synthetic window-owned metadata, not the active pane.
+        }), None);
+
+        assert_eq!(checked, [31, 32, 33]);
+        assert_eq!(tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(), [21, 22]);
+        assert_eq!(tabs.get(1).unwrap().panes.leaves(), [32, 33]);
+        assert!(tabs.is_pinned(0));
+        assert_eq!(tabs.active().map(|tab| (tab.id, tab.focused)), Some((22, 32)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn quake_preflight_retains_only_window_and_counts_an_all_local_stash() {
+        let mut tabs = TabModel::new();
+        assert_eq!(quake_stash_len(&tabs, false, |_| false), Some(0));
+        tabs.open(tab(21, 31));
+        tabs.open(tab(22, 32));
+        assert_eq!(quake_stash_len(&tabs, true, |_| panic!("only window never detaches")), None);
+        assert_eq!(quake_stash_len(&tabs, false, |_| false), Some(2));
+        assert_eq!(tabs.active().map(|tab| tab.id), Some(22));
     }
 
     #[::core::prelude::v1::test]
