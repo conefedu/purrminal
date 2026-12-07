@@ -2340,9 +2340,12 @@ impl Workspace {
             .bg(rgb(vector::ACTIVE()))
             .text_color(rgb(if can_preview { vector::ACCENT() } else { vector::DIM() }))
             .when(can_preview, |d| d.cursor_pointer().hover(|s| s.bg(rgb(vector::TAG_ACTIVE()))))
-            .when(compact_header, |d| d.tooltip(crate::design::components::tooltip(
-                self.tr("Preview plan"), can_preview.then_some("F2")
+            .when(compact_header && can_preview, |d| d.tooltip(crate::design::components::tooltip(
+                self.tr("Preview plan"), Some("F2")
             )))
+            // Keep the compact input width and IME anchor stable even when
+            // preview is unavailable; only the shortcut's paint is omitted.
+            .when(compact_header && !can_preview, |d| d.invisible())
             .child(if compact_header { "F2" } else { self.tr("Preview plan") })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
