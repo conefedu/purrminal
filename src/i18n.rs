@@ -668,6 +668,17 @@ impl Locale {
         }
     }
 
+    pub(crate) fn copied_character_count(self, chars: usize) -> String {
+        let copied = self.text("Copied");
+        match self {
+            Self::English => {
+                let unit = if chars == 1 { "char" } else { "chars" };
+                format!("{copied} · {chars} {unit}")
+            }
+            Self::SimplifiedChinese => format!("{copied} · {chars} 个字符"),
+        }
+    }
+
     pub(crate) fn profile_count(self, count: usize) -> String {
         if self == Self::SimplifiedChinese { format!("{count} 项配置") }
         else if count == 1 { "1 profile".into() }
@@ -738,6 +749,21 @@ mod tests {
         assert_eq!(Locale::English.text(message), "Another Purrminal process is saving settings. Try again.");
         assert_eq!(ConfigError::SaveBusy.to_string(), message);
         assert_eq!(Locale::SimplifiedChinese.text(message), "另一个 Purrminal 进程正在保存设置，请稍后重试。");
+    }
+
+    #[test]
+    fn copied_character_count_preserves_english_and_localizes_the_chinese_unit() {
+        for (count, english, chinese) in [
+            (0, "Copied · 0 chars", "已复制 · 0 个字符"),
+            (1, "Copied · 1 char", "已复制 · 1 个字符"),
+            (2, "Copied · 2 chars", "已复制 · 2 个字符"),
+        ] {
+            assert_eq!(Locale::English.copied_character_count(count), english);
+            assert_eq!(Locale::SimplifiedChinese.copied_character_count(count), chinese);
+        }
+        let count = usize::MAX;
+        assert_eq!(Locale::English.copied_character_count(count), format!("Copied · {count} chars"));
+        assert_eq!(Locale::SimplifiedChinese.copied_character_count(count), format!("已复制 · {count} 个字符"));
     }
 
     #[test]

@@ -951,7 +951,7 @@ impl Workspace {
     }
 
     pub(super) fn copied_toast(&mut self, chars: usize, cx: &mut Context<Self>) {
-        let title = format!("{} · {chars} {}", self.tr("Copied"), if chars == 1 { "char" } else { "chars" });
+        let title = self.locale().copied_character_count(chars);
         self.toast(title, None, ToastTone::Success, cx);
     }
 
