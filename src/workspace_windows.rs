@@ -695,7 +695,7 @@ impl Workspace {
                     {
                         opts.cwd = Some(dir.clone());
                     }
-                    self.spawn_terminal(&p, window, cx).map(PaneTree::Leaf)
+                    self.spawn_terminal(&p, None, window, cx).map(PaneTree::Leaf)
                 });
                 focused.visit(leaf.is_some());
                 leaf

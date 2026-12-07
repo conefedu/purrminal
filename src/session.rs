@@ -142,6 +142,13 @@ impl Dimensions for GridSize {
     }
 }
 
+/// Result of the connector startup, not of later remote I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteStart {
+    Connected,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     /// New output was parsed; repaint.
@@ -155,6 +162,7 @@ pub enum SessionEvent {
     Bell(std::time::Instant),
     /// A local input transport failed after admission; delivery may be partial.
     InputFailed,
+    RemoteStart(RemoteStart),
     Exited,
 }
 
@@ -574,6 +582,9 @@ impl Session {
                         parts.control.resize(size.cols as u16, size.rows as u16);
                         applied_size = Some(size);
                     }
+                    // Only publish after the pane accepted both the writer
+                    // and controller and released its publication lock.
+                    let _ = tx.send(SessionEvent::RemoteStart(RemoteStart::Connected));
                     pump(parts.reader, &t, &mut parser, &tx);
                     let status = parts.control.exit_status();
                     log::info!("{description} closed (exit status {status:?})");
@@ -586,6 +597,8 @@ impl Session {
                     }
                     log::warn!("{description}: {e}");
                     feed(&t, &mut parser, &tx, &format!("\r\n\x1b[31mConnection failed / 连接失败: {e}\x1b[0m\r\n"));
+                    drop(state);
+                    let _ = tx.send(SessionEvent::RemoteStart(RemoteStart::Failed));
                 }
             }
         });
@@ -1328,12 +1341,14 @@ mod remote_lifecycle_tests {
     #[test]
     fn dropping_pending_pane_closes_late_transport_without_using_it() {
         let (pane, allow, trace) = pending(None);
+        let events = pane.events.clone();
         drop(pane);
         allow.send(()).unwrap();
 
         assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Close));
         assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::ReaderDropped));
         assert_eq!(trace.recv_timeout(WAIT), Err(flume::RecvTimeoutError::Disconnected));
+        assert!(events.try_iter().all(|ev| !matches!(ev, SessionEvent::RemoteStart(_))));
     }
 
     #[test]
@@ -1359,6 +1374,38 @@ mod remote_lifecycle_tests {
     }
 
     #[test]
+    fn ready_is_not_published_until_transport_installation() {
+        let (finish_resize, resize_gate) = flume::bounded(1);
+        let (pane, allow, trace) = pending(Some(resize_gate));
+        allow.send(()).unwrap();
+        assert_eq!(trace.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
+        assert!(pane.events.try_iter().all(|ev| !matches!(ev, SessionEvent::RemoteStart(_))));
+        assert!(pane.writer.lock().unwrap().is_none());
+
+        finish_resize.send(()).unwrap();
+        let ev = pane.events.recv_timeout(WAIT).unwrap();
+        assert!(matches!(ev, SessionEvent::RemoteStart(RemoteStart::Connected)));
+        assert!(pane.writer.lock().unwrap().is_some());
+        assert!(matches!(pane.resizer.lock().unwrap().as_ref(), Some(Resizer::Remote(_))));
+        drop(pane);
+    }
+
+    #[test]
+    fn failed_connector_has_only_a_failure_result_and_keeps_terminal_message() {
+        let pane = Session::spawn_remote(
+            "fake failure".into(), Box::new(|| Err("fixture refused".into())), INITIAL, test_options(10),
+        );
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::Wakeup)));
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::Wakeup)));
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::RemoteStart(RemoteStart::Failed))));
+        // The term retains a sender, but this connector never installs a
+        // writer or sends a fabricated success/exit after reporting failure.
+        assert!(pane.events.try_recv().is_err());
+        assert!(pane.writer.lock().unwrap().is_none());
+        assert!(tests::screen_text_pub(&pane.term).contains("fixture refused"));
+    }
+
+    #[test]
     fn retaining_an_ended_session_releases_the_controller_once() {
         let (trace, observed) = flume::unbounded();
         let (closed, closed_rx) = flume::unbounded();
@@ -1373,11 +1420,18 @@ mod remote_lifecycle_tests {
             }),
         }));
         let mut session = Session::spawn_remote("fake EOF".into(), connect, INITIAL, test_options(10));
+        let mut saw_ready = false;
         loop {
-            if matches!(session.events.recv_timeout(WAIT).unwrap(), SessionEvent::Exited) {
-                break;
+            match session.events.recv_timeout(WAIT).unwrap() {
+                SessionEvent::RemoteStart(RemoteStart::Connected) => {
+                    assert!(!saw_ready);
+                    saw_ready = true;
+                }
+                SessionEvent::Exited => break,
+                _ => {}
             }
         }
+        assert!(saw_ready, "even an immediate EOF follows the installed result");
         assert_eq!(observed.recv_timeout(WAIT), Ok(Trace::Resize(80, 24)));
         let term = session.term.clone();
         let baseline: String = (0..12).map(|col| {

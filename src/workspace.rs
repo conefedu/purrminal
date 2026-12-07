@@ -22,7 +22,7 @@ use crate::line_edit::{Entry, entry_run_at};
 use crate::session::SharedVault;
 use crate::panes::{Axis, Direction, PaneTree, divider_ratio};
 use crate::profile_picker::ProfilePicker;
-use crate::remote::{RemoteEvent, RemoteHub, LinkSlot};
+use crate::remote::{DirectRecent, RemoteEvent, RemoteHub, LinkSlot};
 use crate::remote::sftp_panel::{SftpEvent, SftpPanel};
 use crate::tabs::TabModel;
 use crate::terminal_copy::CopyDrag;
@@ -400,7 +400,7 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    fn spawn_terminal(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
+    fn spawn_terminal(&mut self, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
         let session = match TerminalView::spawn_session(profile, &self.config, &self.vault) {
             Ok(s) => s,
             Err(e) => {
@@ -410,16 +410,16 @@ impl Workspace {
         };
         // Pane ids are process-wide so tabs can move between windows.
         let id = workspace_windows::alloc_id();
-        self.install_session(id, session, profile, window, cx);
+        self.install_session(id, session, profile, recent, window, cx);
         Some(id)
     }
 
     /// Creates the view for `session` under pane `id` (new or replaced).
-    fn install_session(&mut self, id: u64, session: crate::session::Session, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+    fn install_session(&mut self, id: u64, session: crate::session::Session, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) {
         self.schemes.insert(id, profile.color_scheme.clone());
         self.remember_profile(id, profile);
         let view = cx.new(|cx| TerminalView::new(
-            session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), cx,
+            session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), recent, cx,
         ));
         self.attach_terminal(id, &view, window, cx);
         self.terminals.insert(id, view);
@@ -532,11 +532,11 @@ impl Workspace {
 
     fn on_remote_event(&mut self, _hub: &Entity<RemoteHub>, ev: &RemoteEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            RemoteEvent::Open { profile, link, split } => {
+            RemoteEvent::Open { profile, link, split, recent } => {
                 match self.prepared_session(link) {
                     Some(session) => {
                         let id = workspace_windows::alloc_id();
-                        self.install_session(id, session, profile, window, cx);
+                        self.install_session(id, session, profile, None, window, cx);
                         let placed = split.filter(|t| self.has_active_pane(*t)).is_some_and(|target| {
                             let tab = self.tabs.active_mut().expect("active tab checked");
                             let ok = tab.panes.split(target, Axis::Horizontal, id);
@@ -552,9 +552,10 @@ impl Workspace {
                         self.remote.update(cx, |hub, _| hub.bind_pane(id));
                     }
                     None => {
+                        let recent = recent.borrow_mut().take();
                         let ok = match split.filter(|t| self.has_active_pane(*t)) {
-                            Some(target) => self.split_profile(profile, Axis::Horizontal, target, window, cx),
-                            None => self.create_tab(profile, window, cx),
+                            Some(target) => self.split_profile(profile, Axis::Horizontal, target, recent, window, cx),
+                            None => self.create_tab(profile, recent, window, cx),
                         };
                         self.workspace_launch_failed = !ok;
                     }
@@ -567,7 +568,7 @@ impl Workspace {
                     return;
                 }
                 if let Some(session) = self.prepared_session(link) {
-                    self.install_session(*pane, session, profile, window, cx);
+                    self.install_session(*pane, session, profile, None, window, cx);
                     if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == *pane) {
                         self.sftp = None;
                         self._sftp_events = None;
@@ -622,8 +623,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn create_tab(&mut self, profile: &Profile, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.spawn_terminal(profile, window, cx) else { return false };
+    fn create_tab(&mut self, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.spawn_terminal(profile, recent, window, cx) else { return false };
         self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
         if self.tabs.len() > 1 {
             self.ix.tab_born.insert(id, Instant::now());
@@ -637,14 +638,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.workspace_launch_failed = !self.create_tab(&profile, window, cx);
+        self.workspace_launch_failed = !self.create_tab(&profile, None, window, cx);
         self.focus_active(window, cx);
     }
 
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.config.default_profile();
         let Some(focused) = self.tabs.active().map(|t| t.focused) else { return };
-        self.workspace_launch_failed = !self.split_profile(&profile, axis, focused, window, cx);
+        self.workspace_launch_failed = !self.split_profile(&profile, axis, focused, None, window, cx);
         self.focus_active(window, cx);
     }
 
@@ -657,13 +658,14 @@ impl Workspace {
         profile: &Profile,
         axis: Axis,
         target: u64,
+        recent: Option<DirectRecent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.has_active_pane(target) {
             return false;
         }
-        let Some(id) = self.spawn_terminal(profile, window, cx) else { return false };
+        let Some(id) = self.spawn_terminal(profile, recent, window, cx) else { return false };
         // Spawn is synchronous with workspace state. The preflight checked
         // this exact pane before allowing any connection to start.
         let tab = self.tabs.active_mut().expect("active tab checked before spawn");
@@ -1229,10 +1231,10 @@ impl Workspace {
             return;
         }
         let started = match intent.destination {
-            PickerDestination::NewTab => self.create_tab(&profile, window, cx),
+            PickerDestination::NewTab => self.create_tab(&profile, None, window, cx),
             PickerDestination::SplitRight => {
                 let Some(target) = intent.split_target else { return };
-                self.split_profile(&profile, Axis::Horizontal, target, window, cx)
+                self.split_profile(&profile, Axis::Horizontal, target, None, window, cx)
             }
         };
         if started {

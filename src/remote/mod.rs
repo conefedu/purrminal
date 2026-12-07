@@ -29,7 +29,7 @@ use purrminal_session::SessionParts;
 use purrminal_ssh::{HostKeyDecision, SshControl};
 
 use crate::config_file::ConfigFile;
-use crate::session::SharedVault;
+use crate::session::{RemoteStart, SharedVault};
 use connect::{AttemptHandle, Msg, Secrets};
 use text_field::TextField;
 
@@ -43,8 +43,9 @@ pub type LinkSlot = Rc<RefCell<Option<PreparedLink>>>;
 
 pub enum RemoteEvent {
     /// Open a tab. With a filled slot the session is already connected.
-    /// `split`: open beside this pane instead of in a new tab.
-    Open { profile: Profile, link: LinkSlot, split: Option<u64> },
+    /// `split`: open beside this pane instead of in a new tab. A direct
+    /// recent ticket is taken once by the workspace installing the new view.
+    Open { profile: Profile, link: LinkSlot, split: Option<u64>, recent: RefCell<Option<DirectRecent>> },
     /// Replace a pane's dead session with a reconnected one.
     Respawn { pane: u64, profile: Profile, link: LinkSlot },
     ConfigChanged(Config),
@@ -198,6 +199,24 @@ impl RecentHistory {
     }
 }
 
+/// One direct Remote Hub launch, not a profile/pane lookup performed after
+/// an async connect. Lives with the new TerminalView, including tab moves.
+pub struct DirectRecent {
+    history: RecentHistory,
+    profile_id: String,
+}
+
+impl DirectRecent {
+    pub(crate) fn finish(slot: &mut Option<Self>, result: RemoteStart) {
+        let Some(Self { history, profile_id }) = slot.take() else { return };
+        // Failures are shown in their terminal. Don't replace the last
+        // successful link time or convert a failed attempt into a history row.
+        if result == RemoteStart::Connected {
+            history.edit(true, |recent| recent.record(&profile_id, unix_now(), Outcome::Connected, None));
+        }
+    }
+}
+
 #[cfg(test)]
 mod shared_history_tests {
     use super::*;
@@ -226,6 +245,32 @@ mod shared_history_tests {
         assert_eq!(final_history.get("serial:b").unwrap().count, 1);
         assert_eq!(left.snapshot(), right.snapshot());
         assert_eq!(left.snapshot().as_ref(), &final_history);
+    }
+
+    #[::core::prelude::v1::test]
+    fn direct_result_is_consumed_at_most_once_and_failure_leaves_history_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.toml");
+        let history = RecentHistory::new(Some(&path));
+        let for_id = |id: &str| Some(DirectRecent { history: history.clone(), profile_id: id.into() });
+
+        let mut failed = for_id("serial:never-ready");
+        DirectRecent::finish(&mut failed, RemoteStart::Failed);
+        DirectRecent::finish(&mut failed, RemoteStart::Connected);
+        assert!(failed.is_none());
+        assert!(history.snapshot().profiles.is_empty());
+        assert!(!path.exists());
+
+        let mut ready = for_id("telnet:ready");
+        DirectRecent::finish(&mut ready, RemoteStart::Connected);
+        DirectRecent::finish(&mut ready, RemoteStart::Connected);
+        assert_eq!(history.snapshot().get("telnet:ready").unwrap().count, 1);
+        let before = std::fs::read(&path).unwrap();
+
+        let mut retry = for_id("telnet:ready");
+        DirectRecent::finish(&mut retry, RemoteStart::Failed);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(history.snapshot().get("telnet:ready").unwrap().outcome, Outcome::Connected);
     }
 
     #[::core::prelude::v1::test]
@@ -549,10 +594,15 @@ impl RemoteHub {
     /// SSH goes through the connect card; serial and telnet open directly.
     pub fn connect(&mut self, profile: Profile, _window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(profile.kind, ProfileKind::Ssh(_)) {
-            self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, None));
+            let recent = if matches!(profile.kind, ProfileKind::Serial(_) | ProfileKind::Telnet(_)) {
+                Some(DirectRecent { history: self.history.clone(), profile_id: profile.id.clone() })
+            } else {
+                self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, None));
+                None
+            };
             self.hide(cx);
             let split = self.pending_split.take();
-            cx.emit(RemoteEvent::Open { profile, link: Rc::default(), split });
+            cx.emit(RemoteEvent::Open { profile, link: Rc::default(), split, recent: RefCell::new(recent) });
             return;
         }
         let ProfileKind::Ssh(o) = &profile.kind else { unreachable!() };
@@ -685,7 +735,7 @@ impl RemoteHub {
         self.open = false;
         self.mode = Mode::Browse;
         let split = self.pending_split.take();
-        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))), split });
+        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))), split, recent: RefCell::new(None) });
         cx.notify();
     }
 

@@ -17,6 +17,7 @@ use gpui::prelude::FluentBuilder;
 use purrminal_config::{Bell, Config, CursorShape as CursorPreference, Profile, SessionEndBehavior};
 use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
+use crate::remote::DirectRecent;
 use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target};
 use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text};
 use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult};
@@ -239,6 +240,7 @@ struct MarkedLayout {
 
 pub struct TerminalView {
     session: Session,
+    direct_recent: Option<DirectRecent>,
     pub focus_handle: FocusHandle,
     pub title: String,
     default_title: String,
@@ -317,7 +319,7 @@ impl TerminalView {
 
     pub fn new(
         session: Session, profile: &Profile, config: &Config, font_size: f32,
-        pane_id: u64, copy_drag: Rc<CopyDrag>, cx: &mut Context<Self>,
+        pane_id: u64, copy_drag: Rc<CopyDrag>, direct_recent: Option<DirectRecent>, cx: &mut Context<Self>,
     ) -> Self {
         let title = profile.name.clone();
         let rx = session.events.clone();
@@ -355,6 +357,7 @@ impl TerminalView {
         });
         Self {
             session,
+            direct_recent,
             focus_handle: cx.focus_handle(),
             title: title.clone(),
             default_title: title,
@@ -436,6 +439,7 @@ impl TerminalView {
                 self.mouse_reports = [None; 3];
             }
             SessionEvent::ClipboardStore(s) => cx.write_to_clipboard(ClipboardItem::new_string(s)),
+            SessionEvent::RemoteStart(result) => DirectRecent::finish(&mut self.direct_recent, result),
             SessionEvent::Exited if !self.exited => {
                 self.exited = true;
                 self.mouse_reports = [None; 3];
