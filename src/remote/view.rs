@@ -741,7 +741,7 @@ impl RemoteHub {
             .into_any_element()
     }
 
-    fn render_browse(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_browse(&mut self, compact_footer: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let rows: Vec<AnyElement> = self.rows.clone().iter().enumerate().map(|(i, r)| self.render_row(i, r, cx)).collect();
@@ -808,12 +808,43 @@ impl RemoteHub {
                     )
                     .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_detail(cx))),
             )
-            .child(self.render_footer(&[("↑↓", l10n.t("select")), ("↵", l10n.t("connect")), ("Tab", l10n.t("quick connect")), ("Ctrl+N", l10n.t("new")), ("Ctrl+E", l10n.t("edit")), ("Ctrl+D", l10n.t("pin")), ("Ctrl+I", l10n.t("import")), ("Esc", l10n.t("close"))]))
+            .child(self.render_footer(compact_footer, &[("↑↓", l10n.t("select")), ("↵", l10n.t("connect")), ("Tab", l10n.t("quick connect")), ("Ctrl+N", l10n.t("new")), ("Ctrl+E", l10n.t("edit")), ("Ctrl+D", l10n.t("pin")), ("Ctrl+I", l10n.t("import")), ("Esc", l10n.t("close"))]))
     }
 
-    fn render_footer(&self, hints: &[(&str, &str)]) -> impl IntoElement {
+    fn render_footer(&self, compact: bool, hints: &[(&str, &str)]) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
+        let message = |m: &String| {
+            div().font_family(MONO).text_size(px(11.)).text_color(hx(tc.signal)).child(m.clone())
+        };
+        if compact {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .min_w_0()
+                .min_h(px(32.))
+                .gap(px(5.))
+                .pl(px(18.))
+                // The plate's diagonal bottom corner masks the rightmost pixels.
+                .pr(px(cut::XL + 4.))
+                .py(px(7.))
+                .border_t_1()
+                .border_color(hx(tc.line))
+                .bg(hx(tc.chrome))
+                .child(
+                    div().flex().flex_wrap().items_center().min_w_0()
+                        .gap_x(px(12.)).gap_y(px(5.))
+                        .children(hints.iter().map(|(k, w)| {
+                            l10n.hint(k, w).flex_shrink_0().whitespace_nowrap()
+                        })),
+                )
+                // Alerts still show the full message; a footer message never
+                // pushes shortcut pairs off-screen.
+                .when_some(self.toast.as_ref(), |d, (m, _)| {
+                    d.child(message(m).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+                });
+        }
         div()
             .flex()
             .items_center()
@@ -825,7 +856,7 @@ impl RemoteHub {
             .bg(hx(tc.chrome))
             .children(hints.iter().map(|(k, w)| l10n.hint(k, w)))
             .child(div().flex_1())
-            .when_some(self.toast.as_ref(), |d, (m, _)| d.child(div().font_family(MONO).text_size(px(11.)).text_color(hx(tc.signal)).child(m.clone())))
+            .when_some(self.toast.as_ref(), |d, (m, _)| d.child(message(m)))
     }
 
     // ---------------------------------------------------------- connect card
@@ -1142,7 +1173,7 @@ impl RemoteHub {
         }
     }
 
-    fn render_edit(&self, edit: &EditState, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_edit(&self, edit: &EditState, compact_footer: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let fields = edit.draft.fields();
@@ -1323,7 +1354,7 @@ impl RemoteHub {
                             .when(!edit.errors.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(hx(tc.danger)).child(l10n.tf("{} field(s) need attention", &[&edit.errors.len()])))),
                     ),
             )
-            .child(self.render_footer(&[("Tab", l10n.t("next field")), ("←→", l10n.t("change option")), ("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), ("Esc", l10n.t("discard"))]))
+            .child(self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("←→", l10n.t("change option")), ("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), ("Esc", l10n.t("discard"))]))
     }
 
     // ------------------------------------------------------------- alerts
@@ -1384,7 +1415,7 @@ impl RemoteHub {
 }
 
 impl Render for RemoteHub {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tc = tk();
         if !self.open {
             return match self.render_alerts(cx) {
@@ -1392,13 +1423,16 @@ impl Render for RemoteHub {
                 None => div().into_any_element(),
             };
         }
+        // At 92% of a narrow viewport the full single-row footer can
+        // exceed the plate width, especially in English.
+        let compact_footer = window.viewport_size().width < px(900.);
         let content: AnyElement = match &self.mode {
-            Mode::Browse => self.render_browse(cx).into_any_element(),
+            Mode::Browse => self.render_browse(compact_footer, cx).into_any_element(),
             Mode::Edit(e) => {
                 let e: &EditState = e;
                 // Render needs &self and the edit state together.
                 let e = EditState { draft: e.draft.clone(), field: e.field, errors: e.errors.clone(), save_error: e.save_error.clone(), buffer: e.buffer.clone() };
-                self.render_edit(&e, cx).into_any_element()
+                self.render_edit(&e, compact_footer, cx).into_any_element()
             }
             Mode::Connect(_) => {
                 let Mode::Connect(card) = std::mem::replace(&mut self.mode, Mode::Browse) else { unreachable!() };
