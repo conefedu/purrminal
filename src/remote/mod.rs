@@ -299,8 +299,11 @@ mod shared_history_tests {
 const TICK: Duration = Duration::from_millis(120);
 
 impl RemoteHub {
+    fn translator(&self) -> i18n::Translator {
+        i18n::Translator(crate::i18n::Locale::for_config(&self.config))
+    }
+
     pub fn new(config: Config, file: ConfigFile, vault: SharedVault, cx: &mut Context<Self>) -> Self {
-        i18n::set_locale(&config);
         let recents_path = match &file {
             ConfigFile::Writable { path, .. } => Some(path.with_file_name("recents.toml")),
             _ => None,
@@ -352,7 +355,6 @@ impl RemoteHub {
 
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         self.config = config;
-        i18n::set_locale(&self.config);
         self.imports.retain(|p| self.config.profile(&p.id).is_none());
         self.catalog = Catalog::with_imports(&self.config, &self.imports);
         self.refresh_rows();
@@ -443,7 +445,7 @@ impl RemoteHub {
         }
         let keep = self.selected_id();
         if self.persist(next, cx).is_ok() {
-            self.flash(i18n::tf("Imported {} host(s) from ~/.ssh/config", &[&n]));
+            self.flash(self.translator().tf("Imported {} host(s) from ~/.ssh/config", &[&n]));
         }
         if let Some(id) = keep {
             if let Some(i) = self.rows.iter().position(|r| r.profile_id() == Some(id.as_str())) {
@@ -546,7 +548,7 @@ impl RemoteHub {
         let fav = p.favorite;
         let name = p.name.clone();
         if self.persist(config, cx).is_ok() {
-            self.flash(if fav { i18n::tf("★ {} pinned", &[&name]) } else { i18n::tf("{} unpinned", &[&name]) });
+            self.flash(if fav { self.translator().tf("★ {} pinned", &[&name]) } else { self.translator().tf("{} unpinned", &[&name]) });
         }
     }
 
@@ -559,10 +561,10 @@ impl RemoteHub {
             Ok(_) => Ok(()),
             Err(e) => {
                 let msg = match e {
-                    crate::config_file::SaveFailure::Blocked => i18n::t("Saved for this session only (settings file is read-only)"),
-                    crate::config_file::SaveFailure::Changed => i18n::t("Settings file changed on disk; change kept for this session"),
-                    crate::config_file::SaveFailure::Busy => i18n::t("Settings are being saved elsewhere; try again"),
-                    crate::config_file::SaveFailure::Other => i18n::t("Could not write the settings file"),
+                    crate::config_file::SaveFailure::Blocked => self.translator().t("Saved for this session only (settings file is read-only)"),
+                    crate::config_file::SaveFailure::Changed => self.translator().t("Settings file changed on disk; change kept for this session"),
+                    crate::config_file::SaveFailure::Busy => self.translator().t("Settings are being saved elsewhere; try again"),
+                    crate::config_file::SaveFailure::Other => self.translator().t("Could not write the settings file"),
                 };
                 self.flash(msg);
                 Err(msg.into())
@@ -579,7 +581,7 @@ impl RemoteHub {
                 self.connect(profile, window, cx);
             }
             Err(e) => {
-                self.quick_error = Some(i18n::quick_error(&e));
+                self.quick_error = Some(self.translator().quick_error(&e));
                 cx.notify();
             }
         }
@@ -722,7 +724,7 @@ impl RemoteHub {
         let profile = card.profile.clone();
         let secrets = card.secrets.clone();
         for e in &session.forward_errors {
-            self.toast = Some((i18n::tf("forward failed: {}", &[&e]), Instant::now()));
+            self.toast = Some((self.translator().tf("forward failed: {}", &[&e]), Instant::now()));
         }
         let control = session.control();
         let description = match &profile.kind {
@@ -892,7 +894,7 @@ impl RemoteHub {
             }
         }
         for (pane, profile, link) in respawn {
-            self.flash(i18n::tf("{} reconnected", &[&profile.name]));
+            self.flash(self.translator().tf("{} reconnected", &[&profile.name]));
             cx.emit(RemoteEvent::Respawn { pane, profile, link: Rc::new(RefCell::new(Some(link))) });
             dirty = true;
         }
@@ -1024,7 +1026,7 @@ impl RemoteHub {
             self.selected = Some(i);
             self.scroll.scroll_to_item(i);
         }
-        self.flash(i18n::tf("{} saved", &[&profile.name]));
+        self.flash(self.translator().tf("{} saved", &[&profile.name]));
         if connect_after {
             self.connect(profile, window, cx);
         }
@@ -1037,7 +1039,7 @@ impl RemoteHub {
         let Some(i) = next.profiles.iter().position(|p| p.id == id) else { return };
         let gone = next.profiles.remove(i);
         let _ = self.persist(next, cx);
-        self.flash(i18n::tf("{} deleted", &[&gone.name]));
+        self.flash(self.translator().tf("{} deleted", &[&gone.name]));
     }
 }
 

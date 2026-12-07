@@ -324,6 +324,10 @@ impl Workspace {
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let for_hub = config.clone();
         self.remote.update(cx, |hub, cx| hub.set_config(for_hub, cx));
+        if let Some(panel) = &self.sftp {
+            let locale = Locale::for_config(&config);
+            panel.update(cx, |panel, cx| panel.set_locale(locale, cx));
+        }
         if config.terminal.bell != self.config.terminal.bell {
             self.clear_bell_cue();
             self.bell_rearm_at = None;
@@ -607,7 +611,8 @@ impl Workspace {
             return;
         };
         let title = self.terminals.get(&pane).map(|t| t.read(cx).title.clone()).unwrap_or_default();
-        let panel = cx.new(|cx| SftpPanel::new(pane, title, control, cx));
+        let locale = self.locale();
+        let panel = cx.new(|cx| SftpPanel::new(pane, title, control, locale, cx));
         let sub = cx.subscribe_in(&panel, window, |this, _, ev: &SftpEvent, window, cx| match ev {
             SftpEvent::Close => {
                 this.sftp = None;
@@ -2118,7 +2123,7 @@ impl Workspace {
             .when_some(bell, |row, label| row.child(chip("vector-bell-cue", label)))
             .child(div().flex_1().min_w_0())
             .when_some(link_stats.filter(|_| !compact_chrome), |row, stats| row
-                .children(crate::remote::status::segments(&stats, width))
+                .children(crate::remote::status::segments(&stats, width, self.locale()))
                 .child(crate::design::components::slash(c.line_strong, 12.)))
             .when(!compact_chrome, |row| row.child(micro(div()).flex_shrink_0().child(layout)))
             .when(!compact_chrome && width >= px(720.), |row| row

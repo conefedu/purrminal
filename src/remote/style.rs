@@ -6,6 +6,8 @@
 
 use gpui::*;
 
+use super::i18n::Translator;
+
 pub use crate::design::components::{self as dc, ButtonKind, Tone};
 pub use crate::design::tokens::{cut, elevation, mix, Colors, Cuts};
 
@@ -25,12 +27,6 @@ pub fn hxa(c: u32, a: f32) -> Hsla {
     dc::hx_a(c, a)
 }
 
-/// Upper-cased data label (design-system caps).
-/// Translated through the remote catalog first (`super::i18n::t`).
-pub fn caps(s: &str) -> SharedString {
-    dc::caps(super::i18n::t(s))
-}
-
 /// Color behind the hub's modal plates: the scrim laid over the canvas.
 pub fn scrim_backdrop() -> u32 {
     mix(tk().canvas, tk().scrim, 0.82)
@@ -44,21 +40,6 @@ pub fn plate(cuts: f32, fill: u32, backdrop: u32, elev: crate::design::tokens::E
 /// Chamfered design-system button.
 pub fn button(id: impl Into<ElementId>, text: &str, kind: ButtonKind, backdrop: u32) -> dc::Button {
     dc::button(id, text.to_string(), kind).on(backdrop)
-}
-
-/// Tiny caps label (`LINK`, `LATENCY`).
-pub fn label(s: &str) -> Div {
-    div().text_size(px(9.5)).text_color(hx(tk().text_faint)).font_family(MONO).child(caps(s))
-}
-
-/// A key/value readout: faint caps key over a mono value.
-pub fn readout(key: &str, value: impl Into<SharedString>, tone: u32) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(label(key))
-        .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tone)).child(value.into()))
 }
 
 /// Corner registration brackets (design system), inside a `relative()` parent.
@@ -76,28 +57,51 @@ pub fn meter(fraction: f32, segments: usize, on: u32, width: f32) -> Div {
     }))
 }
 
-/// Small outlined badge.
-pub fn badge(text: &str, color: u32) -> Div {
-    div()
-        .px(px(5.))
-        .py(px(0.5))
-        .border_1()
-        .border_color(hxa(color, 0.45))
-        .bg(hxa(color, 0.08))
-        .text_color(hx(color))
-        .font_family(MONO)
-        .text_size(px(9.5))
-        .child(caps(text))
-}
-
 /// Keycap (design system).
 pub fn kbd(key: &str) -> Div {
     dc::kbd(key.to_string())
 }
 
-/// A row of keyboard hints for the footer.
-pub fn hint(key: &str, what: &str) -> Div {
-    div().flex().items_center().gap(px(5.)).child(kbd(key)).child(div().text_size(px(11.)).text_color(hx(tk().text_faint)).child(super::i18n::t(what).to_string()))
+impl Translator {
+    /// Upper-cased data label (design-system caps).
+    /// Translated with the current interface owner locale.
+    pub(super) fn caps(self, s: &str) -> SharedString {
+        dc::caps(self.t(s))
+    }
+
+    /// Tiny caps label (`LINK`, `LATENCY`).
+    pub(super) fn label(self, s: &str) -> Div {
+        div().text_size(px(9.5)).text_color(hx(tk().text_faint)).font_family(MONO).child(self.caps(s))
+    }
+
+    /// A key/value readout: faint caps key over a mono value.
+    pub(super) fn readout(self, key: &str, value: impl Into<SharedString>, tone: u32) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(self.label(key))
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(tone)).child(value.into()))
+    }
+
+    /// Small outlined badge.
+    pub(super) fn badge(self, text: &str, color: u32) -> Div {
+        div()
+            .px(px(5.))
+            .py(px(0.5))
+            .border_1()
+            .border_color(hxa(color, 0.45))
+            .bg(hxa(color, 0.08))
+            .text_color(hx(color))
+            .font_family(MONO)
+            .text_size(px(9.5))
+            .child(self.caps(text))
+    }
+
+    /// A row of keyboard hints for the footer.
+    pub(super) fn hint(self, key: &str, what: &str) -> Div {
+        div().flex().items_center().gap(px(5.)).child(kbd(key)).child(div().text_size(px(11.)).text_color(hx(tk().text_faint)).child(self.t(what).to_string()))
+    }
 }
 
 /// Kind glyph shown in profile rows.
@@ -126,13 +130,15 @@ pub fn parse_color(s: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{caps, parse_color};
+    use super::{Translator, parse_color};
+    use crate::i18n::Locale;
 
     #[test]
     fn colors_and_caps() {
         assert_eq!(parse_color("#ff8800"), Some(0xff8800));
         assert_eq!(parse_color("#f80"), Some(0xff8800));
         assert_eq!(parse_color("red"), None);
-        assert_eq!(caps(&"ab".to_string()).to_string(), "AB");
+        let raw = "ab";
+        assert_eq!(Translator(Locale::English).caps(raw).to_string(), "AB");
     }
 }

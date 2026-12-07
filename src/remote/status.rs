@@ -4,7 +4,8 @@
 use gpui::*;
 use purrminal_remote::humanize;
 
-use super::i18n::t;
+use crate::i18n::Locale;
+use super::i18n::Translator;
 use super::style::{dc, tk, Tone};
 use super::LinkStats;
 
@@ -22,28 +23,29 @@ pub fn latency_tone(ms: u32) -> Tone {
 }
 
 /// Segments, widest-first droppable: cipher goes first on narrow windows.
-pub fn segments(s: &LinkStats, width: Pixels) -> Vec<AnyElement> {
+pub fn segments(s: &LinkStats, width: Pixels, locale: Locale) -> Vec<AnyElement> {
+    let l10n = Translator(locale);
     let c = tk();
     let mut out: Vec<AnyElement> = vec![];
     let sep = || dc::slash(c.line_strong, 12.).into_any_element();
     let (state, tone) = match s.state {
-        "live" => (t("Live"), Tone::Success),
-        "retry" => (t("Retrying"), Tone::Signal),
-        _ => (t("Down"), Tone::Danger),
+        "live" => (l10n.t("Live"), Tone::Success),
+        "retry" => (l10n.t("Retrying"), Tone::Signal),
+        _ => (l10n.t("Down"), Tone::Danger),
     };
-    out.push(dc::status_segment(t("SSH"), state.to_string(), Some(tone)).into_any_element());
+    out.push(dc::status_segment(l10n.t("SSH"), state.to_string(), Some(tone)).into_any_element());
     out.push(sep());
     let rtt = s.rtt_ms.map(|ms| format!("{ms} ms")).unwrap_or_else(|| "…".into());
-    out.push(dc::status_segment(t("RTT"), rtt, s.rtt_ms.map(latency_tone)).into_any_element());
+    out.push(dc::status_segment(l10n.t("RTT"), rtt, s.rtt_ms.map(latency_tone)).into_any_element());
     if width >= px(900.) {
         if let Some(cipher) = &s.cipher {
             out.push(sep());
-            out.push(dc::status_segment(t("Cipher"), short_cipher(cipher).to_string(), None).id("status-cipher").tooltip(dc::tooltip(s.kex.clone().unwrap_or_default(), None)).into_any_element());
+            out.push(dc::status_segment(l10n.t("Cipher"), short_cipher(cipher).to_string(), None).id("status-cipher").tooltip(dc::tooltip(s.kex.clone().unwrap_or_default(), None)).into_any_element());
         }
     }
     out.push(sep());
-    out.push(dc::status_segment(t("In"), format!("↓ {}", humanize::bytes(s.rx)), None).into_any_element());
-    out.push(dc::status_segment(t("Out"), format!("↑ {}", humanize::bytes(s.tx)), None).into_any_element());
+    out.push(dc::status_segment(l10n.t("In"), format!("↓ {}", humanize::bytes(s.rx)), None).into_any_element());
+    out.push(dc::status_segment(l10n.t("Out"), format!("↑ {}", humanize::bytes(s.tx)), None).into_any_element());
     out
 }
 

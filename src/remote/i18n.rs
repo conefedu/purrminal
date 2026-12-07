@@ -2,106 +2,90 @@
 //! editor, SFTP panel, alerts, status segments).
 //!
 //! English literals are the keys. `t("…")` returns the translation for the
-//! active UI language; `tf("… {} …", &[&x])` translates a template then
+//! owner's UI language; `tf("… {} …", &[&x])` translates a template then
 //! fills `{}` in order. A test scans the remote sources and fails if any
 //! `t("…")`/`tf("…")` literal lacks a translation.
 
 use std::fmt::Display;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use purrminal_config::Config;
+use crate::i18n::Locale;
 use purrminal_remote::catalog::CatalogSection;
 
-static ZH: AtomicBool = AtomicBool::new(false);
+/// A cheap, immutable language selector belonging to one UI owner.
+#[derive(Clone, Copy)]
+pub(super) struct Translator(pub(super) Locale);
 
-/// Follows `appearance.language` (same rule as the app catalog).
-pub fn set_locale(config: &Config) {
-    ZH.store(crate::i18n::Locale::for_config(config) == crate::i18n::Locale::SimplifiedChinese, Ordering::Relaxed);
-}
-
-pub fn set_chinese(on: bool) {
-    ZH.store(on, Ordering::Relaxed);
-}
-
-pub fn is_chinese() -> bool {
-    ZH.load(Ordering::Relaxed)
-}
-
-pub fn t(en: &str) -> &str {
-    if !is_chinese() {
-        return en;
+impl Translator {
+    pub(super) fn t(self, en: &str) -> &str {
+        if self.0 != Locale::SimplifiedChinese {
+            return en;
+        }
+        zh(en).unwrap_or(en)
     }
-    zh(en).unwrap_or(en)
-}
 
-/// Built-in catalog headings are translated and styled in caps. User group
-/// names are data rather than translation keys, including names like Recent.
-pub(super) fn catalog_header(section: &CatalogSection, title: &str) -> String {
-    catalog_header_text(section, title, is_chinese())
-}
+    /// Built-in catalog headings are translated and styled in caps. User group
+    /// names are data rather than translation keys, including names like Recent.
+    pub(super) fn catalog_header(self, section: &CatalogSection, title: &str) -> String {
+        if matches!(section, CatalogSection::Named(_)) {
+            return title.to_owned();
+        }
+        self.t(title).to_uppercase()
+    }
 
-fn catalog_header_text(section: &CatalogSection, title: &str, chinese: bool) -> String {
-    if matches!(section, CatalogSection::Named(_)) {
-        return title.to_owned();
+    /// For runtime strings from the model crates (error titles, field and stage
+    /// labels): exact match, else `"<title> (via host)"` translated piecewise.
+    pub(super) fn td(self, s: &str) -> String {
+        if self.0 != Locale::SimplifiedChinese {
+            return s.to_string();
+        }
+        if let Some(z) = zh(s) {
+            return z.to_string();
+        }
+        if let Some((head, via)) = s.split_once(" (via ") {
+            if let Some(z) = zh(head) {
+                return format!("{z}（经由 {}", via.replace(')', "）"));
+            }
+        }
+        s.to_string()
     }
-    let localized = if chinese { zh(title).unwrap_or(title) } else { title };
-    localized.to_uppercase()
-}
 
-/// For runtime strings from the model crates (error titles, field and stage
-/// labels): exact match, else `"<title> (via host)"` translated piecewise.
-pub fn td(s: &str) -> String {
-    if !is_chinese() {
-        return s.to_string();
+    pub(super) fn tf(self, template: &str, args: &[&dyn Display]) -> String {
+        let mut out = String::new();
+        let mut parts = self.t(template).split("{}");
+        if let Some(first) = parts.next() {
+            out.push_str(first);
+        }
+        for (i, part) in parts.enumerate() {
+            if let Some(a) = args.get(i) {
+                out.push_str(&a.to_string());
+            }
+            out.push_str(part);
+        }
+        out
     }
-    if let Some(z) = zh(s) {
-        return z.to_string();
-    }
-    if let Some((head, via)) = s.split_once(" (via ") {
-        if let Some(z) = zh(head) {
-            return format!("{z}（经由 {}", via.replace(')', "）"));
+
+    /// Quick-connect parse errors.
+    pub(super) fn quick_error(self, e: &purrminal_remote::quick::QuickError) -> String {
+        use purrminal_remote::quick::QuickError as Q;
+        match e {
+            Q::Empty => self.t("type user@host:port").to_string(),
+            Q::BadPort(p) => self.tf("port \"{}\" must be 1-65535", &[p]),
+            Q::BadHost(h) => self.tf("\"{}\" is not a valid host", &[h]),
+            Q::BadBaud(b) => self.tf("baud rate \"{}\" is not a number", &[b]),
         }
     }
-    s.to_string()
-}
 
-pub fn tf(template: &str, args: &[&dyn Display]) -> String {
-    let mut out = String::new();
-    let mut parts = t(template).split("{}");
-    if let Some(first) = parts.next() {
-        out.push_str(first);
-    }
-    for (i, part) in parts.enumerate() {
-        if let Some(a) = args.get(i) {
-            out.push_str(&a.to_string());
+    /// "3m ago" / "3 分钟前".
+    pub(super) fn ago(self, secs: u64) -> String {
+        if self.0 != Locale::SimplifiedChinese {
+            return purrminal_remote::humanize::ago(secs);
         }
-        out.push_str(part);
-    }
-    out
-}
-
-/// Quick-connect parse errors.
-pub fn quick_error(e: &purrminal_remote::quick::QuickError) -> String {
-    use purrminal_remote::quick::QuickError as Q;
-    match e {
-        Q::Empty => t("type user@host:port").to_string(),
-        Q::BadPort(p) => tf("port \"{}\" must be 1-65535", &[p]),
-        Q::BadHost(h) => tf("\"{}\" is not a valid host", &[h]),
-        Q::BadBaud(b) => tf("baud rate \"{}\" is not a number", &[b]),
-    }
-}
-
-/// "3m ago" / "3 分钟前".
-pub fn ago(secs: u64) -> String {
-    if !is_chinese() {
-        return purrminal_remote::humanize::ago(secs);
-    }
-    match secs {
-        0..=4 => "刚刚".into(),
-        5..=59 => format!("{secs} 秒前"),
-        60..=3599 => format!("{} 分钟前", secs / 60),
-        3600..=86_399 => format!("{} 小时前", secs / 3600),
-        _ => format!("{} 天前", secs / 86_400),
+        match secs {
+            0..=4 => "刚刚".into(),
+            5..=59 => format!("{secs} 秒前"),
+            60..=3599 => format!("{} 分钟前", secs / 60),
+            3600..=86_399 => format!("{} 小时前", secs / 3600),
+            _ => format!("{} 天前", secs / 86_400),
+        }
     }
 }
 
@@ -182,9 +166,6 @@ mod tests {
         "no agent (SSH_AUTH_SOCK unset)",
     ];
 
-    /// The locale is process-global; tests that flip it take this lock.
-    static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn catalog_header_only_translates_and_capitalizes_builtin_labels() {
         use CatalogSection::{Favorites, Imported, Named, Recent, Results, Ungrouped};
@@ -195,36 +176,43 @@ mod tests {
             (Ungrouped, "Ungrouped", "未分组"),
             (Imported, "From ~/.ssh/config", "来自 ~/.ssh/config"),
         ] {
-            assert_eq!(catalog_header_text(&section, en, false), en.to_uppercase());
-            assert_eq!(catalog_header_text(&section, en, true), zh.to_uppercase());
+            assert_eq!(Translator(Locale::English).catalog_header(&section, en), en.to_uppercase());
+            assert_eq!(Translator(Locale::SimplifiedChinese).catalog_header(&section, en), zh.to_uppercase());
             let named = Named(format!("§{}", en.to_lowercase()));
-            assert_eq!(catalog_header_text(&named, en, false), en);
-            assert_eq!(catalog_header_text(&named, en, true), en);
+            assert_eq!(Translator(Locale::English).catalog_header(&named, en), en);
+            assert_eq!(Translator(Locale::SimplifiedChinese).catalog_header(&named, en), en);
         }
         let named = Named("case-sensitive-demo".into());
-        assert_eq!(catalog_header_text(&named, "MiXeD 工区", true), "MiXeD 工区");
+        assert_eq!(Translator(Locale::SimplifiedChinese).catalog_header(&named, "MiXeD 工区"), "MiXeD 工区");
     }
 
     #[test]
     fn runtime_strings_have_translations() {
-        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
         let missing: Vec<_> = RUNTIME.iter().filter(|s| zh(s).is_none()).collect();
         assert!(missing.is_empty(), "untranslated: {missing:#?}");
-        set_chinese(true);
-        assert_eq!(td("Connection refused (via j@b:22)"), "连接被拒绝（经由 j@b:22）");
-        set_chinese(false);
+        assert_eq!(Translator(Locale::SimplifiedChinese).td("Connection refused (via j@b:22)"), "连接被拒绝（经由 j@b:22）");
+    }
+
+    #[test]
+    fn retained_sibling_locales_do_not_interfere() {
+        let en = Translator(Locale::English);
+        let zh = Translator(Locale::SimplifiedChinese);
+        assert_eq!(en.t("Quick connect"), "Quick connect");
+        assert_eq!(zh.t("Quick connect"), "快速连接");
+        assert_eq!(en.t("Connections"), "Connections");
+        assert_eq!(zh.t("Connections"), "连接");
+        assert_eq!(en.quick_error(&purrminal_remote::quick::QuickError::Empty), "type user@host:port");
+        assert_eq!(zh.t("Quick connect"), "快速连接");
+        assert_eq!(en.t("Quick connect"), "Quick connect");
     }
 
     #[test]
     fn templates_keep_placeholders() {
-        let _g = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
         for (en, zh) in ZH_TABLE {
             assert_eq!(en.matches("{}").count(), zh.matches("{}").count(), "{en}");
         }
-        set_chinese(true);
-        assert_eq!(tf("Imported {} host(s) from ~/.ssh/config", &[&2]), "已从 ~/.ssh/config 导入 2 台主机");
-        assert_eq!(ago(120), "2 分钟前");
-        set_chinese(false);
-        assert_eq!(t("Connect"), "Connect");
+        assert_eq!(Translator(Locale::SimplifiedChinese).tf("Imported {} host(s) from ~/.ssh/config", &[&2]), "已从 ~/.ssh/config 导入 2 台主机");
+        assert_eq!(Translator(Locale::SimplifiedChinese).ago(120), "2 分钟前");
+        assert_eq!(Translator(Locale::English).t("Connect"), "Connect");
     }
 }
