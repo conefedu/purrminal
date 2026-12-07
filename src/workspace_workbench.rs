@@ -503,10 +503,10 @@ impl Workspace {
             .child(diagram)
     }
 
-    fn render_swap_controls(&self, deck: &Deck, tab: u64, cx: &mut Context<Self>) -> Div {
+    fn render_swap_controls(&self, deck: &Deck, tab: u64, cx: &mut Context<Self>) -> (Div, bool) {
         let Some(active) = self.swap_tab(tab, deck.pane, cx) else {
-            return div().p_3().text_sm().text_color(rgb(SUBTLE())).bg(rgb(WELL()))
-                .child(self.tr("The source pane is no longer available."));
+            return (div().p_3().text_sm().text_color(rgb(SUBTLE())).bg(rgb(WELL()))
+                .child(self.tr("The source pane is no longer available.")), false);
         };
         let source = deck.pane;
         let selected = deck.swap_destination();
@@ -544,34 +544,37 @@ impl Workspace {
             _ => "Click a pane or use the arrow keys to choose a destination.",
         };
         let valid_choice = selected.filter(|_| target_number.is_some());
-        div().flex().flex_col().gap_2().text_xs()
+        let can_confirm = valid_choice.is_some();
+        let controls = div().flex().flex_col().gap_2().text_xs()
             .child(div().flex().gap_3()
                 .child(div().text_color(rgb(crate::design::tk().c.signal)).child(format!("{} {source_number:02}", self.tr("SOURCE"))))
                 .child(div().text_color(rgb(TEAL())).child(target_number.map_or_else(|| format!("{} —", self.tr("TARGET")), |n| format!("{} {n:02}", self.tr("TARGET"))))))
             .child(diagram)
             .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
             .child(div().flex().justify_end()
-                .child(deck_confirm_button("apply-pane-swap", valid_choice.is_some())
+                .child(deck_confirm_button("apply-pane-swap", can_confirm)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(destination) = valid_choice {
                             this.use_deck(Choice::SwapPanes { tab, destination }, window, cx);
                         }
                     }))
-                    .child(self.tr("Apply swap"))))
+                    .child(self.tr("Apply swap"))));
+        (controls, can_confirm)
     }
 
-    fn render_tab_name_controls(&self, deck: &Deck, id: u64, cx: &mut Context<Self>) -> Div {
+    fn render_tab_name_controls(&self, deck: &Deck, id: u64, cx: &mut Context<Self>) -> (Div, bool) {
         let validation = tab_name(deck.search.text());
-        let enabled = validation.is_ok() && !deck.search.composition.active();
+        let can_confirm = validation.is_ok() && !deck.search.composition.active();
         let help = validation.err().unwrap_or(self.tr("Blank uses the terminal title."));
-        div().flex().flex_col().gap_2().text_xs()
+        let controls = div().flex().flex_col().gap_2().text_xs()
             .child(div().text_color(rgb(SUBTLE())).child(self.tr(help)))
             .child(div().flex().justify_end()
-                .child(deck_confirm_button("save-tab-name", enabled)
+                .child(deck_confirm_button("save-tab-name", can_confirm)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.use_deck(Choice::SaveTabName(id), window, cx);
                     }))
-                    .child(self.tr("Save name"))))
+                    .child(self.tr("Save name"))));
+        (controls, can_confirm)
     }
 
     pub(super) fn render_deck(
@@ -638,9 +641,7 @@ impl Workspace {
             }).collect(),
             Scope::RenameTab(_) | Scope::SwapPanes(_) => Vec::new(),
         };
-        // Search scopes only advertise confirmation for an eligible selection.
-        let show_execute_hint = !search_modes
-            || rows.iter().any(|(_, _, _, _, available, selected)| *available && *selected);
+        let show_search_execute_hint = rows.iter().any(|(_, _, _, _, available, selected)| *available && *selected);
         let position = selected - start;
         let viewport = window.viewport_size();
         let scope = deck.scope;
@@ -751,6 +752,25 @@ impl Workspace {
         let pane_label = format!("{} {tab:02}  /  {} {pane:02}", self.tr("TAB"), self.tr("PANE"));
         let execute_hint = format!("{} {}", if cfg!(target_os = "macos") { "⌘+Enter" } else { "Ctrl+Enter" },
             match deck.scope { Scope::Sessions => self.tr("jump"), Scope::Actions => self.tr("run"), Scope::RenameTab(_) => self.tr("save"), Scope::SwapPanes(_) => self.tr("apply") });
+        // In edit scopes the button and the keyboard hint share a single
+        // rendered eligibility decision. The command still rechecks on use.
+        let edit_controls = match deck.scope {
+            Scope::RenameTab(id) => Some(self.render_tab_name_controls(deck, id, cx)),
+            Scope::SwapPanes(id) => Some(self.render_swap_controls(deck, id, cx)),
+            Scope::Actions | Scope::Sessions => None,
+        };
+        let show_execute_hint = edit_controls.as_ref().map_or(show_search_execute_hint, |(_, can_confirm)| *can_confirm);
+        let footer = div().flex().flex_shrink_0().justify_between().gap_2().text_xs().text_color(rgb(SUBTLE()))
+            .child(if rename.is_some() { self.tr("Esc cancel") }
+                else if swap.is_some() { self.tr("↑↓ Select  ·  Esc cancel") }
+                else if total > page { self.tr("↑↓ Select  ·  PgUp/PgDn Page  ·  Esc back") }
+                else { self.tr("↑↓ Select  ·  Esc back") });
+        let footer = if show_execute_hint {
+            footer.child(execute_hint)
+        } else if !search_modes {
+            // Preserve the localized label's layout slot while it cannot act.
+            footer.child(div().invisible().child(execute_hint))
+        } else { footer };
         div().absolute().inset_0().id("deck-backdrop").occlude().flex().justify_center()
             .items_start().pt_3().px_3().bg(rgba(crate::design::tokens::alpha(crate::design::tk().c.scrim, 0.43)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -803,13 +823,7 @@ impl Workspace {
                 .when(numbering_changed, |d| d.child(div().flex_shrink_0().text_xs().text_color(rgb(crate::design::tk().c.signal))
                     .child(self.tr("Positions changed · reopen Sessions to refresh number search"))))
                 .when(search_modes, |d| d.child(content))
-                .when_some(swap, |d, id| d.child(self.render_swap_controls(deck, id, cx)))
-                .when_some(rename, |d, id| d.child(self.render_tab_name_controls(deck, id, cx)))
-                .child(div().flex().flex_shrink_0().justify_between().gap_2().text_xs().text_color(rgb(SUBTLE()))
-                    .child(if rename.is_some() { self.tr("Esc cancel") }
-                        else if swap.is_some() { self.tr("↑↓ Select  ·  Esc cancel") }
-                        else if total > page { self.tr("↑↓ Select  ·  PgUp/PgDn Page  ·  Esc back") }
-                        else { self.tr("↑↓ Select  ·  Esc back") })
-                    .when(show_execute_hint, |footer| footer.child(execute_hint))))
+                .when_some(edit_controls, |d, (controls, _)| d.child(controls))
+                .child(footer))
     }
 }
