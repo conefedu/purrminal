@@ -157,7 +157,16 @@ pub fn open_window(cx: &mut App, args: OpenArgs, seed: Seed<'_>, flavor: Flavor,
     cx.default_global::<Hub>().args.get_or_insert_with(|| args.clone());
     let OpenArgs { config, config_file, vault } = args;
     let handle = cx
-        .open_window(options, move |window, cx| cx.new(|cx| Workspace::new(config, config_file, vault, seed, flavor, window, cx)))
+        .open_window(options, move |window, cx| {
+            #[cfg(target_os = "linux")]
+            if flavor == Flavor::Normal {
+                window.on_window_should_close(cx, |window, cx| {
+                    save_last_normal_before_close(window, cx);
+                    true
+                });
+            }
+            cx.new(|cx| Workspace::new(config, config_file, vault, seed, flavor, window, cx))
+        })
         .map_err(|e| log::error!("open window: {e:#}"))
         .ok()?;
     let hub = cx.default_global::<Hub>();
@@ -340,9 +349,43 @@ pub fn save_now(cx: &mut App) {
     if !enabled || file.windows.is_empty() || !checkpoint_writable(cx, &path) {
         return;
     }
-    if let Err(e) = sr::save(&path, &file) {
+    write_checkpoint(&path, &file);
+}
+
+fn write_checkpoint(path: &std::path::Path, file: &SessionFile) {
+    if let Err(e) = sr::save(path, file) {
         log::warn!("session save {}: {e}", path.display());
     }
+}
+
+#[cfg(target_os = "linux")]
+fn save_last_normal_before_close(window: &Window, cx: &mut App) {
+    if !sr::enabled() {
+        return;
+    }
+    let Some(workspace) = window.root::<Workspace>().flatten() else { return };
+    let ws = workspace.read(cx);
+    if ws.ix.restoring || !ws.config.appearance.restore_session {
+        return;
+    }
+
+    let closing = window.window_handle().window_id();
+    let open = cx.windows();
+    if cx.try_global::<Hub>().is_some_and(|hub| hub.windows.iter().any(|(handle, flavor)| {
+        *flavor == Flavor::Normal && handle.window_id() != closing
+            && open.iter().any(|other| other.window_id() == handle.window_id())
+    })) {
+        return;
+    }
+    let Some(path) = sr::default_path() else { return };
+    if !checkpoint_writable(cx, &path) {
+        return;
+    }
+    // The closing window is already borrowed by GPUI. Read it directly
+    // before teardown instead of reentering it through a window handle.
+    let Some(mut state) = workspace.read(cx).snapshot(cx) else { return };
+    state.geometry = Some(geometry_of(window));
+    write_checkpoint(&path, &SessionFile { version: sr::VERSION, windows: vec![state] });
 }
 
 /// Keep working directories fresh even when nothing structural changes.
