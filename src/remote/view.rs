@@ -10,6 +10,8 @@ use purrminal_remote::editor::{DraftKind, Field};
 use purrminal_remote::flow::{ErrorClass, FlowState, HostKeyView, Secret, Stage};
 use purrminal_remote::humanize;
 
+use crate::i18n::Locale;
+
 use super::i18n::{t, tf};
 use super::style::*;
 use super::text_field::TextField;
@@ -1357,7 +1359,8 @@ impl RemoteHub {
         if let Some((m, _)) = &self.toast {
             let tone = if m.contains("fail") || m.contains("error") || m.contains("失败") || m.contains("错误") { Tone::Danger } else if m.contains("reconnected") || m.contains("saved") || m.contains("已重连") || m.contains("已保存") || m.contains("导入") { Tone::Success } else { Tone::Info };
             let (title, body) = m.split_once(" · ").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (m.clone(), String::new()));
-            cards.push(dc::toast(ElementId::Name(format!("remote-toast-{}", m.len()).into()), tone, title, body, Duration::from_secs(4)).into_any_element());
+            cards.push(dc::localized_toast(ElementId::Name(format!("remote-toast-{}", m.len()).into()), tone,
+                Locale::for_config(&self.config), title, body, Duration::from_secs(4)).into_any_element());
         }
         if cards.is_empty() {
             return None;

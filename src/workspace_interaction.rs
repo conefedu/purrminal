@@ -302,6 +302,7 @@ impl Workspace {
         }
         let now = Instant::now();
         let motion = self.ix.motion;
+        let locale = self.locale();
         let mut animating = false;
         let mut stack = div().absolute().bottom(px(14.)).right(px(14.)).flex().flex_col().items_end().gap(px(8.));
         for t in &mut self.ix.toasts {
@@ -310,7 +311,7 @@ impl Workspace {
             // Card, countdown bar and slide-in come from the design system toast;
             // this stack owns ordering and the exit fade.
             let exit = if t.presence.is_exiting() { v } else { 1. };
-            let card = dc::toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(),
+            let card = dc::localized_toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(), locale,
                 t.title.clone(), t.detail.clone().unwrap_or_default(), Duration::from_millis(t.hold_ms));
             stack = stack.child(div().id(("toast", t.id)).relative().left(px(lerp(24., 0., exit))).opacity(exit).child(card));
         }

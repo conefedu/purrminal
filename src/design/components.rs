@@ -12,6 +12,8 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
+use crate::i18n::Locale;
+
 use super::tk;
 use super::tokens::{Cuts, Elevation, Spring, TypeStyle, cut, easing, mix, motion, typ};
 
@@ -80,6 +82,17 @@ impl Tone {
             Tone::Warning => "Warning",
             Tone::Danger => "Danger",
             Tone::Info => "Info",
+        }
+    }
+    /// User-facing heading; design taxonomy and gallery names stay canonical.
+    fn toast_label(self, locale: Locale) -> &'static str {
+        match (locale, self) {
+            (Locale::SimplifiedChinese, Tone::Accent) => "提示",
+            (Locale::SimplifiedChinese, Tone::Success) => "成功",
+            (Locale::SimplifiedChinese, Tone::Warning) => "警告",
+            (Locale::SimplifiedChinese, Tone::Danger) => "错误",
+            (Locale::SimplifiedChinese, Tone::Info) => "信息",
+            _ => self.name(),
         }
     }
     /// Low-contrast fill for this tone over `on`.
@@ -529,6 +542,14 @@ pub fn tooltip_detail(title: impl Into<SharedString>, shortcut: Option<&str>, de
 /// A toast: tone strip, title, body, auto-dismiss progress. `elapsed` in 0..=1
 /// draws the countdown bar; the enter motion slides from the right.
 pub fn toast(id: impl Into<ElementId>, tone: Tone, title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration) -> impl IntoElement {
+    localized_toast(id, tone, Locale::English, title, body, lifetime)
+}
+
+/// The owning window supplies its locale; sibling windows can differ.
+pub(crate) fn localized_toast(
+    id: impl Into<ElementId>, tone: Tone, locale: Locale,
+    title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration,
+) -> impl IntoElement {
     let c = tk().c;
     let id: ElementId = id.into();
     let tone_c = tone.color();
@@ -552,7 +573,7 @@ pub fn toast(id: impl Into<ElementId>, tone: Tone, title: impl Into<SharedString
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(text_style(div(), typ::MICRO).text_color(rgb(tone_c)).child(caps(tone.name())))
+                        .child(text_style(div(), typ::MICRO).text_color(rgb(tone_c)).child(caps(tone.toast_label(locale))))
                         .child(div().flex_1().h(px(1.)).bg(rgb(c.line)))
                         .child(div().text_color(rgb(c.text_faint)).child("×")),
                 )
@@ -766,7 +787,7 @@ pub fn meter(fraction: f32, segments: usize, tone: Tone) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tone, caps};
+    use super::{Locale, Tone, caps};
     use gpui::SharedString;
 
     #[test]
@@ -779,6 +800,23 @@ mod tests {
                 assert_ne!(w, t.color_in(tokens));
                 assert!(super::super::tokens::contrast(t.color_in(tokens), w) >= 2.4, "{} {:?}", theme.name(), t);
             }
+        }
+    }
+
+    #[test]
+    fn toast_headings_follow_their_own_locale_without_changing_tone_names() {
+        for (tone, name, en, zh) in [
+            (Tone::Accent, "Accent", "ACCENT", "提示"),
+            (Tone::Success, "Success", "SUCCESS", "成功"),
+            (Tone::Warning, "Warning", "WARNING", "警告"),
+            (Tone::Danger, "Danger", "DANGER", "错误"),
+            (Tone::Info, "Info", "INFO", "信息"),
+        ] {
+            // Interleave siblings; neither render changes the other's locale.
+            assert_eq!(caps(tone.toast_label(Locale::English)), SharedString::from(en));
+            assert_eq!(caps(tone.toast_label(Locale::SimplifiedChinese)), SharedString::from(zh));
+            assert_eq!(caps(tone.toast_label(Locale::English)), SharedString::from(en));
+            assert_eq!(tone.name(), name);
         }
     }
 
