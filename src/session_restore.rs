@@ -225,6 +225,17 @@ pub fn inspect(path: &Path) -> CheckpointRead {
     }
 }
 
+/// Recheck the destination immediately before a save or explicit removal.
+/// Allowing an earlier file (or an absent path) says nothing about a later
+/// replacement, but a rejection protects the checkpoint for this whole run.
+pub(crate) fn may_mutate_checkpoint(path: &Path, rejected: &mut bool) -> bool {
+    if !*rejected && matches!(inspect(path), CheckpointRead::Rejected) {
+        *rejected = true;
+        log::warn!("session checkpoint {} was left unchanged: could not read it; this run will not replace or remove it", path.display());
+    }
+    !*rejected
+}
+
 /// Atomically replace the layout with a complete snapshot.
 pub fn save(path: &Path, file: &SessionFile) -> std::io::Result<()> {
     crate::state_file::replace(path, file.serialize().as_bytes())
@@ -252,6 +263,41 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), text);
         }
         assert_eq!(inspect(dir.path()), CheckpointRead::Rejected);
+    }
+
+    #[test]
+    fn checkpoint_mutation_rechecks_replacements_and_keeps_rejections_sticky() {
+        for initially_present in [false, true] {
+            for incompatible in [
+                b"version = 700\n".as_slice(),
+                b"version = 1\nwindows = [",
+                b"\xffnot toml",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("session.toml");
+                if initially_present {
+                    save(&path, &sample()).unwrap();
+                }
+                let mut rejected = false;
+                assert!(may_mutate_checkpoint(&path, &mut rejected));
+
+                // Model a completed external restore, not a writer racing
+                // with the subsequent filesystem operation.
+                crate::state_file::replace(&path, incompatible).unwrap();
+                assert!(!may_mutate_checkpoint(&path, &mut rejected));
+                assert_eq!(std::fs::read(&path).unwrap(), incompatible);
+
+                // Even replacing it again with a known format does not undo
+                // the run's rejection. A fresh run may use the valid file.
+                save(&path, &sample()).unwrap();
+                assert!(!may_mutate_checkpoint(&path, &mut rejected));
+                let mut fresh = false;
+                assert!(may_mutate_checkpoint(&path, &mut fresh));
+                std::fs::remove_file(&path).unwrap();
+                assert!(may_mutate_checkpoint(&path, &mut fresh));
+                assert!(!may_mutate_checkpoint(&path, &mut rejected));
+            }
+        }
     }
 
     #[cfg(unix)]

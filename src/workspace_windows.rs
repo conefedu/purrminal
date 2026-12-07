@@ -120,9 +120,8 @@ pub struct Hub {
     quake_stash: AdoptedTabs,
     args: Option<OpenArgs>,
     save_pending: bool,
-    /// None means restore was disabled at startup. Inspect before a later
-    /// live enable may write. A rejection sticks until the next launch.
-    checkpoint_writable: Option<bool>,
+    /// A startup or later checkpoint rejection sticks until the next launch.
+    checkpoint_rejected: bool,
     /// The live global hotkey grab and the chord it holds.
     quake_grab: Option<(String, crate::global_hotkey::Grab)>,
 }
@@ -413,14 +412,13 @@ fn save_last_normal_before_close(window: &Window, cx: &mut App) {
         return;
     }
     let Some(path) = sr::default_path() else { return };
-    if !checkpoint_writable(cx, &path) {
-        return;
-    }
     // The closing window is already borrowed by GPUI. Read it directly
     // before teardown instead of reentering it through a window handle.
     let Some(mut state) = workspace.read(cx).snapshot(cx) else { return };
     state.geometry = Some(geometry_of(window));
-    write_checkpoint(&path, &SessionFile { version: sr::VERSION, windows: vec![state] });
+    if checkpoint_writable(cx, &path) {
+        write_checkpoint(&path, &SessionFile { version: sr::VERSION, windows: vec![state] });
+    }
 }
 
 /// Keep working directories fresh even when nothing structural changes.
@@ -445,13 +443,12 @@ pub fn inspect_checkpoint(config: &Config) -> Option<sr::CheckpointRead> {
     Some(sr::inspect(&sr::default_path()?))
 }
 
-pub fn set_checkpoint_writable(cx: &mut App, writable: Option<bool>) {
-    cx.default_global::<Hub>().checkpoint_writable = writable;
+pub fn set_checkpoint_rejected(cx: &mut App, rejected: bool) {
+    cx.default_global::<Hub>().checkpoint_rejected = rejected;
 }
 
 fn checkpoint_writable(cx: &mut App, path: &std::path::Path) -> bool {
-    let hub = cx.default_global::<Hub>();
-    *hub.checkpoint_writable.get_or_insert_with(|| sr::inspect(path) != sr::CheckpointRead::Rejected)
+    sr::may_mutate_checkpoint(path, &mut cx.default_global::<Hub>().checkpoint_rejected)
 }
 
 /// Startup: the pruned plan and a receipt for the original, nonempty save.
