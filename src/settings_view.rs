@@ -16,7 +16,7 @@
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
 use crate::i18n::Locale;
 use crate::input::normalize_key;
-use crate::line_edit::entry_run;
+use crate::line_edit::{entry_run, entry_run_at};
 use crate::settings_local_profile::{Draft, DraftProblem, Field};
 use crate::terminal_ime::{byte_at_utf16, defer_key_to_platform, valid_range};
 use gpui::prelude::FluentBuilder as _;
@@ -1511,22 +1511,31 @@ impl SettingsView {
         let searching = self.search_focus.is_focused(window);
         let entry = &self.hk_search;
         let placeholder = self.tr("name, id or keys, e.g. ctrl+shift+t");
-        let content = if entry.text().is_empty() && !entry.composition.active() {
-            if searching {
-                div().flex().items_center().child(entry_run(entry, ACCENT(), c.accent_wash, 15.))
+        let content = if searching {
+            let ime_focus = self.search_focus.clone();
+            let ime_entity = cx.entity().downgrade();
+            // Share the laid-out caret or marked-run boundary. A frame-relative
+            // offset cannot follow the insertion point or localized label.
+            let anchor = canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
+                if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
+                    bounds.size.width = px(1.);
+                    window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
+                }
+            }).absolute().top_0().left_0().size_full().into_any_element();
+            let run = entry_run_at(entry, ACCENT(), c.accent_wash, 15., Some(anchor));
+            if entry.text().is_empty() && !entry.composition.active() {
+                div().flex().items_center().child(run)
                     .child(div().ml_2().text_color(rgb(c.text_faint))
                         .when(compact, |placeholder| placeholder.min_w_0().truncate()).child(placeholder))
             } else {
-                div().text_color(rgb(c.text_faint))
-                    .when(compact, |placeholder| placeholder.truncate()).child(placeholder)
+                run
             }
-        } else if searching {
-            entry_run(entry, ACCENT(), c.accent_wash, 15.)
+        } else if entry.text().is_empty() && !entry.composition.active() {
+            div().text_color(rgb(c.text_faint))
+                .when(compact, |placeholder| placeholder.truncate()).child(placeholder)
         } else {
             div().truncate().child(entry.text().to_owned())
         };
-        let ime_focus = self.search_focus.clone();
-        let ime_entity = cx.entity().downgrade();
         let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false)
             .track_focus(&self.search_focus)
             .cursor_text()
@@ -1536,14 +1545,7 @@ impl SettingsView {
                 this.recording = None;
                 window.focus(&this.search_focus);
                 cx.notify();
-            }))
-            .child(canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
-                if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
-                    bounds.origin.x += px(80.);
-                    bounds.size.width = px(1.);
-                    window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
-                }
-            }).absolute().top_0().left_0().size_full());
+            }));
 
         let mut chips = div().flex().flex_row().flex_wrap().gap(px(6.));
         let filters: Vec<Filter> = std::iter::once(Filter::All)

@@ -90,6 +90,19 @@ struct PendingPaste {
     text: String,
 }
 
+/// Preserve ClipboardItem::text ordering without copying the common single entry.
+fn owned_clipboard_text(entries: impl IntoIterator<Item = ClipboardEntry>) -> Option<String> {
+    let mut strings = entries.into_iter().filter_map(|entry| match entry {
+        ClipboardEntry::String(text) => Some(text.into_text()),
+        ClipboardEntry::Image(_) => None,
+    });
+    let mut text = strings.next()?;
+    for next in strings {
+        text.push_str(&next);
+    }
+    Some(text)
+}
+
 /// A release can only use the exact launch choice present at pointer-down.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PickerOpenIntent {
@@ -1022,7 +1035,8 @@ impl Workspace {
         if term.read(cx).exited {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| owned_clipboard_text(item.into_entries()))
+        else { return };
         if needs_paste_confirmation(
             &text,
             self.config.terminal.warn_on_multiline_paste,
@@ -3105,5 +3119,34 @@ mod keymap_tests {
             assert_eq!(press(&mut matcher, "F7"), MatchResult::NoMatch);
         }
         assert_eq!(config.hotkeys, original);
+    }
+}
+
+#[cfg(test)]
+mod paste_clipboard_tests {
+    use super::owned_clipboard_text;
+    use gpui::{ClipboardEntry, ClipboardItem, Image};
+
+    #[test]
+    fn single_clipboard_string_reuses_its_original_buffer() {
+        let text = "中e\u{301}\r\n💻".repeat(4096);
+        let original_buffer = text.as_ptr();
+        let item = ClipboardItem::new_string_with_metadata(text, "discarded metadata".into());
+        let expected = item.text();
+        let captured = owned_clipboard_text(item.into_entries());
+        assert_eq!(captured, expected);
+        assert_eq!(captured.unwrap().as_ptr(), original_buffer);
+    }
+
+    #[test]
+    fn clipboard_snapshot_combines_string_entries_and_ignores_images() {
+        let image = || ClipboardEntry::from(Image::empty());
+        assert_eq!(owned_clipboard_text([image()]), None);
+        assert_eq!(owned_clipboard_text([]), None);
+        assert_eq!(owned_clipboard_text([image(), String::new().into()]), Some(String::new()));
+        assert_eq!(
+            owned_clipboard_text([image(), "新页\r".to_owned().into(), image(), "\n中\0👩‍💻".to_owned().into()]),
+            Some("新页\r\n中\0👩‍💻".to_owned()),
+        );
     }
 }
