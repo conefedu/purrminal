@@ -47,7 +47,7 @@ impl SaveFailure {
         match self {
             Self::Blocked => "Save unavailable",
             Self::Changed => "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file.",
-            Self::Busy => "Another Tabby process is saving settings. Try again.",
+            Self::Busy => "Another Purrminal process is saving settings. Try again.",
             Self::Other => "Check that the settings folder is writable, then try again.",
         }
     }

@@ -10,7 +10,7 @@ out="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tabby-settings-check.XXXXXX")}"
 mkdir -p "$out"
 out="$(realpath "$out")"
 bin="$(realpath "${BIN:-$repo/target/debug/purrminal}")"
-test -x "$bin" || { echo "Build Tabby first or set BIN: $bin" >&2; exit 2; }
+test -x "$bin" || { echo "Build Purrminal first or set BIN: $bin" >&2; exit 2; }
 for tool in xdpyinfo xdotool import convert tesseract xauth python3 xwininfo; do
     command -v "$tool" >/dev/null
 done
@@ -55,7 +55,7 @@ has_text() {
     local roi='200x155+4+580' psm=6
     if [[ "$2" == 'Save changes' ]]; then roi='160x24+19+699'; psm=7; fi
     if [[ "$2" == 'Last save failed' || "$2" == 'changed on' ||
-          "$2" == 'Restart Tabby' || "$2" == 'Another Tabby process' || "$2" == 'Try again' ]]; then
+          "$2" == 'Restart Purrminal' || "$2" == 'Another Purrminal process' || "$2" == 'Try again' ]]; then
         text="$(convert "$1" -crop 190x155+4+541 +repage -colorspace Gray -resize 350% -negate -level 0%,85% -bordercolor white -border 8 png:- |
             tesseract stdin stdout --psm 6 2>/dev/null)"
         grep -Fqi -- "$2" <<<"$text" || { echo "Could not read '$2' in $1." >&2; return 1; }
@@ -100,13 +100,13 @@ check_font() {
     [[ "$font" == "$2" ]] || { echo "Expected font size $2, saw '$font' in $1." >&2; return 1; }
 }
 click() {
-    [[ "$(xdotool getwindowfocus)" == "$window" ]] || { echo 'Tabby lost focus.' >&2; return 1; }
+    [[ "$(xdotool getwindowfocus)" == "$window" ]] || { echo 'Purrminal lost focus.' >&2; return 1; }
     xdotool mousemove --window "$window" "$1" "$2" click 1
 }
 launch_settings() {
     local label="$1" expected_header="${3:-}"
     export PURRMINAL_CONFIG="$2"
-    [[ -z "$(find_window)" ]] || { echo "Use a fresh display with no Tabby windows." >&2; return 1; }
+    [[ -z "$(find_window)" ]] || { echo "Use a fresh display with no Purrminal windows." >&2; return 1; }
     "$bin" -e /bin/bash --noprofile --norc > "$out/$label.app.log" 2>&1 &
     app_pid=$!; window=""
     for _ in {1..80}; do
@@ -266,12 +266,12 @@ if ! cmp -s "$stale" "$tmp/external-expected.toml"; then
     exit 1
 fi
 has_text "$out/stale.conflict.png" "changed on"
-has_text "$out/stale.conflict.png" "Restart Tabby"
+has_text "$out/stale.conflict.png" "Restart Purrminal"
 reopen_settings "$out/stale.reopened.png"
 check_font "$out/stale.reopened.png" 18
 check_save_button "$out/stale.reopened.png"
 has_text "$out/stale.reopened.png" "Last save failed"
-has_text "$out/stale.reopened.png" "Restart Tabby"
+has_text "$out/stale.reopened.png" "Restart Purrminal"
 same_failure_after_reopen "$out/stale.conflict.png" "$out/stale.reopened.png"
 cmp "$stale" "$tmp/external-expected.toml"
 [[ ! -e "$tmp/stale.toml.tmp" ]]
@@ -366,7 +366,7 @@ for lang in en zh-CN; do
     reopen_settings "$out/busy-$lang.reopened.png"
     same_failure_after_reopen "$out/busy-$lang.refused.png" "$out/busy-$lang.reopened.png"
     if [[ "$lang" == en ]]; then
-        has_text "$out/busy-en.reopened.png" "Another Tabby process"
+        has_text "$out/busy-en.reopened.png" "Another Purrminal process"
         has_text "$out/busy-en.reopened.png" "Try again"
     fi
     flock -u 93

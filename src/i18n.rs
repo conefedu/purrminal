@@ -300,7 +300,7 @@ impl Locale {
             "Saved to" => "已保存至",
             "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file." =>
                 "设置文件已被外部修改。更改仅在本次运行中生效。请重启 Purrminal 以加载最新设置。",
-            "Another Tabby process is saving settings. Try again." =>
+            "Another Purrminal process is saving settings. Try again." =>
                 "另一个 Purrminal 进程正在保存设置，请稍后重试。",
             "Check that the settings folder is writable, then try again." =>
                 "请检查设置文件所在的文件夹是否可写，然后重试。",
@@ -655,6 +655,18 @@ mod tests {
             assert_eq!(zh_recovery.contains("重启"), blocker != LoadBlocker::NoPath);
             assert!(!en.contains("{version}") && !zh.contains("{version}"));
         }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    #[test]
+    fn busy_save_recovery_identifies_purrminal_in_both_languages() {
+        use crate::config_file::SaveFailure;
+        use purrminal_config::ConfigError;
+
+        let message = SaveFailure::from(ConfigError::SaveBusy).message();
+        assert_eq!(Locale::English.text(message), "Another Purrminal process is saving settings. Try again.");
+        assert_eq!(ConfigError::SaveBusy.to_string(), message);
+        assert_eq!(Locale::SimplifiedChinese.text(message), "另一个 Purrminal 进程正在保存设置，请稍后重试。");
     }
 
     #[test]
