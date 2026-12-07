@@ -232,7 +232,7 @@ impl RemoteHub {
         }
         let config = self.config.clone();
         if let Mode::Edit(edit) = &mut self.mode {
-            Self::sync_buffer_pub(edit);
+            edit.sync_buffer();
             edit.errors = edit.draft.validate(&config);
         }
         cx.notify();
@@ -285,14 +285,6 @@ impl RemoteHub {
         }
     }
 
-    pub(super) fn sync_buffer_pub(edit: &mut EditState) {
-        let fields = edit.draft.fields();
-        if let Some(f) = fields.get(edit.field) {
-            if let Some(t) = edit.draft.text_mut(*f) {
-                *t = edit.buffer.text.clone();
-            }
-        }
-    }
 
     // ------------------------------------------------------------- render
 
@@ -835,7 +827,27 @@ impl RemoteHub {
                     )
                     .child(div().flex().flex_col().flex_1().min_w_0().child(self.render_detail(cx))),
             )
+            .when_some(self.delete_error, |d, error| {
+                d.child(div().px(px(18.)).py(px(4.)).flex_shrink_0().child(self.render_write_error(error, false)))
+            })
             .child(self.render_footer(compact_footer, &[("↑↓", l10n.t("select")), ("↵", l10n.t("connect")), ("Tab", l10n.t("quick connect")), ("Ctrl+N", l10n.t("new")), ("Ctrl+E", l10n.t("edit")), ("Ctrl+D", l10n.t("pin")), ("Ctrl+I", l10n.t("import")), ("Esc", l10n.t("close"))]))
+    }
+
+    fn render_write_error(&self, error: crate::config_file::SaveFailure, draft: bool) -> Div {
+        use crate::config_file::SaveFailure::*;
+        let l10n = self.translator();
+        let title = if draft { l10n.t("Profile not saved.") } else { l10n.t("Profile not deleted.") };
+        let why = match error {
+            Blocked => l10n.t("Check Settings → Problems."),
+            Changed if draft => l10n.t("Settings changed on disk. Note your edits before restarting."),
+            Changed => l10n.t("Settings changed on disk. Restart to reload."),
+            Busy => l10n.t("Settings are being saved elsewhere; try again"),
+            Other => l10n.t("Check settings folder permissions and retry."),
+        };
+        let tc = tk();
+        div().min_w_0().flex_shrink_0().whitespace_normal()
+            .border_l_2().border_color(hx(tc.danger)).pl(px(6.))
+            .text_size(px(11.5)).text_color(hx(tc.danger)).child(format!("{title} {why}"))
     }
 
     fn render_footer(&self, compact: bool, hints: &[(&str, &str)]) -> impl IntoElement + use<> {
@@ -1334,6 +1346,7 @@ impl RemoteHub {
         let errors = || (!edit.errors.is_empty()).then(|| {
             div().text_size(px(11.5)).text_color(hx(tc.danger)).child(l10n.tf("{} field(s) need attention", &[&edit.errors.len()]))
         });
+        let write_error = || edit.save_error.map(|e| self.render_write_error(e, true));
         div()
             .flex()
             .flex_col()
@@ -1388,7 +1401,7 @@ impl RemoteHub {
                                 d.child(div().flex().flex_col().gap(px(4.)).child(l10n.label("Tunnels")).children(fwd_preview.iter().map(|f| div().font_family(MONO).text_size(px(11.5)).text_color(hx(tc.signal)).child(f.clone()))))
                             })
                             .when(!compact_footer, |d| {
-                                d.child(div().flex_1()).child(actions()).when_some(errors(), |d, warning| d.child(warning))
+                                d.child(div().flex_1()).child(actions()).when_some(write_error(), |d, warning| d.child(warning)).when_some(errors(), |d, warning| d.child(warning))
                             });
                         if compact_footer {
                             div().id("compact-edit-preview").flex().flex_col().flex_1()
@@ -1402,7 +1415,7 @@ impl RemoteHub {
             .when(compact_footer, |d| {
                 d.child(div().flex().flex_col().flex_shrink_0().min_w_0()
                     .px(px(18.)).py(px(if short { 3. } else { 6. })).gap(px(4.)).border_t_1().border_color(hx(tc.line))
-                    .child(actions()).when_some(errors(), |d, warning| d.child(warning)))
+                    .child(actions()).when_some(write_error(), |d, warning| d.child(warning)).when_some(errors(), |d, warning| d.child(warning)))
             })
             .child(if short {
                 // Keep the draft rows visible; Save already shows its key.
@@ -1488,7 +1501,7 @@ impl Render for RemoteHub {
             Mode::Edit(e) => {
                 let e: &EditState = e;
                 // Render needs &self and the edit state together.
-                let e = EditState { draft: e.draft.clone(), field: e.field, errors: e.errors.clone(), save_error: e.save_error.clone(), buffer: e.buffer.clone() };
+                let e = EditState { draft: e.draft.clone(), field: e.field, errors: e.errors.clone(), save_error: e.save_error, buffer: e.buffer.clone() };
                 self.render_edit(&e, compact_footer, short_edit, cx).into_any_element()
             }
             Mode::Connect(_) => {

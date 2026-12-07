@@ -28,7 +28,7 @@ use purrminal_remote::recents::{now as unix_now, Outcome, Recents};
 use purrminal_session::SessionParts;
 use purrminal_ssh::{HostKeyDecision, SshControl};
 
-use crate::config_file::ConfigFile;
+use crate::config_file::{ConfigFile, SaveFailure};
 use crate::session::{RemoteStart, SharedVault};
 use connect::{AttemptHandle, Msg, Secrets};
 use text_field::TextField;
@@ -65,9 +65,112 @@ pub struct EditState {
     pub draft: Draft,
     pub field: usize,
     pub errors: Vec<FieldError>,
-    pub save_error: Option<String>,
+    save_error: Option<SaveFailure>,
     /// Text fields mirror the draft while editing.
     pub buffer: TextField,
+}
+
+impl EditState {
+    fn sync_buffer(&mut self) {
+        if let Some(f) = self.draft.fields().get(self.field) {
+            if let Some(t) = self.draft.text_mut(*f) {
+                *t = self.buffer.text.clone();
+            }
+        }
+    }
+
+    /// A profile is publishable (and eligible to connect) only after the
+    /// guarded write accepts it. Leave the draft and focused buffer intact
+    /// when the write is rejected.
+    fn save(&mut self, config: &Config, file: &ConfigFile) -> Option<(Config, Profile)> {
+        self.sync_buffer();
+        self.errors = self.draft.validate(config);
+        if let Some(first) = self.errors.first() {
+            if let Some(i) = self.draft.fields().iter().position(|f| *f == first.field) {
+                self.field = i;
+                self.buffer = TextField::new(self.draft.text(first.field).unwrap_or(""));
+            }
+            return None;
+        }
+        let profile = self.draft.to_profile(config);
+        let mut next = config.clone();
+        match next.profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(slot) => *slot = profile.clone(),
+            None => next.profiles.push(profile.clone()),
+        }
+        self.save_error = file.save(&next).err();
+        self.save_error.is_none().then_some((next, profile))
+    }
+}
+
+#[cfg(test)]
+mod profile_write_tests {
+    use super::*;
+    use std::fs;
+
+    fn editor(draft: Draft, new_name: &str) -> EditState {
+        EditState {
+            draft,
+            field: 0,
+            errors: vec![],
+            save_error: None,
+            buffer: TextField::new(new_name),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn changed_file_rejects_replacement_without_discarding_the_edited_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut original = Config::default();
+        let mut draft = Draft::new(DraftKind::Telnet);
+        draft.name = "Original fixture".into();
+        draft.host = "127.0.0.1".into();
+        let profile = draft.to_profile(&original);
+        original.profiles.push(profile.clone());
+        original.save(&path).unwrap();
+
+        let (loaded, file) = ConfigFile::load(Some(path.clone()));
+        let mut edit = editor(Draft::from_profile(&profile).unwrap(), "Unsaved fixture");
+        let mut latest = loaded.clone();
+        latest.appearance.font_size += 1.;
+        file.fork_workspace().save(&latest).unwrap();
+        let latest_bytes = fs::read(&path).unwrap();
+
+        assert!(edit.save(&loaded, &file).is_none());
+        assert_eq!(edit.save_error, Some(SaveFailure::Changed));
+        assert!(edit.errors.is_empty());
+        assert_eq!(edit.field, 0);
+        assert_eq!(edit.buffer.text, "Unsaved fixture");
+        assert_eq!(edit.draft.name, "Unsaved fixture");
+        assert_eq!(edit.draft.id.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(fs::read(&path).unwrap(), latest_bytes);
+        assert_eq!(Config::load(&path).unwrap().profile(&profile.id), Some(&profile));
+    }
+
+    #[::core::prelude::v1::test]
+    fn busy_first_save_can_retry_the_same_draft_without_losing_the_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (config, file) = ConfigFile::load(Some(path.clone()));
+        let mut draft = Draft::new(DraftKind::Telnet);
+        draft.host = "127.0.0.1".into();
+        let mut edit = editor(draft, "Retry fixture");
+        let lock = fs::File::create(path.with_extension("toml.lock")).unwrap();
+        lock.try_lock().unwrap();
+
+        assert!(edit.save(&config, &file).is_none());
+        assert_eq!(edit.save_error, Some(SaveFailure::Busy));
+        assert_eq!(edit.buffer.text, "Retry fixture");
+        assert!(!path.exists());
+
+        drop(lock);
+        let (saved, profile) = edit.save(&config, &file).unwrap();
+        assert_eq!(edit.save_error, None);
+        assert_eq!(saved.profile(&profile.id), Some(&profile));
+        assert_eq!(profile.name, "Retry fixture");
+        assert_eq!(Config::load(&path).unwrap().profile(&profile.id), Some(&profile));
+    }
 }
 
 pub struct ConnectCard {
@@ -151,6 +254,7 @@ pub struct RemoteHub {
     pub toast: Option<(String, Instant)>,
     /// Profile id armed for deletion (press Delete twice).
     pub delete_armed: Option<String>,
+    delete_error: Option<SaveFailure>,
     /// Hosts from `~/.ssh/config` not saved as profiles yet.
     pub imports: Vec<Profile>,
     pub agent: AgentView,
@@ -342,6 +446,7 @@ impl RemoteHub {
             _ticker: ticker,
             toast: None,
             delete_armed: None,
+            delete_error: None,
             imports: vec![],
             agent: AgentView::default(),
             pending_split: None,
@@ -387,6 +492,7 @@ impl RemoteHub {
         // hide profiles; callers can still seed one (e.g. `type:ssh`).
         self.query = TextField::new(query.unwrap_or(""));
         self.pane = Pane::Search;
+        self.delete_error = None;
         self.reload_sources(cx);
         self.refresh_rows();
         window.focus(&self.focus);
@@ -554,11 +660,15 @@ impl RemoteHub {
         }
     }
 
-    /// Saves to disk (when possible) and tells the workspace.
-    fn persist(&mut self, config: Config, cx: &mut Context<Self>) -> Result<(), String> {
-        let saved = self.file.save(&config);
+    fn publish_config(&mut self, config: Config, cx: &mut Context<Self>) {
         self.set_config(config.clone(), cx);
         cx.emit(RemoteEvent::ConfigChanged(config));
+    }
+
+    /// Pin and import retain their existing session-only fallback.
+    fn persist(&mut self, config: Config, cx: &mut Context<Self>) -> Result<(), String> {
+        let saved = self.file.save(&config);
+        self.publish_config(config, cx);
         match saved {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -910,25 +1020,16 @@ impl RemoteHub {
     pub fn edit(&mut self, id: Option<&str>, kind: DraftKind, cx: &mut Context<Self>) {
         let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
         let buffer = TextField::new(draft.text(Field::Name).unwrap_or(""));
+        self.delete_error = None;
         self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer }));
         self.short_edit_scroll = ScrollHandle::new();
         self.open = true;
         cx.notify();
     }
 
-    /// Writes the edit buffer back into the draft.
-    fn sync_buffer(edit: &mut EditState) {
-        let fields = edit.draft.fields();
-        if let Some(f) = fields.get(edit.field) {
-            if let Some(t) = edit.draft.text_mut(*f) {
-                *t = edit.buffer.text.clone();
-            }
-        }
-    }
-
     pub fn focus_field(&mut self, index: usize, cx: &mut Context<Self>) {
         let Mode::Edit(edit) = &mut self.mode else { return };
-        Self::sync_buffer(edit);
+        edit.sync_buffer();
         let n = edit.draft.fields().len();
         edit.field = index.min(n - 1);
         let f = edit.draft.fields()[edit.field];
@@ -943,7 +1044,7 @@ impl RemoteHub {
         if edit.draft.id.is_some() || edit.draft.kind == kind {
             return;
         }
-        Self::sync_buffer(edit);
+        edit.sync_buffer();
         let name = edit.draft.name.clone();
         let mut d = Draft::new(kind);
         d.name = name;
@@ -1002,29 +1103,15 @@ impl RemoteHub {
     }
 
     pub fn save_draft(&mut self, connect_after: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let config = self.config.clone();
         let Mode::Edit(edit) = &mut self.mode else { return };
-        Self::sync_buffer(edit);
-        edit.errors = edit.draft.validate(&config);
-        if !edit.errors.is_empty() {
-            let first = edit.errors[0].field;
-            if let Some(i) = edit.draft.fields().iter().position(|f| *f == first) {
-                edit.field = i;
-                edit.buffer = TextField::new(edit.draft.text(first).unwrap_or(""));
+        let Some((next, profile)) = edit.save(&self.config, &self.file) else {
+            if edit.save_error.is_some() {
+                self.toast = None;
             }
             cx.notify();
             return;
-        }
-        let profile = edit.draft.to_profile(&config);
-        let mut next = config;
-        match next.profiles.iter_mut().find(|p| p.id == profile.id) {
-            Some(slot) => *slot = profile.clone(),
-            None => next.profiles.push(profile.clone()),
-        }
-        let res = self.persist(next, cx);
-        if let (Err(e), Mode::Edit(edit)) = (&res, &mut self.mode) {
-            edit.save_error = Some(e.clone());
-        }
+        };
+        self.publish_config(next, cx);
         self.mode = Mode::Browse;
         self.query.clear();
         self.refresh_rows();
@@ -1044,8 +1131,14 @@ impl RemoteHub {
         let mut next = self.config.clone();
         let Some(i) = next.profiles.iter().position(|p| p.id == id) else { return };
         let gone = next.profiles.remove(i);
-        let _ = self.persist(next, cx);
-        self.flash(self.translator().tf("{} deleted", &[&gone.name]));
+        self.delete_error = self.file.save(&next).err();
+        if self.delete_error.is_none() {
+            self.publish_config(next, cx);
+            self.flash(self.translator().tf("{} deleted", &[&gone.name]));
+        } else {
+            self.toast = None;
+        }
+        cx.notify();
     }
 }
 
