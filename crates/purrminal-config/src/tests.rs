@@ -372,12 +372,13 @@ fn imports_tabby_yaml() {
         panic!()
     };
     assert_eq!(
-        (s.baudrate, s.parity, s.stopbits, s.output_newlines),
+        (s.baudrate, s.parity, s.stopbits, s.input_newlines, s.output_newlines),
         (
             9600,
             Parity::Even,
             stop_bits::StopBits::OnePointFive,
-            Newlines::Crlf
+            Newlines::Crlf,
+            Newlines::Keep
         )
     );
     let ProfileKind::Telnet(t) = &c.profile("telnet:custom:mud:1").unwrap().kind else {
@@ -721,6 +722,98 @@ fn imports_ssh_endpoint_defaults_in_tabby_precedence_order() {
         assert!(!report.config.to_toml_string().unwrap().contains(secret));
         assert!(!report.warnings.iter().any(|w| w.contains(secret)));
     }
+}
+
+#[test]
+fn imports_effective_serial_options_by_raw_group_id_and_wire_direction() {
+    let report = import::import_tabby_yaml(r#"
+version: 8
+profileDefaults:
+  serial:
+    options: {port: COM7, baudrate: 9600, databits: 8, stopbits: 2, parity: odd, rtscts: false, xon: true, xoff: true, slowSend: true, inputNewlines: cr, outputNewlines: lf}
+groups:
+  - id: rig
+    name: Display
+    defaults:
+      serial:
+        options: {baudrate: 19200.0, databits: 7, rtscts: true, xon: false, xoff: false, inputNewlines: crlf}
+  - {id: child, name: Child, parentGroupId: rig}
+profiles:
+  - {id: group, type: serial, group: rig}
+  - {id: own, type: serial, group: rig, options: {port: COM2, baudrate: 57600, rtscts: false, xon: false, xoff: false, slowSend: false, inputNewlines: null}}
+  - {id: global, type: serial}
+  - {id: namesake, type: serial, group: Display}
+  - {id: child, type: serial, group: child}
+  - {id: control, type: telnet, group: rig, options: {host: offline.invalid, outputNewlines: lf}}
+"#).unwrap();
+    let c = report.config;
+    let serial = |id| {
+        let ProfileKind::Serial(o) = &c.profile(id).unwrap().kind else { panic!() };
+        o
+    };
+    let defaults = SerialOptions {
+        port: "COM7".into(), baudrate: 9600, databits: 8, stopbits: stop_bits::StopBits::Two,
+        parity: Parity::Odd, rtscts: false, xon: true, xoff: true, slow_send: true,
+        input_newlines: Newlines::Lf, output_newlines: Newlines::Cr,
+    };
+    for id in ["global", "namesake", "child"] {
+        assert_eq!(serial(id), &defaults, "{id}");
+    }
+    let grouped = SerialOptions {
+        baudrate: 19200, databits: 7, rtscts: true, xon: false, xoff: false,
+        output_newlines: Newlines::Crlf, ..defaults
+    };
+    assert_eq!(serial("group"), &grouped);
+    let own = SerialOptions {
+        port: "COM2".into(), baudrate: 57600, rtscts: false, xon: false, xoff: false, slow_send: false,
+        output_newlines: Newlines::Keep, ..grouped
+    };
+    assert_eq!(serial("own"), &own);
+    let ProfileKind::Telnet(t) = &c.profile("control").unwrap().kind else { panic!() };
+    assert_eq!(t.output_newlines, Newlines::Lf);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(Config::from_toml_str(&c.to_toml_string().unwrap()).unwrap(), c);
+}
+
+#[test]
+fn serial_import_masks_nulls_and_warns_without_copying_unsupported_option_values() {
+    let report = import::import_tabby_yaml(r#"
+version: 8
+profileDefaults:
+  serial:
+    options: {port: COM7, baudrate: 9600, inputNewlines: cr, outputNewlines: crlf, inputMode: readline-hex}
+groups:
+  - id: group
+    defaults:
+      serial:
+        options: {outputNewlines: null, xany: true}
+profiles:
+  - {id: one, type: serial, group: group, options: {port: "", baudrate: null, inputMode: null, inputNewlines: implicit_cr}}
+  - {id: two, type: serial, options: {baudrate: 57600, inputNewlines: strip, outputNewlines: implicit_lf, outputMode: PRIVATE_FIXTURE, scripts: [{send: PRIVATE_SCRIPT_FIXTURE}]}}
+  - {id: three, type: serial, options: {outputNewlines: implicit_PRIVATE_FIXTURE, inputMode: null}}
+"#).unwrap();
+    let two_way = |id| {
+        let ProfileKind::Serial(o) = &report.config.profile(id).unwrap().kind else { panic!() };
+        (o.input_newlines, o.output_newlines)
+    };
+    assert_eq!(two_way("one"), (Newlines::Keep, Newlines::Keep));
+    assert_eq!(two_way("two"), (Newlines::Keep, Newlines::Keep));
+    assert_eq!(two_way("three"), (Newlines::Keep, Newlines::Cr));
+    let ProfileKind::Serial(o) = &report.config.profile("one").unwrap().kind else { panic!() };
+    assert_eq!(o.port.as_str(), "");
+    assert_eq!(o.baudrate, SerialOptions::default().baudrate);
+    let warning = |row, field: &str| {
+        let prefix = format!("serial profile at source row {row}: options.{field} ");
+        report.warnings.iter().any(|w| w.starts_with(&prefix))
+    };
+    for (row, field) in [(1, "port"), (1, "baudrate"), (1, "xany"), (1, "inputNewlines"),
+        (2, "inputNewlines"), (2, "outputNewlines"), (2, "inputMode"), (2, "outputMode"), (2, "scripts"),
+        (3, "outputNewlines")] {
+        assert!(warning(row, field), "missing {row}:{field} in {:?}", report.warnings);
+    }
+    assert_eq!(report.warnings.len(), 10);
+    assert!(!report.warnings.join(" ").contains("PRIVATE_"));
+    assert!(!report.config.to_toml_string().unwrap().contains("PRIVATE_"));
 }
 
 #[test]

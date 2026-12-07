@@ -1693,15 +1693,14 @@ impl Workspace {
         let allowed_in_settings = |action| matches!(action,
             Action::Settings | Action::ProfileSelector | Action::CommandPalette);
         #[cfg(feature = "settings-ui")]
-        let problems_view = if !m.modified()
-            && matches!(key.as_str(), "home" | "end" | "pageup" | "pagedown")
-        {
-            self.settings.as_ref().filter(|view| view.read(cx).problems_open()).cloned()
+        let scroll_view = if !m.modified() {
+            self.settings.as_ref().filter(|view|
+                view.read(cx).scrolls_with_key(&key, window.viewport_size().width)).cloned()
         } else {
             None
         };
         #[cfg(feature = "settings-ui")]
-        if ev.is_held && problems_view.is_some() {
+        if ev.is_held && scroll_view.is_some() {
             cx.stop_propagation();
             self.overlay_transition_keys.insert(key);
             return;
@@ -1723,14 +1722,14 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "settings-ui")]
-        if let Some(view) = problems_view
+        if let Some(view) = scroll_view
             && !matches!(&matched, MatchResult::Action(id)
                 if Action::from_id(id).is_some_and(allowed_in_settings))
         {
             cx.stop_propagation();
             // Keep an intercepted bare prefix pending without moving the page.
             if !matches!(matched, MatchResult::Pending) {
-                view.update(cx, |editor, cx| editor.scroll_problems(&key, cx));
+                view.update(cx, |editor, cx| editor.scroll_list(&key, cx));
             }
             self.overlay_transition_keys.insert(key);
             return;

@@ -79,6 +79,9 @@ Terminal shortcuts do not act on hidden panes while Settings is open.
 Run `tools/check-settings-focus.sh [OUT_DIR]` to verify this on Linux/X11.
 Set `PURRMINAL_SETTINGS_TEST_HOLDS=1` and `BIN` to the preview binary to also check
 held keys on an X11 server with detectable autorepeat.
+In compact Settings → Hotkeys, Page Up and Page Down scroll the list. Keep
+typing in Find to bring the search back into view; Home and End still move
+the caret. 也可以在窄窗口用 Page Up／Page Down 翻阅快捷键，继续输入会回到查找框。
 
 Drag the separator between split panes to resize either side. Double-click
 that separator to return just that split to equal sizes. Nested splits and
@@ -177,6 +180,20 @@ cargo run --locked -p purrminal-config --bin purrminal-config-import -- ./config
 If source profile IDs are repeated, import stops and identifies the two rows;
 correct the source first. It never assigns a missing ID to one already used
 by a saved profile, default connection, SSH jump, or per-profile shortcut.
+
+For serial profiles, the conversion applies Tabby's global serial defaults,
+the defaults for the exact group, and the profile's own options, in that order.
+The converted `input_newlines` is device → terminal; `output_newlines` is
+terminal → device. Existing Purrminal TOML files keep the same interpretation
+and are not rewritten. If you already imported a serial profile with an older
+version, compare a fresh read-only conversion with your saved settings before
+replacing anything. Check the CLI warnings and confirm the device, baud rate
+and line endings before opening the connection.
+
+串口配置按 Tabby 全局默认值、直属组默认值、配置自身设置的顺序转换。
+生成的 `input_newlines` 是设备到终端，`output_newlines` 是终端到设备。
+已有 Purrminal TOML 不会重写。旧版已导入的串口配置可以先离线重新转换并对照，
+核对命令行警告、设备、波特率和换行规则，再打开连接。
 
 ## Tests / 测试
 

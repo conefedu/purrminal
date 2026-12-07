@@ -21,10 +21,12 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 | Web、自托管与同步 | 没有可引用的 Purrminal Web 发布验收。 | 单独验收部署、认证、同步冲突/回滚、凭据隔离和迁移；不能复用桌面测试作为 Web 发布证据。 |
 | 发布工程 | 仓库已有 Linux 与 Windows 预览构建脚本；预览不等于正式包。 | 对每个声明支持的平台验证可复现构建、干净安装、启动、升级、回滚和卸载，核对安装包来源、许可、校验和、必要的签名与发布说明。 |
 
-## 已复现的迁移阻断项
+## 迁移验收记录
 
-- **串口配置继承。** 在离线 Tabby YAML 样本中，全局串口默认值开启了 RTS/CTS，组默认值设置为 7 数据位，单个连接另行覆盖波特率。当前导入器保留了显式波特率，却将继承值导入为关闭 RTS/CTS、8 数据位，而且没有警告。发布验收应分别测试全局默认、组覆盖、连接覆盖、显式关闭与未覆盖波特率，并检查原 YAML 字节未修改。此项无需连接串口设备。[Tabby 配置解析](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L382-L414)
-- **串口换行方向。** Tabby 分开定义键盘到设备与设备到屏幕的换行规则；当前导入按字段同名映射，但本地配置字段的方向约定相反。优先在导入边界修复并用两个不同换行选项逐字节验收，不静默反转已有 Purrminal TOML。另列 Strip、两种 implicit 模式与跨块行为。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-terminal/src/middleware/streamProcessing.ts#L51-L139)
+- **串口配置继承（离线导入）。** 全局串口默认值、直接所属组默认值、连接自身设置按此顺序叠加。命令行回归覆盖继承 RTS/CTS、组内 7 数据位、覆盖波特率、显式关闭 RTS/CTS、原 YAML 不写回；同时验收 Tabby 键盘→设备和设备→屏幕的换行设置转换到正确的本地方向。已有 Purrminal TOML 的字段含义不变。Linux/X11 使用虚拟串口实测：终端按键产生的 CR 字节与手写 TOML 一致，设备发来的 CR 按 LF 显示；此结果不代表实体设备验收。[Tabby 配置解析](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L382-L414)
+- **串口仍待对齐。** Tabby 的 Strip、两种 implicit 换行模式、跨块处理、未指定端口时的行为、打开时询问波特率、设备发现、重连、1.5 停止位及 Mark/Space 校验须单独验收。不能从离线 TOML 转换推断真实串口设备或各平台行为。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L51-L139)
+- **串口慢速发送（Linux/X11 已复现，未修复）。** 虚拟串口慢速发送期间，粘贴 1,536 字节后按下设置快捷键，界面直到最后一字节送出才响应。改为异步后，必须同时验证按键可响应、原始字节顺序、关闭与取消边界。
+- **Telnet 配置继承（已复现，未修复）。** 在合成 YAML 中，连接填写了本机地址，但组和全局的非默认端口、输入模式仍被降为端口 23、输入模式 local echo，未给出警告；全局主机地址也不会被继承。需单独修复并验证上线前可预览的有效设置。[Tabby Telnet 配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-telnet/src/profiles.ts)
 
 ## 允许进入正式发布的条件
 

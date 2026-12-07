@@ -156,6 +156,40 @@ fn has_other_ssh_defaults(layer: &Value) -> bool {
     })
 }
 
+/// Three immutable option maps, ordered profile → direct group → global.
+struct SerialFields<'a> {
+    layers: [Option<&'a Value>; 3],
+    row: usize,
+}
+
+impl<'a> SerialFields<'a> {
+    fn get(&self, field: &str) -> Option<&'a Value> {
+        // Do not use get(): an explicit null leaf masks lower layers in Tabby.
+        self.layers.iter().flatten().find_map(|map| map.get(field))
+    }
+
+    fn warn(&self, importer: &mut Importer, field: &str, message: &str) {
+        // Only static field names and source row indices, never option contents.
+        importer.warn(format!(
+            "serial profile at source row {}: options.{field} {message}", self.row
+        ));
+    }
+
+    fn read<T>(
+        &self,
+        importer: &mut Importer,
+        field: &str,
+        default: T,
+        parse: impl FnOnce(&Value) -> Option<T>,
+    ) -> T {
+        let Some(value) = self.get(field) else { return default };
+        parse(value).unwrap_or_else(|| {
+            self.warn(importer, field, "cannot be represented; using the native default");
+            default
+        })
+    }
+}
+
 #[derive(Default)]
 struct Importer {
     warnings: Vec<String>,
@@ -495,24 +529,37 @@ impl Importer {
             .flat_map(|g| std::iter::once(g.id.clone()).chain(g.parent_group_id.clone()))
             .chain(seq.iter().filter_map(|p| s(p, "group").filter(|g| !g.is_empty())))
             .collect();
+        // Defaults use raw source group IDs, not resolved legacy display names
+        // or ancestry. Like Tabby's find(), the first matching declaration wins.
+        let mut source_groups = BTreeMap::new();
+        if let Some(groups) = root.get("groups").and_then(Value::as_sequence) {
+            for group in groups {
+                if let Some(id) = group.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    source_groups.entry(id).or_insert(group);
+                }
+            }
+        }
+        let defaults = |provider: &str, id: Option<&str>| {
+            let group = id.and_then(|id| source_groups.get(id))?.get("defaults")?;
+            group.get(provider)
+        };
+        let global = root.get("profileDefaults");
         for (i, p) in seq.iter().enumerate() {
             let ty = s(p, "type").unwrap_or_default();
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
             let kind = match ty.as_str() {
                 "local" => ProfileKind::Local(self.local(p)),
                 "ssh" => {
-                    let global_defaults = get(root, "profileDefaults.ssh");
-                    let group_defaults = s(p, "group")
-                        .filter(|id| !id.is_empty())
-                        .and_then(|id| {
-                            get(root, "groups")?.as_sequence()?.iter().find(|group| {
-                                group.get("id").and_then(Value::as_str) == Some(id.as_str())
-                            })
-                        })
-                        .and_then(|group| get(group, "defaults.ssh"));
-                    ProfileKind::Ssh(self.ssh(p, &name, group_defaults, global_defaults))
+                    let group = defaults("ssh", s(p, "group").as_deref()).filter(|v| !v.is_null());
+                    let global = global.and_then(|g| get(g, "ssh"));
+                    ProfileKind::Ssh(self.ssh(p, &name, group, global))
                 }
-                "serial" => ProfileKind::Serial(self.serial(p, &name)),
+                "serial" => {
+                    let group = defaults("serial", p.get("group").and_then(Value::as_str));
+                    let layers = [Some(p), group, global.and_then(|g| g.get("serial"))]
+                        .map(|layer| layer.and_then(|l| l.get("options")));
+                    ProfileKind::Serial(self.serial(SerialFields { layers, row: i + 1 }))
+                }
                 "telnet" => ProfileKind::Telnet(self.telnet(p)),
                 other => {
                     self.warn(format!(
@@ -663,54 +710,97 @@ impl Importer {
         }
     }
 
-    fn newlines(&mut self, v: Option<String>, name: &str) -> Option<Newlines> {
-        Some(match v?.as_str() {
-            "cr" => Newlines::Cr,
-            "lf" => Newlines::Lf,
-            "crlf" => Newlines::Crlf,
-            x if x.starts_with("implicit") => Newlines::Implicit,
-            o => {
-                self.warn(format!(
-                    "profile {name:?}: newline mode {o:?} not supported"
-                ));
-                return None;
-            }
-        })
-    }
-
-    fn serial(&mut self, p: &Value, name: &str) -> SerialOptions {
+    fn serial(&mut self, src: SerialFields<'_>) -> SerialOptions {
         let d = SerialOptions::default();
-        let stopbits = f(p, "options.stopbits")
-            .and_then(stop_bits::StopBits::from_f64)
-            .unwrap_or(d.stopbits);
-        let parity = match s(p, "options.parity").as_deref() {
-            Some("even") => Parity::Even,
-            Some("odd") => Parity::Odd,
-            Some("mark") => Parity::Mark,
-            Some("space") => Parity::Space,
-            _ => Parity::None,
-        };
-        SerialOptions {
-            port: s(p, "options.port").unwrap_or_default(),
-            baudrate: u(p, "options.baudrate")
+        // Accept integral numeric scalars (including YAML 9600.0) and decimal
+        // integer strings, but never truncate a fraction or wrap an overflow.
+        let uint = |v: &Value| {
+            if let Some(s) = v.as_str() {
+                return s.parse::<u32>().ok();
+            }
+            v.as_f64()
+                .filter(|x| (0.0..=u32::MAX as f64).contains(x) && x.fract() == 0.0)
                 .map(|x| x as u32)
-                .unwrap_or(d.baudrate),
-            databits: u(p, "options.databits")
-                .map(|x| x as u8)
-                .unwrap_or(d.databits),
-            stopbits,
-            parity,
-            rtscts: b(p, "options.rtscts").unwrap_or(false),
-            xon: b(p, "options.xon").unwrap_or(false),
-            xoff: b(p, "options.xoff").unwrap_or(false),
-            input_newlines: self
-                .newlines(s(p, "options.inputNewlines"), name)
-                .unwrap_or_default(),
-            output_newlines: self
-                .newlines(s(p, "options.outputNewlines"), name)
-                .unwrap_or_default(),
-            slow_send: b(p, "options.slowSend").unwrap_or(false),
+        };
+        let baud = src.get("baudrate");
+        let baudrate = baud.and_then(uint).filter(|n| *n > 0);
+        if baudrate.is_none() {
+            let prompt = baud.is_none_or(|v| {
+                v.is_null() || v.as_bool() == Some(false) || v.as_f64() == Some(0.0) || v.as_str() == Some("")
+            });
+            let message = if prompt {
+                "prompts on open in Tabby; Purrminal uses 115200 unless you set a rate before connecting"
+            } else {
+                "cannot be represented; set the rate before connecting (native default: 115200)"
+            };
+            src.warn(self, "baudrate", message);
         }
+        let port = src.get("port").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if port.is_empty() {
+            src.warn(self, "port", "has no fixed device; choose a device before connecting");
+        }
+
+        let newline = |v: &Value| match v {
+            Value::Null => Some(Newlines::Keep),
+            Value::String(s) => match s.as_str() {
+                "cr" => Some(Newlines::Cr),
+                "lf" => Some(Newlines::Lf),
+                "crlf" => Some(Newlines::Crlf),
+                // Strip and the two distinct implicit transforms are not Keep.
+                _ => None,
+            },
+            _ => None,
+        };
+        for key in ["inputMode", "outputMode"] {
+            if src.get(key).is_some_and(|v| !v.is_null()) {
+                src.warn(self, key, "is not supported; this stream mode was not imported");
+            }
+        }
+        if src.get("xany").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
+            src.warn(self, "xany", "is not supported");
+        }
+        if src.get("scripts").is_some_and(|v| !v.is_null() && v.as_sequence().is_none_or(|s| !s.is_empty())) {
+            src.warn(self, "scripts", "is not supported; login scripts were not imported");
+        }
+        let options = SerialOptions {
+            port,
+            baudrate: baudrate.unwrap_or(d.baudrate),
+            databits: src.read(self, "databits", d.databits, |v| {
+                u8::try_from(uint(v)?).ok()
+            }),
+            stopbits: src.read(self, "stopbits", d.stopbits, |v| {
+                stop_bits::StopBits::from_f64(number_value(v)?)
+            }),
+            parity: src.read(self, "parity", d.parity, |v| match v.as_str()? {
+                "none" => Some(Parity::None),
+                "even" => Some(Parity::Even),
+                "odd" => Some(Parity::Odd),
+                "mark" => Some(Parity::Mark),
+                "space" => Some(Parity::Space),
+                _ => None,
+            }),
+            rtscts: src.read(self, "rtscts", d.rtscts, Value::as_bool),
+            xon: src.read(self, "xon", d.xon, Value::as_bool),
+            xoff: src.read(self, "xoff", d.xoff, Value::as_bool),
+            // Tabby input = keyboard → device; native input = device → terminal.
+            input_newlines: src.read(self, "outputNewlines", Newlines::Keep, newline),
+            output_newlines: src.read(self, "inputNewlines", Newlines::Keep, newline),
+            slow_send: src.read(self, "slowSend", d.slow_send, Value::as_bool),
+        };
+        // Keep valid source settings even where the present transport cannot
+        // reproduce them. Never turn an unsupported framing into an openable one.
+        if options.stopbits == stop_bits::StopBits::OnePointFive {
+            src.warn(self, "stopbits", "is saved, but this framing cannot be opened by the native serial backend");
+        }
+        if matches!(options.parity, Parity::Mark | Parity::Space) {
+            src.warn(self, "parity", "is saved, but this framing cannot be opened by the native serial backend");
+        }
+        if options.rtscts && (options.xon || options.xoff) {
+            src.warn(self, "rtscts", "takes precedence over software flow control in the native serial backend");
+        } else if options.xon != options.xoff {
+            src.warn(self, "xon/xoff", "is saved, but native software flow control enables both directions");
+        }
+        options
     }
 
     fn telnet(&mut self, p: &Value) -> TelnetOptions {

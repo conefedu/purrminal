@@ -102,3 +102,52 @@ fn legacy_root_language_is_preserved_as_an_explicit_string() {
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn serial_defaults_and_newline_directions_survive_a_read_only_import() {
+    use purrminal_config::{Config, Newlines, ProfileKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let yaml = br#"version: 8
+profileDefaults:
+  serial:
+    options: { baudrate: 9600, rtscts: true, inputNewlines: cr, outputNewlines: lf }
+groups:
+  - id: lab
+    name: Offline fixture
+    defaults:
+      serial:
+        options: { databits: 7 }
+profiles:
+  - { id: grouped, type: serial, group: lab, options: { port: fixture-only, baudrate: 57600 } }
+  - { id: standalone, type: serial, options: { port: fixture-only, rtscts: false } }
+"#;
+    fs::write(&source, yaml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path())
+        .args(["source.yaml", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+
+    let config = Config::from_toml_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    for (id, baudrate, databits, rtscts) in [
+        ("grouped", 57600, 7, true),
+        ("standalone", 9600, 8, false),
+    ] {
+        let ProfileKind::Serial(options) = &config.profile(id).unwrap().kind else {
+            panic!("expected a serial profile: {id}");
+        };
+        assert_eq!(
+            (options.baudrate, options.databits, options.rtscts),
+            (baudrate, databits, rtscts),
+            "{id}"
+        );
+        assert!(matches!(options.input_newlines, Newlines::Lf), "{id}");
+        assert!(matches!(options.output_newlines, Newlines::Cr), "{id}");
+    }
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

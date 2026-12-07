@@ -50,6 +50,18 @@ impl Section {
         Section::Problems,
         Section::Language,
     ];
+    fn compact_hotkeys(self, width: Pixels) -> bool {
+        self == Self::Hotkeys && width < px(840.)
+    }
+
+    fn scrolls_with_key(self, key: &str, width: Pixels) -> bool {
+        match key {
+            "pageup" | "pagedown" => self == Self::Problems || self.compact_hotkeys(width),
+            "home" | "end" => self == Self::Problems,
+            _ => false,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
@@ -490,13 +502,14 @@ impl SettingsView {
                 }
                 _ => return false,
             }
+            self.reveal_compact_find(window);
             cx.stop_propagation();
             cx.notify();
             return true;
         }
-        // Let the workspace matcher see Tab once no preedit owns it,
-        // even if a backend supplies a tab character with the key event.
-        if key == "tab" {
+        // Pass navigation keys to the workspace matcher even if a backend
+        // supplies a character. A live preedit already claimed its keys above.
+        if key == "tab" || (!m.modified() && self.section.scrolls_with_key(&key, window.viewport_size().width)) {
             return false;
         }
         if defer_key_to_platform(cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref()) {
@@ -507,6 +520,7 @@ impl SettingsView {
                 cx.stop_propagation();
                 if !self.hk_search.text().is_empty() {
                     self.hk_search = Default::default();
+                    self.reveal_compact_find(window);
                     self.search_changed(cx);
                 } else {
                     window.focus(&self.settings_focus);
@@ -529,9 +543,18 @@ impl SettingsView {
                 _ => return false,
             },
         }
+        self.reveal_compact_find(window);
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    // Keep Find focused while its results are paged. A later edit (including
+    // an IME callback) must reveal the field again, not edit it offscreen.
+    fn reveal_compact_find(&self, window: &Window) {
+        if self.section.compact_hotkeys(window.viewport_size().width) && self.hotkeys_scroll.offset().y < px(0.) {
+            self.hotkeys_scroll.scroll_to_top_of_item(0);
+        }
     }
 
     fn search_changed(&mut self, cx: &mut Context<Self>) {
@@ -1784,14 +1807,19 @@ impl SettingsView {
                 .child(self.tr("Only local shells come back, with their folders; no secrets are saved.")))
     }
 
-    pub(crate) fn problems_open(&self) -> bool {
-        self.section == Section::Problems
+    pub(crate) fn scrolls_with_key(&self, key: &str, width: Pixels) -> bool {
+        self.section.scrolls_with_key(key, width)
     }
 
-    pub(crate) fn scroll_problems(&self, key: &str, cx: &mut Context<Self>) {
-        let mut offset = self.problems_scroll.offset();
-        let lowest = -self.problems_scroll.max_offset().height;
-        let page = (self.problems_scroll.bounds().size.height - px(24.)).max(px(24.));
+    pub(crate) fn scroll_list(&self, key: &str, cx: &mut Context<Self>) {
+        let list = match self.section {
+            Section::Problems => &self.problems_scroll,
+            Section::Hotkeys => &self.hotkeys_scroll,
+            _ => return,
+        };
+        let mut offset = list.offset();
+        let lowest = -list.max_offset().height;
+        let page = (list.bounds().size.height - px(24.)).max(px(24.));
         let y = match key {
             "home" => px(0.),
             "end" => lowest,
@@ -1801,7 +1829,7 @@ impl SettingsView {
         };
         if offset.y != y {
             offset.y = y;
-            self.problems_scroll.set_offset(offset);
+            list.set_offset(offset);
             cx.notify();
         }
     }
@@ -1906,7 +1934,10 @@ impl EntityInputHandler for SettingsView {
                         draft.problem = None;
                     }
                 }
-                _ => self.search_changed(cx),
+                _ => {
+                    self.reveal_compact_find(window);
+                    self.search_changed(cx);
+                }
             }
             cx.notify();
         }
@@ -1916,6 +1947,7 @@ impl EntityInputHandler for SettingsView {
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.ime_entry_mut(window) {
             entry.composition.mark(text, selection);
+            self.reveal_compact_find(window);
             cx.notify();
         }
     }
@@ -1935,7 +1967,7 @@ impl Render for SettingsView {
         let problem_count = self.issues().len();
         let viewport_width = window.viewport_size().width;
         let hotkeys_page = self.section == Section::Hotkeys;
-        let hotkeys_compact = hotkeys_page && viewport_width < px(840.);
+        let hotkeys_compact = self.section.compact_hotkeys(viewport_width);
         // At phone-sized widths the fixed 210 px sidebar can take more than
         // half the client and leave too little room for the search or keycaps.
         // Keep the compact action shelf and give it a majority of the width.
@@ -2106,6 +2138,22 @@ mod tests {
         for (index, here) in order.into_iter().enumerate() {
             assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
             assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
+        }
+    }
+
+    #[test]
+    fn compact_hotkeys_pages_results_but_does_not_claim_find_caret_keys() {
+        for section in Section::ALL {
+            for width in [360., 520., 839., 840., 1024.] {
+                for key in ["pageup", "pagedown"] {
+                    assert_eq!(section.scrolls_with_key(key, gpui::px(width)),
+                        section == Section::Problems || (section == Section::Hotkeys && width < 840.));
+                }
+                for key in ["home", "end"] {
+                    assert_eq!(section.scrolls_with_key(key, gpui::px(width)), section == Section::Problems);
+                }
+                assert!(!section.scrolls_with_key("tab", gpui::px(width)));
+            }
         }
     }
 
