@@ -642,7 +642,7 @@ impl RemoteHub {
                     .flex_col()
                     .gap(px(6.))
                     .p(px(14.))
-                    .child(div().flex().items_center().gap(px(8.)).child(l10n.badge(e.kind.label(), kc)).when(e.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).child(div().flex_1()).child(l10n.label(&e.id)))
+                    .child(div().flex().items_center().gap(px(8.)).child(l10n.badge(e.kind.label(), kc)).when(e.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).child(div().flex_1()).child(literal_label(e.id.clone())))
                     .child(div().text_size(px(20.)).text_color(hx(tc.text)).child(e.name.clone()))
                     .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kc)).child(e.target()))
                     .child(brackets(tc.line_strong, 6.)),
@@ -1123,7 +1123,7 @@ impl RemoteHub {
                             .items_center()
                             .gap(px(10.))
                             .child(l10n.badge("SSH", tc.accent))
-                            .child(l10n.label(&card.profile.name))
+                            .child(literal_label(card.profile.name.clone()))
                             .child(div().flex_1())
                             .child(l10n.label("T+"))
                             .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(if busy { tc.signal } else { tc.text_muted })).child(format!("{elapsed:05.1}s"))),
@@ -1325,7 +1325,7 @@ impl RemoteHub {
                                         .child(div().flex().gap(px(6.)).child(l10n.badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).children(e.tags.iter().map(|tg| l10n.badge(&format!("#{tg}"), tc.text_muted))))
                                         .child(div().text_size(px(18.)).text_color(hx(tc.text)).child(if e.name.is_empty() { l10n.t("Untitled").to_string() } else { e.name.clone() }))
                                         .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target()))
-                                        .child(l10n.label(&preview.id))
+                                        .child(literal_label(preview.id.clone()))
                                         .child(brackets(tc.line_strong, 6.)),
                                 )
                             })

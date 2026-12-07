@@ -62,8 +62,13 @@ pub fn kbd(key: &str) -> Div {
     dc::kbd(key.to_string())
 }
 
+/// Small mono label for user data. Do not translate or change its case.
+pub(super) fn literal_label(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(9.5)).text_color(hx(tk().text_faint)).font_family(MONO).child(text.into())
+}
+
 impl Translator {
-    /// Upper-cased data label (design-system caps).
+    /// Upper-cased UI label (design-system caps).
     /// Translated with the current interface owner locale.
     pub(super) fn caps(self, s: &str) -> SharedString {
         dc::caps(self.t(s))
@@ -71,7 +76,7 @@ impl Translator {
 
     /// Tiny caps label (`LINK`, `LATENCY`).
     pub(super) fn label(self, s: &str) -> Div {
-        div().text_size(px(9.5)).text_color(hx(tk().text_faint)).font_family(MONO).child(self.caps(s))
+        literal_label(self.caps(s))
     }
 
     /// A key/value readout: faint caps key over a mono value.
