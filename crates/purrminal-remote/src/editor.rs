@@ -190,9 +190,27 @@ impl Draft {
     }
 
     pub fn tag_list(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tags.split([',', ' ']).map(|t| t.trim().trim_start_matches('#').to_lowercase()).filter(|t| !t.is_empty()).collect();
-        v.dedup();
-        v
+        // An untouched draft may come from a manually written profile with
+        // tags that cannot be round-tripped through the editor's delimiters.
+        if let Some(base) = &self.base {
+            if self.tags == base.tags.join(", ") {
+                return base.tags.clone();
+            }
+        }
+        let mut tags = Vec::new();
+        let mut previous_folded = String::new();
+        for tag in self.tags.split([',', ' ']) {
+            let tag = tag.trim().trim_start_matches('#');
+            if tag.is_empty() {
+                continue;
+            }
+            let folded = tag.to_lowercase();
+            if folded != previous_folded {
+                tags.push(tag.to_owned());
+                previous_folded = folded;
+            }
+        }
+        tags
     }
 
     fn parsed_forwards(&self) -> Vec<(usize, Result<purrminal_config::ForwardedPort, forwards::ForwardError>)> {
@@ -390,6 +408,23 @@ mod tests {
         let back = Draft::from_profile(&p).unwrap();
         assert_eq!(back.forwards, "L 5433:localhost:5432\nD 1080 # socks");
         assert_eq!(back.to_profile(&c), p);
+    }
+
+    #[test]
+    fn tags_preserve_display_text_without_changing_case_insensitive_dedup() {
+        let c = cfg();
+        let mut d = Draft::new(DraftKind::Ssh);
+        d.tags = "#Recent, recent PROD prod, Étage étage Recent".into();
+        let p = d.to_profile(&c);
+        assert_eq!(p.tags, vec!["Recent", "PROD", "Étage", "Recent"]);
+
+        let mut p = p;
+        p.tags = vec!["MiXeD".into(), "two words".into(), "with,comma".into(), "MiXeD".into()];
+        let mut reopened = Draft::from_profile(&p).unwrap();
+        reopened.name = "an unrelated edit".into();
+        assert_eq!(reopened.to_profile(&c).tags, p.tags);
+        reopened.tags = "NewTag newtag".into();
+        assert_eq!(reopened.to_profile(&c).tags, vec!["NewTag"]);
     }
 
     #[test]

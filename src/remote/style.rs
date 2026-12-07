@@ -67,6 +67,24 @@ pub(super) fn literal_label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(9.5)).text_color(hx(tk().text_faint)).font_family(MONO).child(text.into())
 }
 
+fn literal_badge(text: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .px(px(5.))
+        .py(px(0.5))
+        .border_1()
+        .border_color(hxa(color, 0.45))
+        .bg(hxa(color, 0.08))
+        .text_color(hx(color))
+        .font_family(MONO)
+        .text_size(px(9.5))
+        .child(text.into())
+}
+
+/// A catalog tag is user data, not a localized UI badge.
+pub(super) fn tag_badge(tag: &str, color: u32) -> Div {
+    literal_badge(format!("#{tag}"), color)
+}
+
 impl Translator {
     /// Upper-cased UI label (design-system caps).
     /// Translated with the current interface owner locale.
@@ -91,16 +109,7 @@ impl Translator {
 
     /// Small outlined badge.
     pub(super) fn badge(self, text: &str, color: u32) -> Div {
-        div()
-            .px(px(5.))
-            .py(px(0.5))
-            .border_1()
-            .border_color(hxa(color, 0.45))
-            .bg(hxa(color, 0.08))
-            .text_color(hx(color))
-            .font_family(MONO)
-            .text_size(px(9.5))
-            .child(self.caps(text))
+        literal_badge(self.caps(text), color)
     }
 
     /// A row of keyboard hints for the footer.

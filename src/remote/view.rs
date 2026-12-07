@@ -606,7 +606,7 @@ impl RemoteHub {
                                     .when_some(e.via.clone(), |d, v| d.child(div().text_color(hx(tc.text_muted)).child(l10n.tf("via {}", &[&v])))),
                             ),
                     )
-                    .children(e.tags.iter().take(2).map(|tag| l10n.badge(&format!("#{tag}"), tc.text_muted)))
+                    .children(e.tags.iter().take(2).map(|tag| tag_badge(tag, tc.text_muted)))
                     .child(l10n.badge(e.kind.label(), kind_color(e.kind)))
                     .child(div().w(px(56.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(if failed { tc.danger } else { tc.text_faint })).child(meta))
                     .when(armed, |d| d.child(div().absolute().inset_0().bg(hxa(tc.danger, 0.18)).flex().items_center().justify_end().pr(px(12.)).child(l10n.badge("Del again to delete", tc.danger))))
@@ -703,7 +703,7 @@ impl RemoteHub {
             .when(!keys.is_empty(), |d| {
                 d.child(div().flex().flex_col().gap(px(4.)).child(l10n.label("Keys")).children(keys.iter().map(|k| div().font_family(MONO).text_size(px(11.5)).text_color(hx(tc.text_muted)).child(k.clone()))))
             })
-            .when(!e.tags.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(e.tags.iter().map(|tag| l10n.badge(&format!("#{tag}"), tc.text_muted)))))
+            .when(!e.tags.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(e.tags.iter().map(|tag| tag_badge(tag, tc.text_muted)))))
             .when(e.imported, |d| d.child(self.render_import_banner(&e.id, cx)))
             .when(e.kind == Kind::Ssh && auth_uses_agent, |d| d.child(self.render_agent_keys()))
             .when_some(recent.as_ref().and_then(|r| match &r.outcome {
@@ -1349,7 +1349,7 @@ impl RemoteHub {
                                         .flex_col()
                                         .gap(px(6.))
                                         .p(px(14.))
-                                        .child(div().flex().gap(px(6.)).child(l10n.badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).children(e.tags.iter().map(|tg| l10n.badge(&format!("#{tg}"), tc.text_muted))))
+                                        .child(div().flex().gap(px(6.)).child(l10n.badge(e.kind.label(), kind_color(e.kind))).when(edit.draft.favorite, |d| d.child(l10n.badge("pinned", tc.signal))).children(e.tags.iter().map(|tg| tag_badge(tg, tc.text_muted))))
                                         .child(div().text_size(px(18.)).text_color(hx(tc.text)).child(if e.name.is_empty() { l10n.t("Untitled").to_string() } else { e.name.clone() }))
                                         .child(div().font_family(MONO).text_size(px(12.)).text_color(hx(kind_color(e.kind))).child(e.target()))
                                         .child(literal_label(preview.id.clone()))
