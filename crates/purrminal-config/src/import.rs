@@ -462,6 +462,11 @@ impl Importer {
     }
 
     fn terminal(&mut self, root: &Value, cfg: &mut Config) {
+        // Tabby stores this preference at the root even when the user hasn't
+        // customized anything in the terminal section.
+        if let Some(x) = b(root, "recoverTabs") {
+            cfg.terminal.recover_tabs = x;
+        }
         let t = match get(root, "terminal") {
             Some(t) => t.clone(),
             None => return,
@@ -553,9 +558,6 @@ impl Importer {
             if let Some(x) = b(&t, k) {
                 *slot = x;
             }
-        }
-        if let Some(x) = b(root, "recoverTabs") {
-            o.recover_tabs = x;
         }
         if let Some(x) = s(&t, "wordSeparator") {
             o.word_separator = x;

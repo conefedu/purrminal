@@ -285,3 +285,54 @@ profiles:
     assert_eq!(fs::read(&source).unwrap(), yaml);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn recovery_choice_is_root_scoped_and_does_not_require_terminal_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (yaml, expected) in [
+        ("recoverTabs: false\n", false),
+        ("recoverTabs: false\nterminal: null\n", false),
+        ("recoverTabs: true\nterminal: { recoverTabs: false }\n", true),
+        ("terminal: { recoverTabs: false }\n", true),
+        ("{}\n", true),
+    ] {
+        fs::write(&source, yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .arg(&source).arg("-").output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let config = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&output.stdout).unwrap(),
+        ).unwrap();
+        assert_eq!(config.terminal.recover_tabs, expected, "{yaml}");
+        assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+    }
+}
+
+#[test]
+fn import_cannot_overwrite_its_own_yaml_even_with_force() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let yaml = b"# Keep these original YAML bytes.\nrecoverTabs: false\n";
+    fs::write(&source, yaml).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("source.yaml", temp.path().join("link.yaml")).unwrap();
+    for out in [
+        "source.yaml",
+        "./source.yaml",
+        "new-dir/../source.yaml",
+        #[cfg(unix)]
+        "link.yaml",
+    ] {
+        for flags in [&["--force"][..], &[]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+                .current_dir(temp.path())
+                .args(flags).args(["source.yaml", out]).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{flags:?} {out}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("input YAML"), "{:?}", output.stderr);
+            assert!(output.stdout.is_empty());
+            assert_eq!(fs::read(&source).unwrap(), yaml);
+            assert!(!temp.path().join(format!("{out}.lock")).exists());
+        }
+    }
+}

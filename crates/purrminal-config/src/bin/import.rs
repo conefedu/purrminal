@@ -2,9 +2,30 @@
 //!
 //! Converts a Tabby config.yaml into a purrminal config.toml. Defaults to
 //! Tabby's config location and purrminal's config path. Refuses to
-//! overwrite an existing output unless `--force` is given; `-` prints to stdout.
-use std::path::PathBuf;
+//! overwrite an existing output unless `--force` is given. The input YAML is
+//! never an output destination; `-` prints to stdout.
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+fn check_output_path(input: &Path, output: &Path) -> io::Result<()> {
+    let source = fs::canonicalize(input)?;
+    // save() also creates the output directory. Prepare it before comparing:
+    // "new/../source.yaml" may only resolve once "new" exists.
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::canonicalize(output) {
+        Ok(path) if path == source => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the input YAML cannot also be the output; choose another path or '-'",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,6 +74,10 @@ fn main() -> ExitCode {
         eprintln!("cannot determine output path");
         return ExitCode::FAILURE;
     };
+    if let Err(e) = check_output_path(&input, &out) {
+        eprintln!("error: cannot use output {}: {e}", out.display());
+        return ExitCode::FAILURE;
+    }
     let saved = if force {
         report.config.save(&out)
     } else {
