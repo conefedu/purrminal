@@ -156,6 +156,8 @@ pub enum RemoteStart {
 pub enum SessionEvent {
     /// New output was parsed; repaint.
     Wakeup,
+    /// Presentation-only change (e.g. peer ECHO); no terminal cells changed.
+    ReadlineDraftChanged,
     Title(String),
     ResetTitle,
     /// Bytes the terminal wants to send back to the application (e.g. DA responses).
@@ -603,6 +605,13 @@ impl Session {
             feed(&t, &mut parser, &tx, &format!("\x1b[2mConnecting to {description} …\x1b[0m\r\n"));
             match connect() {
                 Ok(parts) => {
+                    // Register before publication: the very first key must not
+                    // put editable text into terminal scrollback. No draft
+                    // bytes or credentials travel through this event channel.
+                    let redraw = tx.clone();
+                    parts.control.use_readline_draft_view(Arc::new(move || {
+                        let _ = redraw.send(SessionEvent::ReadlineDraftChanged);
+                    }));
                     let mut applied_size = None;
                     loop {
                         let mut state = r.lock().unwrap();
@@ -672,6 +681,14 @@ impl Session {
             Some(Resizer::Remote(control)) => Some(control.clone()),
             _ => None,
         }
+    }
+
+    /// A live presentation-only snapshot, never stored in the view or grid.
+    pub(crate) fn readline_draft(&self) -> Option<String> {
+        if !matches!(self.owner, Owner::Remote) { return None; }
+        let control = self.remote_input_control()?;
+        if control.is_closed() { return None; }
+        control.readline_draft().filter(|text| !text.is_empty())
     }
 
     /// The terminal generated these bytes. Identical bytes from a key, IME
@@ -1543,6 +1560,54 @@ mod remote_lifecycle_tests {
     const WAIT: Duration = Duration::from_secs(5);
     const INITIAL: GridSize = GridSize { cols: 80, rows: 24 };
     const RESIZED: GridSize = GridSize { cols: 103, rows: 31 };
+
+    #[test]
+    fn readline_view_is_installed_before_input_and_visibility_changes_wake_without_output() {
+        type Redraw = Arc<dyn Fn() + Send + Sync>;
+        struct Draft {
+            callback: flume::Sender<Redraw>,
+            registration_gate: flume::Receiver<()>,
+            visible: Mutex<Option<String>>,
+            closed: flume::Sender<()>,
+        }
+        impl SessionControl for Draft {
+            fn resize(&self, _: u16, _: u16) {}
+            fn close(&self) { let _ = self.closed.send(()); }
+            fn is_closed(&self) -> bool { false }
+            fn wait_closed(&self, _: Duration) -> bool { false }
+            fn use_readline_draft_view(&self, notify: Redraw) {
+                let _ = self.callback.send(notify);
+                self.registration_gate.recv_timeout(WAIT).unwrap();
+            }
+            fn readline_draft(&self) -> Option<String> { self.visible.lock().unwrap().clone() }
+        }
+        let (callback, installed) = flume::bounded(1);
+        let (publish, registration_gate) = flume::bounded(1);
+        let (closed, closed_rx) = flume::unbounded();
+        let (trace, _) = flume::unbounded();
+        let control = Arc::new(Draft { callback, registration_gate, visible: Mutex::new(None), closed });
+        let transport = control.clone();
+        let mut pane = Session::spawn_remote("owned draft fixture".into(), Box::new(move || Ok(SessionParts {
+            reader: Box::new(Reader { trace, closed: closed_rx }),
+            writer: Box::new(io::sink()), control: transport,
+        })), INITIAL, test_options(10));
+        let redraw = installed.recv_timeout(WAIT).unwrap();
+        assert!(pane.writer.lock().unwrap().writer.is_none());
+        assert_eq!(pane.readline_draft(), None);
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::Wakeup))); // connecting banner
+        publish.send(()).unwrap();
+        assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::RemoteStart(RemoteStart::Connected))));
+        let revision = pane.term.lock().unwrap().content_revision();
+        for visible in [Some("synthetic"), None, Some(""), Some("新")] {
+            *control.visible.lock().unwrap() = visible.map(str::to_owned);
+            redraw();
+            assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::ReadlineDraftChanged)));
+            assert_eq!(pane.readline_draft().as_deref(), visible.filter(|s| !s.is_empty()));
+            assert_eq!(pane.term.lock().unwrap().content_revision(), revision);
+        }
+        pane.retire_after_eof();
+        assert_eq!(pane.readline_draft(), None);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Trace {

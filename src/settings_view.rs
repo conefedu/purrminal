@@ -147,6 +147,24 @@ enum PreviewError {
     Read(import_preview::ReadError),
 }
 
+/// Only move a short form when the active field is clipped. If the labeled
+/// row itself cannot fit, its input is at the bottom, below the label/error.
+fn draft_reveal_y(view: Range<Pixels>, row: Range<Pixels>, y: Pixels, max: Pixels) -> Option<Pixels> {
+    if max <= px(0.) || view.start >= view.end || row.start >= row.end { return None; }
+    // Independent pixel rounding of the scissor and a fractional row can
+    // leave its last border clipped when their layout edges are identical.
+    let inset = px(2.).min((view.end - view.start) / 4.);
+    let view = view.start + inset..view.end - inset;
+    let next = if row.end - row.start > view.end - view.start || row.end + y > view.end {
+        view.end - row.end
+    } else if row.start + y < view.start {
+        view.start - row.start
+    } else {
+        return None;
+    }.clamp(-max, px(0.));
+    (next != y).then_some(next)
+}
+
 pub struct SettingsView {
     config: Config,
     issues: OnceCell<Vec<Issue>>,
@@ -168,6 +186,8 @@ pub struct SettingsView {
     preview_activity: Option<PreviewActivity>,
     preview_ticket: u64,
     local_draft: Option<Draft>,
+    local_scroll: ScrollHandle,
+    reveal_local: bool,
     settings_focus: FocusHandle,
     name_focus: FocusHandle,
     program_focus: FocusHandle,
@@ -323,6 +343,8 @@ impl SettingsView {
             preview_activity: None,
             preview_ticket: 0,
             local_draft: None,
+            local_scroll: ScrollHandle::new(),
+            reveal_local: false,
             settings_focus,
             name_focus: cx.focus_handle(),
             program_focus: cx.focus_handle(),
@@ -779,6 +801,8 @@ impl SettingsView {
         let mut draft = Draft::new(target);
         draft.name.select_all();
         self.local_draft = Some(draft);
+        self.local_scroll = ScrollHandle::new();
+        self.reveal_local = true;
         window.focus(&self.name_focus);
         cx.notify();
     }
@@ -790,6 +814,7 @@ impl SettingsView {
             draft.entry_mut().composition.clear();
             draft.active = field;
         }
+        self.reveal_local = true;
         window.focus(self.entry_focus(field));
         cx.notify();
     }
@@ -839,6 +864,12 @@ impl SettingsView {
         if draft.entry().composition.active() && !m.control && !m.platform && !m.alt {
             return; // The platform owns the pending IME candidate.
         }
+        // Page without moving the caret. The next field edit reveals it;
+        // a live composition above keeps first refusal even on these keys.
+        if !m.modified() && matches!(key.as_str(), "pageup" | "pagedown") {
+            cx.stop_propagation();
+            return self.scroll_list(&key, cx);
+        }
         if !m.control && !m.platform && !m.alt && defer_key_to_platform(
             cfg!(target_os = "windows"), false, false, &key, ev.keystroke.key_char.as_deref(),
         ) { return; }
@@ -850,7 +881,7 @@ impl SettingsView {
                 "v" => if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
                     if draft.entry_mut().insert(&text) { draft.problem = None; }
                 },
-                _ => {}
+                _ => return,
             }
         } else if !m.alt {
             match key.as_str() {
@@ -863,11 +894,17 @@ impl SettingsView {
                 "backspace" | "delete" => {
                     if draft.entry_mut().delete(key == "delete") { draft.problem = None; }
                 }
-                _ => if let Some(text) = ev.keystroke.key_char.as_deref() && !text.is_empty() {
-                    if draft.entry_mut().insert(text) { draft.problem = None; }
+                _ => match ev.keystroke.key_char.as_deref() {
+                    Some(text) if !text.is_empty() => {
+                        if draft.entry_mut().insert(text) { draft.problem = None; }
+                    }
+                    _ => return,
                 }
             }
+        } else {
+            return;
         }
+        self.reveal_local = true;
         cx.notify();
     }
 
@@ -1335,7 +1372,7 @@ impl SettingsView {
         panel
     }
 
-    fn local_field(&self, field: Field, cx: &mut Context<Self>) -> Div {
+    fn local_field(&self, field: Field, problem: Option<DraftProblem>, cx: &mut Context<Self>) -> Div {
         let draft = self.local_draft.as_ref().expect("render draft only when present");
         let (label, placeholder, entry) = match field {
             Field::Name => ("Name", "Example: Work shell", &draft.name),
@@ -1353,8 +1390,10 @@ impl SettingsView {
         } else {
             entry_run(entry, ACCENT(), crate::design::tk().c.accent_wash, 15.)
         };
-        div().flex().flex_col().gap_1()
+        div().flex().flex_col().gap_1().flex_shrink_0()
             .child(div().text_color(rgb(DIM())).child(self.tr(label)))
+            .when_some(problem, |row, error| row.child(div().text_xs().text_color(rgb(ERR()))
+                .whitespace_normal().child(self.tr(error.label()))))
             .child(div().id(match field { Field::Name => "local-name-field", Field::Program => "local-program-field" })
                 .relative().track_focus(&focus).overflow_hidden().min_h(px(38.)).px_3().py_2()
                 .rounded_md().border_1().border_color(rgb(if active { ACCENT() } else { crate::design::tk().c.line_strong }))
@@ -1372,24 +1411,53 @@ impl SettingsView {
                 }).absolute().top_0().left_0().size_full()))
     }
 
-    fn local_editor(&self, draft: &Draft, cx: &mut Context<Self>) -> Div {
-        div().max_w(px(620.)).flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL()))
-            .child(div().text_lg().text_color(rgb(TEXT())).child(
+    fn local_editor(&self, draft: &Draft, compact: bool, reveal: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let scroll = self.local_scroll.clone();
+        // The first two direct children are the title and hint. Field rows
+        // precede all optional help/errors/actions; hidden Program doesn't
+        // change the Name index.
+        let field_row = match draft.active { Field::Name => 2, Field::Program => 3 };
+        let inline_error = if compact {
+            match draft.problem {
+                Some(DraftProblem::InvalidName) => Some(Field::Name),
+                Some(DraftProblem::InvalidProgram) => Some(Field::Program),
+                _ => None,
+            }
+        } else { None };
+        let problem = |field| draft.problem.filter(|_| inline_error == Some(field));
+        let row = || div().flex_shrink_0();
+        div().when(reveal, |form| form.on_children_prepainted(move |_, window, _| {
+            // The first layout (and any resized layout) now has real bounds;
+            // a fresh ScrollHandle has none during render. Never scroll on
+            // unrelated paints or on a wheel/page gesture.
+            let view = scroll.bounds();
+            if let Some(row) = scroll.bounds_for_item(field_row)
+                && let Some(y) = draft_reveal_y(view.top()..view.bottom(), row.top()..row.bottom(),
+                    scroll.offset().y, scroll.max_offset().height)
+            {
+                scroll.set_offset(point(scroll.offset().x, y));
+                window.request_animation_frame();
+            }
+        }))
+            .id("local-profile-editor").max_w(px(620.)).min_w_0().min_h_0().flex().flex_col()
+            .overflow_y_scroll().track_scroll(&self.local_scroll)
+            .gap_3().p_4().when(compact, |panel| panel.px_2()).rounded_md().bg(rgb(PANEL()))
+            .child(row().text_lg().text_color(rgb(TEXT())).child(
                 self.tr(if draft.adding() { "New local profile" } else { "Rename local profile" })
             ))
-            .child(div().text_color(rgb(DIM())).child(self.tr(if draft.adding() {
+            .child(row().text_color(rgb(DIM())).child(self.tr(if draft.adding() {
                 "A local terminal only. Nothing runs until you open the profile."
             } else {
                 "Only its name changes. The profile ID and launch options stay the same."
             })))
-            .child(self.local_field(Field::Name, cx))
-            .when(draft.adding(), |p| p.child(self.local_field(Field::Program, cx)))
-            .when(draft.adding(), |p| p.child(div().text_xs().text_color(rgb(DIM()))
+            .child(self.local_field(Field::Name, problem(Field::Name), cx))
+            .when(draft.adding(), |p| p.child(self.local_field(Field::Program, problem(Field::Program), cx)))
+            .when(draft.adding(), |p| p.child(row().text_xs().text_color(rgb(DIM()))
                 .child(self.tr("Enter an executable name or path, without arguments."))))
-            .child(div().text_xs().text_color(rgb(DIM())).child(self.tr("Ctrl+Enter applies the draft. Escape cancels.")))
-            .when_some(draft.problem, |p, problem| p.child(div().w_full().whitespace_normal()
+            .child(row().text_xs().text_color(rgb(DIM())).child(self.tr("Ctrl+Enter applies the draft. Escape cancels.")))
+            .when_some(draft.problem.filter(|_| inline_error.is_none()), |p, problem| p.child(row().w_full().whitespace_normal()
                 .text_color(rgb(ERR())).child(self.tr(problem.label()))))
-            .child(div().flex().gap_2()
+            .child(row().flex().gap_2().when(compact, |shelf| shelf.flex_wrap())
                 .child(self.action_button("local-apply", "Apply profile", true, cx, Self::apply_local_draft))
                 .child(self.action_button("local-cancel", "Cancel", false, cx, Self::cancel_local_draft)))
     }
@@ -1856,6 +1924,7 @@ impl SettingsView {
         let list = match self.section {
             Section::Problems => &self.problems_scroll,
             Section::Hotkeys => &self.hotkeys_scroll,
+            Section::Profiles if self.local_draft.is_some() && matches!(key, "pageup" | "pagedown") => &self.local_scroll,
             _ => return,
         };
         let mut offset = list.offset();
@@ -1971,6 +2040,7 @@ impl EntityInputHandler for SettingsView {
             entry.commit(range, text);
             match target {
                 Some(ImeTarget::Draft) => {
+                    self.reveal_local = true;
                     if let Some(draft) = &mut self.local_draft {
                         draft.problem = None;
                     }
@@ -1988,7 +2058,11 @@ impl EntityInputHandler for SettingsView {
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.ime_entry_mut(window) {
             entry.composition.mark(text, selection);
-            self.reveal_compact_find(window);
+            match self.ime_target(window) {
+                Some(ImeTarget::Draft) => self.reveal_local = true,
+                Some(ImeTarget::Search) => self.reveal_compact_find(window),
+                None => {}
+            }
             cx.notify();
         }
     }
@@ -2097,11 +2171,12 @@ impl Render for SettingsView {
             None => {}
         }
 
+        let reveal_local = std::mem::take(&mut self.reveal_local);
         let body: AnyElement = match self.section {
             Section::Appearance => self.appearance(cx).into_any_element(),
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
             Section::Profiles => match &self.local_draft {
-                Some(draft) => self.local_editor(draft, cx).into_any_element(),
+                Some(draft) => self.local_editor(draft, profiles_compact, reveal_local, cx).into_any_element(),
                 None => self.profiles(profiles_compact, cx).into_any_element(),
             },
             Section::Hotkeys => self.hotkeys(hotkeys_compact, window, cx).into_any_element(),
@@ -2180,6 +2255,21 @@ mod tests {
             assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
             assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
         }
+    }
+
+    #[test]
+    fn draft_reveal_keeps_visible_rows_still_and_prioritizes_input_in_tiny_viewports() {
+        use gpui::px;
+        let reveal = |start, end, y, max| super::draft_reveal_y(px(100.)..px(200.),
+            px(start)..px(end), px(y), px(max));
+        assert_eq!(reveal(260., 320., 0., 240.), Some(px(-122.)));
+        assert_eq!(reveal(260., 320., -120., 240.), Some(px(-122.)));
+        assert_eq!(reveal(260., 320., -122., 240.), None);
+        assert_eq!(reveal(260., 320., -210., 240.), Some(px(-158.)));
+        assert_eq!(reveal(110., 160., 0., 0.), None);
+        assert_eq!(reveal(160., 290., 0., 200.), Some(px(-92.)));
+        assert_eq!(reveal(160., 290., -92., 200.), None);
+        assert_eq!(reveal(270., 330., 0., 95.), Some(px(-95.)));
     }
 
     #[test]

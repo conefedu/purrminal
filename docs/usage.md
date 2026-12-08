@@ -161,7 +161,9 @@ named local terminal with the platform shell or an executable you enter.
 Existing uniquely identified local profiles can be renamed without changing
 IDs or launch options. **Apply profile** updates the current session without
 launching anything; **Save changes** persists it. **Cancel** or Esc discards the
-draft. On stock X11, finish or cancel pending IME input before switching controls.
+draft. In a short window, scroll the draft with the wheel or Page Up / Page
+Down. Tab brings the active field into view without changing its text.
+On stock X11, finish or cancel pending IME input before switching controls.
 Run `tools/check-local-profile-editor.sh [OUT_DIR]` for the native check.
 
 To inspect a source file before conversion, open **Settings → Profiles &
@@ -210,9 +212,10 @@ In Telnet `readline` mode you can type or paste a single text line, edit
 it with Backspace, and send it with Enter. Draft text is not sent as you
 type or when you close the connection. Drafts are limited to 4,096 UTF-8
 bytes, and multiline paste is refused. Cursor movement, history, and hex
-input are not supported in this mode. Deleting across a wrapped screen row
-can leave stale characters on screen without changing what Enter sends.
-Telnet is not encrypted.
+input are not supported in this mode. The focused terminal shows the draft
+separately from the output. Clearing it does not alter terminal text or
+scrollback. If the peer enables remote echo, previously hidden text will
+not reappear in the draft. Telnet is not encrypted.
 
 For a freshly converted file, `input_newlines` is peer to terminal;
 `output_newlines` is terminal to peer. Existing native TOML files without
@@ -223,7 +226,8 @@ configured for hex input: older imports stored them as plain `readline`, so
 the saved TOML alone cannot identify them.
 
 Telnet 配置会继承全局和直属组默认值。Readline 模式在按回车之前不会发送草稿；
-可输入或粘贴单行文本、按退格修改。多行粘贴、十六进制输入和高级行编辑尚不支持。
+可输入或粘贴单行文本、按退格修改。草稿独立显示，不占终端行数，不写入滚动历史。
+多行粘贴、十六进制输入和高级行编辑尚不支持。
 Telnet 未加密。新转换的 `input_newlines` 是对端到终端，`output_newlines` 是终端到对端；
 原生配置没填接收换行规则时，仍保留原始接收字节。
 

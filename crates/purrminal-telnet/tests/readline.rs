@@ -106,6 +106,8 @@ fn normal_and_local_echo_keep_immediate_wire_and_default_paste_reply_paths() {
         let (mut session, mut server) = connected(mode, NewlineMode::Keep);
         let mut view = session.take_reader().unwrap();
         let ctl = session.control();
+        ctl.use_readline_draft_view(std::sync::Arc::new(|| panic!("non-readline draft wake")));
+        assert_eq!(ctl.readline_draft(), None);
         assert!(ctl.write_protocol_reply(b"reply").is_none());
         assert!(ctl.write_readline_paste("multi\nline").is_none());
         session.writer().write_all(b"\x1b[A\xff").unwrap();
@@ -114,4 +116,84 @@ fn normal_and_local_echo_keep_immediate_wire_and_default_paste_reply_paths() {
         expect_terminal(&mut view, if mode == TelnetInputMode::LocalEcho { b"\x1b[A\xff*" } else { b"*" });
         ctl.close();
     }
+}
+
+#[test]
+fn owned_view_edits_without_touching_peer_output_and_commits_once() {
+    let (mut session, mut server) = connected(TelnetInputMode::Readline, NewlineMode::Cr);
+    let (mut writer, ctl, mut reader) = (session.writer(), session.control(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    writer.write_all(b"AB\x7f").unwrap();
+    ctl.write_readline_paste("我").unwrap().unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("A我"));
+
+    // Peer output and raw emulator replies stay independent of the draft.
+    server.write_all(b"peer").unwrap();
+    expect_terminal(&mut reader, b"peer");
+    ctl.write_protocol_reply(b"\x1b[2;5R").unwrap().unwrap();
+    expect(&mut server, b"\x1b[2;5R");
+    writer.write_all(b"\x7fC\r\n").unwrap();
+    expect(&mut server, b"AC\r");
+    expect_terminal(&mut reader, b"AC\r\n");
+    assert_eq!(ctl.readline_draft(), None);
+    writer.write_all(b"\r").unwrap(); // intentional empty input still advances
+    expect(&mut server, b"\r");
+    expect_terminal(&mut reader, b"\r\n");
+    ctl.close();
+    let mut tail = vec![];
+    server.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty());
+}
+
+#[test]
+fn echo_and_eof_invalidate_without_stream_bytes_or_revealing_old_input() {
+    let (mut session, mut server) = connected(TelnetInputMode::Readline, NewlineMode::Keep);
+    let (mut writer, ctl, mut reader) = (session.writer(), session.control(), session.take_reader().unwrap());
+    let (changed, wakes) = std::sync::mpsc::channel();
+    ctl.use_readline_draft_view(std::sync::Arc::new(move || { let _ = changed.send(()); }));
+    let timeout = Duration::from_secs(4);
+
+    // Crucially, two negotiations with no intervening writes still revoke
+    // all previously visible text. No fake terminal data is required to wake.
+    writer.write_all(b"old").unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("old"));
+    server.write_all(&[IAC, WILL, 1]).unwrap();
+    expect(&mut server, &[IAC, DO, 1]);
+    wakes.recv_timeout(timeout).unwrap();
+    assert_eq!(ctl.readline_draft(), None);
+    server.write_all(&[IAC, WONT, 1]).unwrap();
+    expect(&mut server, &[IAC, DONT, 1]);
+    wakes.recv_timeout(timeout).unwrap();
+    assert_eq!(ctl.readline_draft(), None);
+    writer.write_all(b"\r").unwrap();
+    expect(&mut server, b"old\n");
+    server.write_all(b"*").unwrap();
+    expect_terminal(&mut reader, b"*"); // fully hidden submission: not even CRLF
+
+    server.write_all(&[IAC, WILL, 1]).unwrap();
+    expect(&mut server, &[IAC, DO, 1]);
+    wakes.recv_timeout(timeout).unwrap();
+    ctl.write_readline_paste("masked").unwrap().unwrap();
+    assert_eq!(ctl.readline_draft(), None);
+    server.write_all(&[IAC, WONT, 1]).unwrap();
+    expect(&mut server, &[IAC, DONT, 1]);
+    wakes.recv_timeout(timeout).unwrap();
+    writer.write_all(b"X").unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("X"));
+    writer.write_all(b"\r").unwrap();
+    expect(&mut server, b"maskedX\n");
+    expect_terminal(&mut reader, b"X\r\n");
+
+    writer.write_all(b"unsent").unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("unsent"));
+    server.shutdown(Shutdown::Write).unwrap();
+    wakes.recv_timeout(timeout).unwrap();
+    assert!(ctl.wait_closed(timeout));
+    assert_eq!(ctl.readline_draft(), None);
+    let mut tail = vec![];
+    reader.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty());
+    drop((session, ctl, writer));
+    server.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty());
 }

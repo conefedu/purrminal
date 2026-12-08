@@ -20,6 +20,8 @@ const BAD_PASTE: &[u8] =
 /// Local is trusted editor feedback, not arbitrary terminal control input.
 pub(crate) enum Output<'a> {
     Local(&'a [u8]),
+    /// The line's socket write succeeded. Recheck ECHO before local display.
+    Committed(&'a [u8]),
     Peer(&'a [u8]),
 }
 
@@ -59,6 +61,13 @@ pub(crate) struct Readline {
     // If server-side echo was negotiated, never redisplay this prefix or
     // erase the prompt when a user backspaces into non-echoed text.
     hidden_prefix: usize,
+    // An app-owned view renders the draft separately from peer scrollback.
+    // Legacy session readers still receive incremental terminal echo by default.
+    view_owned: bool,
+    echo_revision: u64,
+    // A UTF-8 scalar or paste frame can span ECHO negotiations. If any
+    // part was suppressed, never expose it when the unit is completed.
+    staged_hidden: bool,
     partial: [u8; 4],
     partial_len: usize,
     begin_match: usize,
@@ -68,6 +77,34 @@ pub(crate) struct Readline {
 }
 
 impl Readline {
+    pub(crate) fn own_view(&mut self) {
+        if !self.view_owned {
+            self.view_owned = true;
+            // Even a late opt-in must not re-echo text already handled by
+            // the legacy terminal view.
+            self.suppress_draft();
+        }
+    }
+
+    pub(crate) fn sync_echo(&mut self, revision: u64) {
+        if revision != self.echo_revision {
+            if self.view_owned { self.suppress_draft(); }
+            self.echo_revision = revision;
+        }
+    }
+
+    fn suppress_draft(&mut self) {
+        self.hidden_prefix = self.draft.len();
+        if self.view_owned && (self.partial_len != 0 || self.begin_match != 0 || self.frame.is_some()) {
+            self.staged_hidden = true;
+        }
+    }
+
+    pub(crate) fn visible_draft(&self) -> Option<&str> {
+        (self.view_owned && self.hidden_prefix < self.draft.len())
+            .then(|| &self.draft[self.hidden_prefix..])
+    }
+
     /// Raw clipboard *text*, before terminal paste encoding. Rejections are
     /// atomic, including lone and trailing newlines. No prefix is sent/added.
     /// Returns whether the caller should locally echo this exact text.
@@ -86,7 +123,7 @@ impl Readline {
         }
         self.append(text, echo);
         self.saw_cr = false;
-        Ok(echo)
+        Ok(echo && !self.view_owned)
     }
 
     fn append(&mut self, text: &str, echo: bool) {
@@ -98,6 +135,7 @@ impl Readline {
         self.draft.clear();
         self.hidden_prefix = 0;
         self.partial_len = 0;
+        self.staged_hidden = false;
         self.blocked = false;
     }
 
@@ -110,7 +148,7 @@ impl Readline {
     }
 
     fn erase_to(&mut self, cut: usize, echo: bool, local: &mut Vec<u8>) {
-        if echo {
+        if echo && !self.view_owned {
             let visible = &self.draft[cut.max(self.hidden_prefix)..];
             for _ in 0..UnicodeWidthStr::width(visible) {
                 local.extend_from_slice(b"\x08 \x08");
@@ -129,7 +167,7 @@ impl Readline {
         // Bound temporary feedback even for huge/malformed direct writes.
         for chunk in bytes.chunks(512) {
             for &b in chunk {
-                if !echo { self.hidden_prefix = self.draft.len(); }
+                if !echo { self.suppress_draft(); }
 
                 if let Some(frame) = &mut self.frame {
                     if frame.push(b, LIMIT - self.draft.len()) {
@@ -137,14 +175,15 @@ impl Readline {
                         if !self.blocked {
                             let text = std::str::from_utf8(&frame.text).ok();
                             if let Some(s) = text.filter(|s| !frame.refused && !s.chars().any(char::is_control)) {
-                                self.append(s, echo);
-                                if echo { local.extend_from_slice(s.as_bytes()); }
+                                self.append(s, echo && !self.staged_hidden);
+                                if echo && !self.view_owned { local.extend_from_slice(s.as_bytes()); }
                             } else {
                                 local.extend_from_slice(BAD_PASTE);
-                                // The notice moved the cursor. Don't erase into it.
-                                self.hidden_prefix = self.draft.len();
+                                // Only the legacy echo shares the notice's cursor.
+                                if !self.view_owned { self.hidden_prefix = self.draft.len(); }
                             }
                         }
+                        self.staged_hidden = false;
                     }
                     continue;
                 }
@@ -169,7 +208,10 @@ impl Readline {
                     self.reject(UNSUPPORTED, &mut local);
                 }
                 match b {
-                    0x1b => self.begin_match = 1,
+                    0x1b => {
+                        self.begin_match = 1;
+                        self.staged_hidden = self.view_owned && !echo;
+                    }
                     3 | 21 => { // Ctrl-C cancels; Ctrl-U kills the entire line.
                         if b == 21 { self.erase_to(0, echo, &mut local); }
                         else if echo { local.extend_from_slice(b"^C\r\n"); }
@@ -180,7 +222,7 @@ impl Readline {
                             self.clear(); // recovery Enter is NOT a submission
                             continue;
                         }
-                        if echo { local.extend_from_slice(b"\r\n"); }
+                        if echo && !self.view_owned { local.extend_from_slice(b"\r\n"); }
                         if !local.is_empty() {
                             emit(Output::Local(&local))?;
                             local.clear();
@@ -189,8 +231,19 @@ impl Readline {
                         // translation. Never replay a partially delivered line.
                         self.draft.push('\n');
                         let result = emit(Output::Peer(self.draft.as_bytes()));
+                        // Only committed, previously visible text belongs in
+                        // scrollback. Do not echo a failed or fully hidden line.
+                        let end = self.draft.len() - 1;
+                        if result.is_ok() && self.view_owned && echo && (end == 0 || self.hidden_prefix < end) {
+                            local.extend_from_slice(&self.draft.as_bytes()[self.hidden_prefix..end]);
+                            local.extend_from_slice(b"\r\n");
+                        }
                         self.clear();
                         result?;
+                        if !local.is_empty() {
+                            emit(Output::Committed(&local))?;
+                            local.clear();
+                        }
                     }
                     _ if self.blocked => {}
                     8 | 127 => {
@@ -200,6 +253,9 @@ impl Readline {
                     }
                     0..=31 => self.reject(UNSUPPORTED, &mut local),
                     _ => {
+                        if self.partial_len == 0 {
+                            self.staged_hidden = self.view_owned && !echo;
+                        }
                         self.partial[self.partial_len] = b;
                         self.partial_len += 1;
                         match std::str::from_utf8(&self.partial[..self.partial_len]) {
@@ -210,9 +266,10 @@ impl Readline {
                                     self.reject(TOO_LONG, &mut local);
                                 } else {
                                     self.draft.push_str(s);
-                                    if echo { local.extend_from_slice(s.as_bytes()); }
-                                    else { self.hidden_prefix = self.draft.len(); }
+                                    if !echo || self.staged_hidden { self.hidden_prefix = self.draft.len(); }
+                                    else if !self.view_owned { local.extend_from_slice(s.as_bytes()); }
                                     self.partial_len = 0;
+                                    self.staged_hidden = false;
                                 }
                             }
                             Err(e) if e.error_len().is_none() && self.partial_len < 4 => {}
@@ -239,7 +296,7 @@ mod tests {
         let mut peer = vec![];
         r.input(input, echo, |out| {
             match out {
-                Output::Local(bytes) => local.extend_from_slice(bytes),
+                Output::Local(bytes) | Output::Committed(bytes) => local.extend_from_slice(bytes),
                 Output::Peer(line) => peer.push(line.to_vec()),
             }
             Ok(())
@@ -336,6 +393,49 @@ mod tests {
         assert!(feed(&mut r, b"\r\x03\r", true).1.is_empty());
         assert!(feed(&mut r, END, true).0.starts_with(BAD_PASTE));
         assert_eq!(feed(&mut r, b"OK\r", false).1, [b"OK\n"]);
+    }
+
+    #[test]
+    fn owned_view_never_emits_unsubmitted_text_or_commit_on_failure() {
+        let mut r = Readline::default();
+        r.own_view();
+        assert_eq!(feed(&mut r, "A我e\u{301}\x7f".as_bytes(), true), (vec![], vec![]));
+        assert_eq!(r.visible_draft(), Some("A我"));
+        assert!(!r.paste("!", true).unwrap());
+        assert_eq!(feed(&mut r, b"\x15", true), (vec![], vec![]));
+        assert_eq!(r.visible_draft(), None);
+        feed(&mut r, b"once", true);
+        let error = r.input(b"\r", true, |out| match out {
+            Output::Peer(line) => {
+                assert_eq!(line, b"once\n");
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            _ => panic!("failed submit must not echo in the terminal"),
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(r.visible_draft(), None);
+        assert_eq!(feed(&mut r, b"next\r", true), (b"next\r\n".to_vec(), vec![b"next\n".to_vec()]));
+    }
+
+    #[test]
+    fn staged_units_crossing_echo_transitions_never_reappear() {
+        for bytes in ["我".as_bytes().to_vec(), [BEGIN, b"private", END].concat()] {
+            for cut in 1..bytes.len() {
+                let mut r = Readline::default();
+                r.own_view();
+                assert_eq!(feed(&mut r, &bytes[..cut], true), (vec![], vec![]));
+                // No keyboard write between WILL and WONT.
+                r.sync_echo(2);
+                assert_eq!(feed(&mut r, &bytes[cut..], true), (vec![], vec![]));
+                assert_eq!(r.visible_draft(), None, "split {cut}");
+                assert_eq!(feed(&mut r, b"x", true), (vec![], vec![]));
+                assert_eq!(r.visible_draft(), Some("x"));
+                let (local, wire) = feed(&mut r, b"\r", true);
+                assert_eq!(local, b"x\r\n");
+                assert_eq!(wire, [if bytes.starts_with(BEGIN) { b"private".as_slice() }
+                    else { "我".as_bytes() }].map(|secret| [secret, b"x\n"].concat()));
+            }
+        }
     }
 
     #[test]

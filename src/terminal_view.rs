@@ -278,7 +278,10 @@ pub struct TerminalView {
     /// All matches for the open find query; only meaningful while `find_result` is a match.
     find_census: Option<std::sync::Arc<StampedCensus>>,
     find_revision: u64,
-    ime_blur: Option<Subscription>,
+    ime_blur: Option<(WindowId, Subscription)>,
+    /// Fixed at connection creation; unrelated panes pay no draft-focus/paint cost.
+    uses_readline_draft: bool,
+    draft_focus: Option<[Subscription; 2]>,
     locale: Locale,
     input_notice: Option<(InputKind, &'static str)>,
     input_failed: bool,
@@ -395,6 +398,9 @@ impl TerminalView {
             find_census: None,
             find_revision: 0,
             ime_blur: None,
+            uses_readline_draft: matches!(&profile.kind, purrminal_config::ProfileKind::Telnet(o)
+                if o.input_mode == purrminal_config::TelnetInputMode::Readline),
+            draft_focus: None,
             locale: Locale::for_config(config),
             input_notice: None,
             input_failed: false,
@@ -428,7 +434,8 @@ impl TerminalView {
                     self.mouse_reports = [None; 3];
                 }
             }
-            SessionEvent::Bell(_) => {}
+            // The batch schedules a repaint. No output/activity, scroll, or Find change.
+            SessionEvent::ReadlineDraftChanged | SessionEvent::Bell(_) => {}
             SessionEvent::Title(_) if self.fixed_title => {}
             SessionEvent::Title(t) => {
                 self.title = t;
@@ -1420,10 +1427,14 @@ impl Render for TerminalView {
         let find_census = find_hit.as_ref().and(self.find_census.clone());
         let palette = self.palette;
         let focused = !self.exited && self.focus_handle.is_focused(window);
-        if self.ime_blur.is_none() {
-            self.ime_blur = Some(cx.on_blur(&self.focus_handle, window, |view, _, cx| {
+        let window_id = window.window_handle().window_id();
+        if self.ime_blur.as_ref().is_none_or(|(owner, _)| *owner != window_id) {
+            // A torn-off or reopened Quake tab keeps the same terminal entity,
+            // not the same GPUI Window or its focus/activation observers.
+            self.draft_focus = None;
+            self.ime_blur = Some((window_id, cx.on_blur(&self.focus_handle, window, |view, _, cx| {
                 view.copy_drag.cancel_owner(view.pane_id);
-                if view.clear_preedit() {
+                if view.clear_preedit() || view.uses_readline_draft {
                     cx.notify();
                 }
                 // A pane hidden or deactivated in the middle of a press may
@@ -1431,7 +1442,15 @@ impl Render for TerminalView {
                 for button in 0..view.mouse_reports.len() {
                     view.finish_mouse_report(button, None, Modifiers::default(), cx);
                 }
-            }));
+            })));
+        }
+        if self.draft_focus.is_none() && self.uses_readline_draft {
+            // The view keeps no copy of a previously painted line. Request
+            // a fresh paint on focus *and* OS activation even with blink off.
+            self.draft_focus = Some([
+                cx.on_focus(&self.focus_handle, window, |_, _, cx| cx.notify()),
+                cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            ]);
         }
         if !focused {
             self.clear_preedit();
@@ -1533,6 +1552,17 @@ impl Render for TerminalView {
                             }
                         }
                         if focused && let Some(entity) = ime_entity.upgrade() {
+                            // Paint only: no element, hitbox, extra terminal
+                            // row, scrollback, or second text-input handler.
+                            // A native preedit/candidate always takes precedence.
+                            let view = entity.read(cx);
+                            if view.uses_readline_draft && marked.is_none() && !view.exited && !view.input_failed
+                                && window.is_window_active() && ime_focus.is_focused(window)
+                                && let Some(text) = view.session.readline_draft()
+                            {
+                                let label = view.locale.text("Draft");
+                                paint_readline_draft(&text, label, bounds, &font, font_size, px(line_h), &palette, window, cx);
+                            }
                             window.handle_input(&ime_focus, ElementInputHandler::new(cursor, entity), cx);
                             if let Some(line) = &marked {
                                 paint_marked(line, cursor, bounds, &palette, window, cx);
@@ -1946,6 +1976,81 @@ fn paint_marked(
     });
 }
 
+/// The shaper's hit may land inside a combining sequence, emoji, or ligature.
+/// Use complete graphemes and remeasure the independently shaped suffix.
+fn fitted_draft_suffix(text: &str, hint: usize, mut fits: impl FnMut(&str) -> bool) -> &str {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let starts: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+    if starts.is_empty() { return text; }
+    let i = starts.partition_point(|&start| start <= hint).saturating_sub(1);
+    if fits(&text[starts[i]..]) { return &text[starts[i]..]; }
+    let later = &starts[i + 1..];
+    let j = later.partition_point(|&start| !fits(&text[start..]));
+    &text[later.get(j).copied().unwrap_or(text.len())..]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_readline_draft(
+    text: &str, label: &'static str, pane: Bounds<Pixels>, font: &Font, font_size: Pixels,
+    line_h: Pixels, palette: &Palette, window: &mut Window, cx: &mut App,
+) {
+    // A tiny single-row pane has no spare presentation space. Never resize
+    // its terminal to make room, or draw into the neighbouring split.
+    let pad = px(5.);
+    if pane.size.height < line_h * 2. || pane.size.width <= pad * 2. { return; }
+    let shape = |s: &str, color| {
+        let run = TextRun {
+            len: s.len(), font: font.clone(), color: hsla(color), background_color: None,
+            underline: None, strikethrough: None,
+        };
+        window.text_system().shape_line(s.to_owned().into(), font_size, &[run], None)
+    };
+    let width = pane.size.width - pad * 2.;
+    let fg = palette.foreground;
+    let label = shape(label, blend(fg, palette.background, 0.23));
+    let label_span = label.width + pad * 2.;
+    let show_label = width >= label_span + font_size * 4.;
+    let label_span = if show_label { label_span } else { px(0.) };
+    let available = width - label_span;
+    let full = shape(text, fg);
+    let mut dots = None;
+    let mut line = full;
+    if line.width > available {
+        let ellipsis = shape("…", fg);
+        let budget = (available - ellipsis.width).max(px(0.));
+        let tail = |budget: Pixels| {
+            let hint = line.index_for_x(line.width - budget).unwrap_or(text.len());
+            fitted_draft_suffix(text, hint, |s| shape(s, fg).width <= budget)
+        };
+        let mut suffix = tail(budget);
+        if !suffix.is_empty() {
+            dots = Some(ellipsis);
+        } else {
+            // A very narrow split: the latest whole grapheme wins over "…".
+            suffix = tail(available);
+            if suffix.is_empty() && ellipsis.width <= available { dots = Some(ellipsis); }
+        }
+        line = shape(suffix, fg);
+    }
+    let dots_w = dots.as_ref().map_or(px(0.), |l| l.width);
+    let mut origin = point(pane.origin.x, pane.origin.y + pane.size.height - line_h);
+    let strip = Bounds::new(origin, size(pad * 2. + label_span + dots_w + line.width, line_h));
+    window.with_content_mask(Some(ContentMask { bounds: pane }), |window| {
+        window.paint_quad(fill(strip, hsla(blend(palette.background, fg, 0.14))));
+        window.paint_quad(fill(Bounds::new(origin, size(px(2.), line_h)), hsla(palette.cursor)));
+        origin.x += pad;
+        if show_label {
+            let _ = label.paint(origin, line_h, window, cx);
+            origin.x += label_span;
+        }
+        if let Some(dots) = dots {
+            let _ = dots.paint(origin, line_h, window, cx);
+            origin.x += dots_w;
+        }
+        let _ = line.paint(origin, line_h, window, cx);
+    });
+}
+
 
 #[cfg(test)]
 mod terminal_palette_tests {
@@ -1985,6 +2090,20 @@ mod terminal_palette_tests {
 #[cfg(test)]
 mod input_notice_tests {
     use super::{INPUT_STOPPED, INPUT_STOPPED_COMPACT, InputAdmission, InputKind, Locale};
+
+    #[test]
+    fn truncated_drafts_keep_measured_graphemes_and_never_slice_a_cluster() {
+        use super::fitted_draft_suffix;
+        let text = "prefixe\u{301}👩‍💻中";
+        let joined = text.find('👩').unwrap();
+        // A shaping hit can be a byte inside a grapheme or well before it.
+        for hint in [0, joined, joined + '👩'.len_utf8() + 1] {
+            assert_eq!(fitted_draft_suffix(text, hint, |s| s.len() <= "👩‍💻中".len()), "👩‍💻中");
+        }
+        assert_eq!(fitted_draft_suffix(text, 0, |s| s.len() <= 2), "");
+        assert_eq!(fitted_draft_suffix("甲e\u{301}", 4, |s| s.len() <= 3), "e\u{301}");
+        assert_eq!(Locale::SimplifiedChinese.text("Draft"), "草稿");
+    }
 
     #[test]
     fn readline_paste_refusals_explain_recovery_without_echoing_clipboard_contents() {

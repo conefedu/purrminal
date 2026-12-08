@@ -53,6 +53,17 @@ pub trait SessionControl: Send + Sync {
     fn write_readline_paste(&self, _text: &str) -> Option<io::Result<()>> {
         None
     }
+
+    /// Opt into presenting an editable draft outside the terminal byte stream.
+    /// Called before the app publishes the connected transport. The callback
+    /// carries no text and must not block; it tells the pane to re-read state.
+    fn use_readline_draft_view(&self, _notify: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Present only the visible portion of the current draft. Never return
+    /// text entered while local echo was off or after this connection closed.
+    fn readline_draft(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What a connected session hands to the terminal view.

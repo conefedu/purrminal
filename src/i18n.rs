@@ -83,6 +83,7 @@ impl Locale {
             "Custom" => "自定义",
             "Debug" => "调试",
             "Done" => "完成",
+            "Draft" => "草稿",
             "Find" => "查找",
             "Dropdown terminal hotkey" => "下拉终端快捷键",
             "Slides a terminal down from the top of the screen, from any app" => "在任意应用中从屏幕顶部滑下一个终端",
