@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 const VERSION: u32 = 1;
 const MAX_RECORDS: usize = 32;
+const MAX_CATALOG_ENTRIES: usize = 4 * MAX_RECORDS;
 const MAX_PANES: usize = 16;
 const MAX_DEPTH: usize = 8;
 const MAX_BYTES: u64 = 128 * 1024;
@@ -211,18 +212,27 @@ fn open_regular(path: &Path, write_lock: bool) -> Result<File, Error> {
 }
 
 pub(crate) fn load(config: &Path) -> Result<Vec<Record>, Error> {
-    let dir = sidecar(config)?;
-    match fs::symlink_metadata(&dir) {
+    read_catalog(&sidecar(config)?).map(|(records, _)| records)
+}
+
+fn read_catalog(dir: &Path) -> Result<(Vec<Record>, usize), Error> {
+    match fs::symlink_metadata(dir) {
         Ok(meta) if !meta.is_dir() => return Err(Error::Invalid),
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(_) => return Err(Error::Io),
     }
     let mut records = Vec::new();
-    for (i, entry) in fs::read_dir(&dir).map_err(|_| Error::Io)?.enumerate() {
-        // Also bound directory scans with stale staging or unrelated entries.
-        if i >= 4 * MAX_RECORDS { return Err(Error::Full); }
-        let path = entry.map_err(|_| Error::Io)?.path();
+    let mut entries = 0;
+    for entry in fs::read_dir(dir).map_err(|_| Error::Io)? {
+        let entry = entry.map_err(|_| Error::Io)?;
+        // Every catalog has at most one writer lock. It does not consume
+        // catalog capacity, including when it is first created.
+        if entry.file_name() == ".lock" { continue; }
+        entries += 1;
+        // Bound reads even if stale staging or unrelated files accumulate.
+        if entries > MAX_CATALOG_ENTRIES { return Err(Error::Full); }
+        let path = entry.path();
         if path.extension() != Some(std::ffi::OsStr::new("toml")) { continue; }
         if records.len() >= MAX_RECORDS { return Err(Error::Full); }
         let file = open_regular(&path, false)?;
@@ -235,7 +245,7 @@ pub(crate) fn load(config: &Path) -> Result<Vec<Record>, Error> {
         records.push((key, record));
     }
     records.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(records.into_iter().map(|(_, r)| r).collect())
+    Ok((records.into_iter().map(|(_, r)| r).collect(), entries))
 }
 
 /// Insert only; no layout, settings or session file is ever replaced. A
@@ -262,9 +272,13 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
     if !fs::symlink_metadata(&dir).map_err(|_| Error::Io)?.is_dir() { return Err(Error::Invalid); }
     let lock = open_regular(&dir.join(".lock"), true)?;
     lock.try_lock().map_err(|_| Error::Io)?;
-    let records = load(config)?;
+    let (records, entries) = read_catalog(&dir)?;
     if records.iter().any(|r| name_key(&r.name).as_ref() == Ok(&key)) { return Err(Error::Exists); }
-    if records.len() >= MAX_RECORDS { return Err(Error::Full); }
+    // Some platforms publish by linking before removing the temporary name.
+    // Leave room for both names so this write cannot exceed the reader's budget.
+    if records.len() >= MAX_RECORDS || entries > MAX_CATALOG_ENTRIES - 2 {
+        return Err(Error::Full);
+    }
     let mut staged = tempfile::Builder::new().prefix(".stage-").tempfile_in(&dir).map_err(|_| Error::Io)?;
     staged.write_all(text.as_bytes()).map_err(|_| Error::Io)?;
     staged.as_file().sync_all().map_err(|_| Error::Io)?;
@@ -496,6 +510,25 @@ mod tests {
         assert!(items.iter().all(|r| matches!(r, Ok(()) | Err(Error::Io | Error::Exists))));
         let loaded = load(&path).unwrap();
         assert!(loaded == [a] || loaded == [b]);
+    }
+
+    #[test]
+    fn crowded_directory_rejects_new_layout_without_hiding_existing_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let original = record("Original", tmp.path());
+        save_new(&config, &original).unwrap();
+        let dir = sidecar(&config).unwrap();
+        for i in 0..MAX_CATALOG_ENTRIES - 3 {
+            fs::write(dir.join(format!("unrelated-{i}")), []).unwrap();
+        }
+
+        let last = record("Last accepted", tmp.path());
+        save_new(&config, &last).unwrap();
+        let rejected = record("Rejected", tmp.path());
+        assert_eq!(save_new(&config, &rejected), Err(Error::Full));
+        assert_eq!(load(&config).unwrap(), [last, original]);
+        assert!(!dir.join(filename("rejected")).exists());
     }
 
     #[test]
