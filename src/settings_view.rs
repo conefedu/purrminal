@@ -1341,6 +1341,29 @@ impl SettingsView {
         if preview.total == 0 {
             panel = panel.child(div().text_color(rgb(DIM())).child(self.tr("No supported profiles found in this file.")));
         }
+        if !preview.split_rows.is_empty() {
+            let mut section = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+                .child(div().w_full().whitespace_normal().text_color(rgb(TEXT())).child(locale.yaml_split_heading(preview.split_total)))
+                .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
+                    .child(self.tr("Named layouts aren’t imported yet. No panes are opened.")));
+            if let Some(cap) = locale.yaml_split_cap(preview.split_rows.len(), preview.split_total) {
+                section = section.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(cap));
+            }
+            for row in &preview.split_rows {
+                let name = row.name.as_deref().unwrap_or_else(|| self.tr("Untitled layout"));
+                section = section.child(div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+                    .px_3().py_2().when(compact, |card| card.px_2()).rounded_sm().bg(rgb(ROW()))
+                    // Keep the source ordinal (not a name or ID lookup) separate
+                    // from untrusted text, including legitimate RTL layout names.
+                    .child(div().w_full().min_w_0().flex().items_center().gap_2()
+                        .child(div().flex_shrink_0().text_xs().text_color(rgb(DIM())).child(format!("#{}", row.source_row)))
+                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(TEXT())).child(name.to_owned())))
+                    .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(self.tr(row.reason_label())))
+                    .when(row.was_default, |card| card.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(WARN()))
+                        .child(self.tr("Tabby default. Import would use a fresh local shell profile instead.")))));
+            }
+            panel = panel.child(section);
+        }
         for row in &preview.rows {
             let kind = div().text_xs().text_color(rgb(ACCENT())).child(row.kind.to_uppercase());
             let name = div().min_w_0().text_color(rgb(TEXT())).child(row.name.clone());

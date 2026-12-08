@@ -33,7 +33,7 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 - **显式启动与原有布局隔离（Linux/X11）。** `--profile` 和 `--exec` 跳过会话恢复，也不会替换或删除原布局。已用临时双窗口存档验收定时保存、快捷键关闭末尾标签、原生窗口关闭，以及两进程同时运行时普通实例仍能维护自己的布局。这不代表多个普通启动进程已共享布局或实现实例间交接。
 - **分屏比例恢复（Linux/X11）。** 实际拖到接近四个边缘，关闭后重启，分隔线位置、PTY 行列数和输入焦点一致。会话文件中的非有限比例恢复为等分，不因此丢弃窗格。命名分屏模板仍另行验收。
 - **文件管理器「在此打开终端」（未实现）。** Tabby 支持在 Windows 资源管理器的文件夹与背景菜单中选择目录，并将请求交给已有实例。发布前需验证路径按原样传给本地外壳（含空格、中文、`&` 与盘符根目录），并确认额外启动和关闭不影响原有布局。预览压缩包不等于安装或卸载验收。[Tabby 桌面集成入口](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-electron/src/services/shellIntegration.service.ts#L19-L34)
-- **命名分屏模板（离线导入已复现，未实现）。** Tabby 可以把当前分屏保存成可重开的配置。Purrminal 暂不导入该类型；如果它是默认配置，会回退到本地终端，原快捷键也可能指向已跳过的配置。自动会话恢复不能代替这项功能。验收需分别检查分屏方向、比例、各窗格工作目录，以及明确打开前不启动任何连接。[Tabby 分屏配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/profiles.ts#L17-L56)
+- **命名分屏模板（仅离线预览，尚不能导入或打开）。** Tabby 可以把当前分屏保存成可重开的配置。Purrminal 的 YAML 预览单列跳过的布局、原因和原默认项，既不连接也不打开窗格；命令行转换不会复制内嵌配置。如果跳过了 Tabby 默认的分屏，转换后的默认项指向新生成的普通本地外壳，不会改用另一套已保存的命令。现有 `profile.*` 快捷键仍未启用，不会重绑到回退外壳。自动会话恢复不能代替命名模板。后续须验收嵌套方向、比例、各窗格的工作目录、自定义名称及独立显隐、内嵌配置的显式确认，以及任一窗格无法打开时不发布部分布局。[Tabby 分屏配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/profiles.ts#L17-L56) · [Tabby 窗格标题](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/tabRecovery.service.ts#L33-L65)
 
 ## 允许进入正式发布的条件
 

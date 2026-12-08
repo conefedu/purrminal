@@ -4,10 +4,13 @@ use std::{
     path::Path,
 };
 
-use purrminal_config::{ConfigError, Severity, import::{SerialImportReview, import_tabby_yaml}};
+use purrminal_config::{ConfigError, Severity, import::{
+    SerialImportReview, SplitLayoutReason, SplitLayoutReview, import_tabby_yaml,
+}};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_ROWS: usize = 60;
+const MAX_SPLIT_ROWS: usize = 8;
 
 pub struct PreviewRow {
     pub name: String,
@@ -36,10 +39,50 @@ impl PreviewRow {
     }
 }
 
+/// Only display data from the outer profile. Embedded profile IDs, names,
+/// commands, directories, connection details, and YAML never reach Settings.
+pub struct SplitPreviewRow {
+    pub source_row: usize,
+    pub name: Option<String>,
+    pub reason: SplitLayoutReason,
+    pub was_default: bool,
+}
+
+impl SplitPreviewRow {
+    pub fn reason_label(&self) -> &'static str {
+        match self.reason {
+            SplitLayoutReason::MissingToken => "The saved layout is missing.",
+            SplitLayoutReason::InvalidLayout => "The saved layout structure is invalid.",
+            SplitLayoutReason::UnsupportedPane => "This layout includes an unsupported pane type.",
+            SplitLayoutReason::UnrepresentableGeometry => "The original pane proportions cannot be preserved.",
+            SplitLayoutReason::ValidLocalLayout => "Local panes only. Named layout import is not supported yet.",
+            SplitLayoutReason::ReviewLimit => "This layout exceeds the inspection limit.",
+            SplitLayoutReason::LiveState => "This layout includes saved session state.",
+        }
+    }
+}
+
+fn split_preview_rows(reviews: &[SplitLayoutReview]) -> Vec<SplitPreviewRow> {
+    let shown = reviews.len().min(MAX_SPLIT_ROWS);
+    // Keep the source default visible, even when it falls outside the cap.
+    // Nothing here resolves a name to a launch target.
+    let later_default = reviews[shown..].iter().find(|row| row.was_default);
+    reviews[..shown - usize::from(later_default.is_some())].iter()
+        .chain(later_default)
+        .map(|row| SplitPreviewRow {
+            source_row: row.source_row,
+            name: crate::profile_preview_model::clean_label(&row.name, None),
+            reason: row.reason,
+            was_default: row.was_default,
+        }).collect()
+}
+
 /// Display-only records. Connection options and raw diagnostics are not
 /// retained by Settings and cannot be applied or used to open a session.
 pub struct ImportPreview {
     pub rows: Vec<PreviewRow>,
+    pub split_rows: Vec<SplitPreviewRow>,
+    pub split_total: usize,
     pub total: usize,
     pub skipped: usize,
     pub warnings: usize,
@@ -103,6 +146,8 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         .collect();
     Ok(ImportPreview {
         rows,
+        split_rows: split_preview_rows(&report.split_layout_reviews),
+        split_total: report.split_layout_reviews.len(),
         total,
         skipped: report.skipped_profiles.len(),
         warnings: report.warnings.len()
@@ -132,6 +177,80 @@ mod tests {
         assert_eq!((&proof.rows[0].name[..], proof.rows[0].kind, proof.rows[0].group.as_deref()), ("Demo", "ssh", Some("Labs")));
         assert!(!proof.rows[0].needs_review && proof.rows[1].needs_review);
         assert_eq!(fs::read(path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn skipped_split_diagnostics_exclude_private_fields_and_do_not_count_as_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.yaml");
+        let source = r#"terminal: {profile: "PRIVATE_ID"}
+profiles:
+  - {type: local, id: local:desk, name: Same}
+  - {type: split-layout, id: PRIVATE_ID, name: "S\u202Ea\u2067m\u2028e", options: {recoveryToken: "PRIVATE_TOKEN"}}
+  - {type: split-layout, name: Same, options: {cwd: PRIVATE_CWD, command: PRIVATE_COMMAND}}
+  - {type: split-layout, name: "\u200E \u2067"}
+  - {type: split-layout, name: المكتب}
+  - {type: split-layout, id: PRIVATE_UNNAMED}
+"#;
+        fs::write(&path, source).unwrap();
+        let p = read_preview(&path).unwrap();
+        assert_eq!((p.total, p.rows.len(), p.skipped, p.split_total), (1, 1, 5, 5));
+        assert_eq!(p.rows[0].name, "Same");
+        let shown: Vec<_> = p.split_rows.iter().map(|r| (r.source_row, r.name.as_deref(), r.was_default)).collect();
+        assert_eq!(shown, [
+            (2, Some("Same"), true), (3, Some("Same"), false), (4, None, false),
+            (5, Some("المكتب"), false), (6, None, false),
+        ]);
+        assert_eq!(p.split_rows[0].reason, SplitLayoutReason::InvalidLayout);
+        assert_eq!(p.split_rows[1].reason, SplitLayoutReason::MissingToken);
+        for row in &p.split_rows {
+            assert!(!row.reason_label().contains("PRIVATE_"));
+        }
+        assert_eq!(fs::read(path).unwrap(), source.as_bytes());
+    }
+
+    #[test]
+    fn split_preview_caps_rows_but_keeps_the_late_default_and_full_counts() {
+        use crate::i18n::Locale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capped-splits.yaml");
+        let total = MAX_SPLIT_ROWS + 3;
+        let mut text = format!("terminal: {{profile: layout{total}}}\nprofiles:\n");
+        for i in 1..=total {
+            text.push_str(&format!("  - {{type: split-layout, id: layout{i}, name: Same}}\n"));
+        }
+        fs::write(&path, &text).unwrap();
+        let p = read_preview(&path).unwrap();
+        assert_eq!((p.total, p.rows.len(), p.skipped, p.split_total), (0, 0, total, total));
+        let ordinals: Vec<_> = p.split_rows.iter().map(|r| r.source_row).collect();
+        assert_eq!(ordinals, (1..MAX_SPLIT_ROWS).chain([total]).collect::<Vec<_>>());
+        assert!(p.split_rows.last().unwrap().was_default);
+        assert_eq!(Locale::English.yaml_split_cap(8, 11).as_deref(), Some("Showing 8 of 11 skipped layouts."));
+        assert_eq!(Locale::SimplifiedChinese.yaml_split_cap(8, 11).as_deref(), Some("已跳过 11 个布局，此处显示 8 个。"));
+        assert_eq!(Locale::English.yaml_split_cap(8, 8), None);
+        assert_eq!(fs::read(path).unwrap(), text.as_bytes());
+    }
+
+    #[test]
+    fn split_preview_uses_fixed_localized_reasons_and_truncates_literal_names() {
+        use crate::i18n::Locale;
+        use SplitLayoutReason::*;
+        for (reason, zh) in [
+            (MissingToken, "缺少保存的分屏结构。"),
+            (InvalidLayout, "保存的分屏结构无效。"),
+            (UnsupportedPane, "布局中有不支持的分屏类型。"),
+            (UnrepresentableGeometry, "无法保留原有的分屏比例。"),
+            (ValidLocalLayout, "仅含本地分屏；暂不支持导入命名布局。"),
+            (ReviewLimit, "布局超出检查上限。"),
+            (LiveState, "布局中包含已保存的会话状态。"),
+        ] {
+            let records = [SplitLayoutReview { source_row: 1, name: "终".repeat(64), reason, was_default: false }];
+            let rows = split_preview_rows(&records);
+            let row = &rows[0];
+            assert!(row.name.as_deref().unwrap().ends_with('…'));
+            assert!(row.name.as_deref().unwrap().chars().count() < 64);
+            assert_eq!(Locale::SimplifiedChinese.text(row.reason_label()), zh);
+        }
     }
 
     #[test]

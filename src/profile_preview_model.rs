@@ -292,7 +292,7 @@ fn entry_transport(o: &SshOptions) -> Result<EntryTransport, PreviewError> {
     })
 }
 
-fn clean_label(raw: &str, fallback: Option<&str>) -> Option<String> {
+pub(crate) fn clean_label(raw: &str, fallback: Option<&str>) -> Option<String> {
     let mut chars = raw.trim().chars().filter(|&c| {
         !c.is_control()
             && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'

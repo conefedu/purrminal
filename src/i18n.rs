@@ -331,6 +331,16 @@ impl Locale {
             "Device → terminal: newline rule skipped; line endings kept." => "设备 → 终端：未转换换行规则，将保留原换行。",
             "This version cannot open the saved serial framing." => "当前版本不支持此串口帧格式，无法打开连接。",
             "Review the serial settings before connecting." => "连接前请核对串口设置。",
+            "Named layouts aren’t imported yet. No panes are opened." => "暂不支持导入命名布局，不会打开其中的分屏。",
+            "Untitled layout" => "未命名布局",
+            "The saved layout is missing." => "缺少保存的分屏结构。",
+            "The saved layout structure is invalid." => "保存的分屏结构无效。",
+            "This layout includes an unsupported pane type." => "布局中有不支持的分屏类型。",
+            "The original pane proportions cannot be preserved." => "无法保留原有的分屏比例。",
+            "Local panes only. Named layout import is not supported yet." => "仅含本地分屏；暂不支持导入命名布局。",
+            "This layout exceeds the inspection limit." => "布局超出检查上限。",
+            "This layout includes saved session state." => "布局中包含已保存的会话状态。",
+            "Tabby default. Import would use a fresh local shell profile instead." => "这是 Tabby 的默认布局；导入时会改用新的本地 shell 配置。",
             "Name" => "名称",
             "Example: Work shell" => "例如：工作终端",
             "Executable" => "可执行文件",
@@ -651,6 +661,22 @@ impl Locale {
         (shown < total).then(|| match self {
             Self::English => format!("Showing {shown} of {}. Counts include rows not shown.", self.profile_count(total)),
             Self::SimplifiedChinese => format!("显示前 {shown} 项，共 {total} 项。统计包含未显示的项目。"),
+        })
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn yaml_split_heading(self, total: usize) -> String {
+        match self {
+            Self::English => format!("Skipped split layouts ({total})"),
+            Self::SimplifiedChinese => format!("已跳过的分屏布局（{total}）"),
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub(crate) fn yaml_split_cap(self, shown: usize, total: usize) -> Option<String> {
+        (shown < total).then(|| match self {
+            Self::English => format!("Showing {shown} of {total} skipped layouts."),
+            Self::SimplifiedChinese => format!("已跳过 {total} 个布局，此处显示 {shown} 个。"),
         })
     }
 

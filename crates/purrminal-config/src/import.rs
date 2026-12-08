@@ -8,6 +8,84 @@ use crate::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod split_layout;
+pub use split_layout::SplitLayoutReason;
+
+/// A skipped named layout; no recovery token or embedded pane data is retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitLayoutReview {
+    pub source_row: usize,
+    pub name: String,
+    pub reason: SplitLayoutReason,
+    pub was_default: bool,
+}
+
+fn split_layout_skip_reason(reason: SplitLayoutReason) -> &'static str {
+    match reason {
+        SplitLayoutReason::MissingToken => "no saved layout token",
+        SplitLayoutReason::InvalidLayout => "invalid saved layout structure",
+        SplitLayoutReason::UnsupportedPane => "contains a non-local or unrecognized pane",
+        SplitLayoutReason::UnrepresentableGeometry => "split ratios cannot be represented",
+        SplitLayoutReason::ValidLocalLayout => "named local layouts cannot be imported yet",
+        SplitLayoutReason::ReviewLimit => "exceeds the offline inspection limit",
+        SplitLayoutReason::LiveState => "contains session recovery state",
+    }
+}
+
+#[cfg(test)]
+mod split_import_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_default_layout_never_promotes_another_saved_command() {
+        for (id, other) in [
+            ("saved-layout", "  - { id: 'local:default', type: local, options: { command: UNRELATED } }\n"),
+            ("local:default", ""),
+        ] {
+            let yaml = format!(r#"terminal: {{ profile: '{id}' }}
+hotkeys: {{ profile: {{ '{id}': [Ctrl-Alt-F10] }} }}
+profiles:
+{other}  - {{ id: 'local:default-2', type: local }}
+  - {{ id: '{id}', name: Layout, type: split-layout, options: {{ recoveryToken: PRIVATE_STATE }} }}
+  - {{ id: another, name: Layout, type: split-layout }}
+"#);
+            let report = import_tabby_yaml(&yaml).unwrap();
+            let row = if other.is_empty() { 2 } else { 3 };
+            assert_eq!(report.split_layout_reviews, [
+                SplitLayoutReview { source_row: row, name: "Layout".into(), reason: SplitLayoutReason::InvalidLayout, was_default: true },
+                SplitLayoutReview { source_row: row + 1, name: "Layout".into(), reason: SplitLayoutReason::MissingToken, was_default: false },
+            ]);
+            assert_eq!(report.skipped_profiles, ["Layout", "Layout"]);
+            assert_eq!(report.warnings.len(), 3);
+            assert!(report.warnings.last().unwrap().contains("default named split layout"));
+            let default = report.config.default_profile.as_deref().unwrap();
+            assert_eq!(default, "local:default-3");
+            assert_eq!(report.fallback_added.as_deref(), Some(default));
+            assert_eq!(report.config.profile(default).unwrap().kind, ProfileKind::Local(LocalOptions::default()));
+            // Profile shortcuts are currently inactive and retained verbatim.
+            // Don't rebind a source shortcut to the newly generated profile.
+            assert!(report.config.hotkeys.contains_key(&format!("profile.{id}")));
+            assert!(!report.config.hotkeys.contains_key(&format!("profile.{default}")));
+            assert!(!format!("{report:?}").contains("PRIVATE_STATE"));
+            if !other.is_empty() {
+                assert_eq!(report.config.profile("local:default").unwrap().kind,
+                    ProfileKind::Local(LocalOptions { command: "UNRELATED".into(), ..LocalOptions::default() }));
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_layout_retains_no_shell_id_even_when_not_the_default() {
+        for (source_default, expected) in [("", "local:default-2"), ("terminal: { profile: good }\n", "good")] {
+            let report = import_tabby_yaml(&format!("{source_default}profiles:\n  - {{type: split-layout, id: 'local:default'}}\n  - {{type: local, id: good}}\n")).unwrap();
+            assert_eq!(report.config.default_profile.as_deref(), Some(expected));
+            assert!(report.config.profile("local:default").is_none());
+            assert!(!report.split_layout_reviews[0].was_default);
+            assert_eq!(report.warnings.len(), 1);
+        }
+    }
+}
+
 /// Display-safe facts about a serial conversion. No device names, option
 /// values, profile names or diagnostic strings are retained here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +102,8 @@ pub struct ImportReport {
     /// Profiles with serial import warnings, keyed by the final imported ID.
     /// These decorate the existing warnings; they are not additional warnings.
     pub serial_reviews: BTreeMap<String, SerialImportReview>,
+    /// Named layouts shown in the offline preview, in source order.
+    pub split_layout_reviews: Vec<SplitLayoutReview>,
     /// ID of a fallback local profile added by the importer, not present in the source.
     pub fallback_added: Option<String>,
     /// Profile names skipped because their type is not supported.
@@ -231,6 +311,8 @@ impl<'a> ProfileOptionFields<'a> {
 struct Importer {
     warnings: Vec<String>,
     serial_reviews: BTreeMap<String, SerialImportReview>,
+    split_layout_reviews: Vec<SplitLayoutReview>,
+    split_used_shell_id: bool,
     skipped: Vec<String>,
 }
 
@@ -252,18 +334,27 @@ impl Importer {
         self.hotkeys(root, &mut cfg);
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);
-        self.profiles(root, &mut cfg, &mut reserved);
+        let source_default = s(root, "terminal.profile");
+        self.profiles(root, &mut cfg, &mut reserved, source_default.as_deref());
 
-        if let Some(p) = s(root, "terminal.profile") {
+        let skipped_default_row = self.split_layout_reviews.iter()
+            .find(|layout| layout.was_default)
+            .map(|layout| layout.source_row);
+        let default_is_split = skipped_default_row.is_some();
+        let had_source_default = source_default.is_some();
+        if let Some(p) = source_default {
             cfg.default_profile = Some(p);
         }
         let mut fallback_id = "local:default".to_owned();
         let mut fallback_added = None;
         match cfg.profile(&fallback_id) {
-            Some(profile) if matches!(profile.kind, ProfileKind::Local(_)) => {}
+            Some(profile) if !default_is_split && matches!(profile.kind, ProfileKind::Local(_)) => {}
             other => {
                 let mut builtin = Profile::default_local();
-                if other.is_some() {
+                // Don't promote saved command options to default just because
+                // the saved profile uses the stock shell's ID, or reuse the
+                // ID of a skipped layout for a different kind of profile.
+                if other.is_some() || self.split_used_shell_id {
                     builtin.id = allocate_import_id(&mut reserved, builtin.id);
                 }
                 fallback_id = builtin.id.clone();
@@ -271,7 +362,14 @@ impl Importer {
                 cfg.profiles.insert(0, builtin);
             }
         }
-        if let Some(d) = &cfg.default_profile {
+        if let Some(row) = skipped_default_row {
+            self.warn(format!(
+                "default named split layout at profile row {row} was not imported; using the local shell profile {fallback_id:?}"
+            ));
+            cfg.default_profile = Some(fallback_id);
+        } else if !had_source_default && self.split_used_shell_id {
+            cfg.default_profile = Some(fallback_id);
+        } else if let Some(d) = &cfg.default_profile {
             if matches!(cfg.resolve_profile(d), Ok(None)) {
                 self.warn(format!("default profile {d:?} was not imported; using {fallback_id:?}"));
                 cfg.default_profile = Some(fallback_id);
@@ -281,6 +379,7 @@ impl Importer {
             config: cfg,
             warnings: self.warnings,
             serial_reviews: self.serial_reviews,
+            split_layout_reviews: self.split_layout_reviews,
             fallback_added,
             skipped_profiles: self.skipped,
         }
@@ -557,7 +656,13 @@ impl Importer {
         id
     }
 
-    fn profiles(&mut self, root: &Value, cfg: &mut Config, reserved: &mut BTreeSet<String>) {
+    fn profiles(
+        &mut self,
+        root: &Value,
+        cfg: &mut Config,
+        reserved: &mut BTreeSet<String>,
+        source_default: Option<&str>,
+    ) {
         let Some(seq) = get(root, "profiles").and_then(Value::as_sequence) else {
             return;
         };
@@ -611,6 +716,18 @@ impl Importer {
                     ProfileKind::Telnet(self.telnet(ProfileOptionFields {
                         layers, provider: "telnet", row: i + 1,
                     }))
+                }
+                "split-layout" => {
+                    let reason = split_layout::assess(p.get("options").unwrap_or(&Value::Null));
+                    let source_row = i + 1;
+                    let id = s(p, "id");
+                    self.split_used_shell_id |= id.as_deref() == Some("local:default");
+                    let was_default = id.as_deref().is_some_and(|id| Some(id) == source_default);
+                    self.warn(format!("named split layout at profile row {source_row}: {}; skipped", split_layout_skip_reason(reason)));
+                    self.skipped.push(name);
+                    let name = p.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    self.split_layout_reviews.push(SplitLayoutReview { source_row, name, reason, was_default });
+                    continue;
                 }
                 other => {
                     self.warn(format!(
