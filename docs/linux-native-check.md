@@ -161,3 +161,50 @@ optional settings UI: **357 passed**, four intentionally ignored. It is a
 second configuration, not 357 additional distinct checks. Neither result
 resolves the previously recorded full-workspace SSH PTY/agent failures or
 establishes real-window, installation, or release readiness.
+
+## Real Linux preview: build, stage, and run the delivered executable
+
+At [b6f0541](https://github.com/conefedu/purrminal/commit/b6f0541f0e05e0962dab1fedd79ea67db267ec9c),
+Debian 13 x86_64 built the preview from a clean Git archive with the locked
+GPUI 0.2.2 crate and **both** repository X11 patches. This was a real Cargo
+build, not the packaging fixture. The patched app passed 391 unit and three
+CLI process tests (394 passed, five ignored). The builder copied the ELF
+into staging and, in a fresh home with no display, required valid help and an
+unknown-profile diagnostic with exit code 2 **before** exposing the output.
+A non-ELF and a test ELF returning success for the missing profile both left
+the output directory empty in the separate fixture suite.
+
+To repeat on a prepared native Linux host with the locked dependencies cached:
+
+```sh
+commit=$(git rev-parse HEAD)     # inspect the intended source first
+out=$(mktemp -d)
+PURRMINAL_EXPECTED_COMMIT="$commit" CARGO_NET_OFFLINE=true \
+  GPUI_CRATE_ARCHIVE=/path/to/gpui-0.2.2.crate \
+  tools/build-linux-focus-preview.sh "$out"
+(cd "$out" && sha256sum --strict --check SHA256SUMS)
+```
+
+On the delivered copy, all three recorded digests, the source lockfile hash
+and all eight bundled notice files matched. The recorded binary SHA-256 for
+this development build was
+`3ae80827ce9df25d85bc20941528080e9847329ffed886e676d75534203c9bb6`;
+this is a build receipt, not a signature or claim of reproducible bytes.
+Without a display or private library path, that exact executable printed help
+and reviewed a synthetic 25% split in a fresh config directory. Changing the
+name invalidated the plan; confirming the original plan created one layout,
+then a duplicate save was refused. Both the source and saved record remained
+unchanged by the duplicate request. Nothing was installed or published.
+
+On the same commit the **stock** workspace and all test executables compiled.
+The selected commands above, adding `-p purrminal-vault` to the first runtime
+group, passed **626 distinct checks**: app 394, config 77, keymap 14,
+serial 15, session 4, SFTP unit 2, Telnet 30, themes 5, vault 5, remote
+models 59, SSH library/in-process server 19, and OpenSSH staged SFTP 2. Five
+app entries were intentionally ignored. Real serial/Telnet stream, local PTY
+resize, SSH startup, SFTP preservation, font-picker model and concealed-link
+checks were present; no optional fixture skip was reported.
+The no-default-features app separately passed 363 checks (five ignored);
+these counts and the patched-build counts overlap the stock run. The recorded
+12 full-workspace SSH fixture failures, real-window X11/Wayland interactions,
+clean installs, other platforms, and formal release validation remain open.
