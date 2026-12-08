@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use purrminal_config::{Config, LocalOptions, Profile, ProfileKind};
 
 pub const USAGE: &str =
-    "usage: purrminal [--profile NAME_OR_ID | -e COMMAND [ARGS...] | --help]";
+    "usage: purrminal [--profile NAME_OR_ID | -e COMMAND [ARGS...] | --help]\n       purrminal --import-tabby-layout FILE ROW NAME --default-shell [--save PLAN_SHA256]";
 
 pub enum Startup {
     Default,

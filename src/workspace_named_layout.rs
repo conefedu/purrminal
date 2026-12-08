@@ -16,6 +16,53 @@ const BUSY: &str = "A split layout operation is already running.";
 const OPEN_FAILED: &str = "Split layout could not be opened";
 const WORKSPACE_CHANGED: &str = "The layout was not opened because the workspace changed.";
 
+#[derive(Default)]
+pub(super) struct Catalog {
+    /// None before discovery, Ok(empty) for a valid empty store, Err only for
+    /// an observed failure. Never seed a palette from a failed snapshot.
+    latest: Option<Result<Vec<Record>, saved::Error>>,
+    /// Exact records offered in this palette. A healthy refresh may add a
+    /// new name, but must not retarget an already visible name.
+    visible: Vec<Record>,
+    /// An independent failed open can invalidate a discovery still in flight.
+    invalidations: u64,
+}
+
+impl Catalog {
+    fn unavailable(&self) -> bool {
+        matches!(self.latest, Some(Err(_)))
+    }
+
+    fn seed(&mut self) {
+        self.visible.clear();
+        if let Some(Ok(records)) = &self.latest {
+            self.visible.extend_from_slice(records);
+        }
+    }
+
+    /// Returns whether palette rows, or the availability notice, changed.
+    fn apply(&mut self, read: Result<Vec<Record>, saved::Error>, palette_open: bool) -> bool {
+        let status_changed = self.unavailable() != read.is_err();
+        let before = self.visible.len();
+        match &read {
+            Err(_) => {
+                self.invalidations = self.invalidations.wrapping_add(1);
+                self.visible.clear();
+            }
+            Ok(records) if palette_open => {
+                for record in records {
+                    if !self.visible.iter().any(|old| old.name == record.name) {
+                        self.visible.push(record.clone());
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+        self.latest = Some(read);
+        status_changed || self.visible.len() != before
+    }
+}
+
 pub(super) struct LaunchTicket(Arc<AtomicBool>);
 
 impl LaunchTicket {
@@ -141,48 +188,57 @@ impl Workspace {
         self.named_layout_config_path().is_some()
     }
 
+    pub(super) fn named_layout_catalog_unavailable(&self) -> bool {
+        self.named_layout_catalog.unavailable()
+    }
+
     pub(super) fn seed_named_layout_catalog(&mut self) {
         drop(self.named_layout_pending.take());
-        self.named_layouts = self.named_layout_cache.clone();
+        self.named_layout_catalog.seed();
+    }
+
+    fn apply_named_layout_read(&mut self, read: Result<Vec<Record>, saved::Error>, cx: &mut Context<Self>) {
+        if read.is_err() && let Some(ticket) = &self.named_layout_pending {
+            // Keep the input fence parked until the launch callback drops its
+            // staged sessions and restores focus. No partial tree is published.
+            ticket.cancel();
+        }
+        if self.named_layout_catalog.apply(read, self.ix.palette_open()) {
+            self.replace_named_palette_catalog(cx);
+        }
     }
 
     /// One read at a time, off the UI thread. Existing rows in an already
-    /// visible palette keep their original launch identity; only new names
-    /// are appended. Exact content is checked again at deliberate open.
+    /// visible, healthy palette keep their original launch identity; failed
+    /// reads revoke every row. Exact content is checked again at deliberate open.
     pub(super) fn refresh_named_layouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
         if self.named_layout_catalog_busy { return; }
         self.named_layout_catalog_busy = true;
+        let before = self.named_layout_catalog.invalidations;
         let read = cx.background_executor().spawn(async move { saved::load(&path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
-            let _ = this.update_in(cx, |ws, _, cx| {
+            let _ = this.update_in(cx, |ws, window, cx| {
                 ws.named_layout_catalog_busy = false;
-                let Ok(catalog) = result else {
-                    ws.named_layout_cache.clear();
-                    return;
-                };
-                ws.named_layout_cache = catalog;
-                if !ws.ix.palette_open() { return; }
-                let before = ws.named_layouts.len();
-                for record in &ws.named_layout_cache {
-                    if !ws.named_layouts.iter().any(|old| old.name == record.name) {
-                        ws.named_layouts.push(record.clone());
-                    }
-                }
-                if ws.named_layouts.len() != before {
-                    ws.replace_named_palette_catalog(cx);
+                if ws.named_layout_catalog.invalidations == before {
+                    ws.apply_named_layout_read(result, cx);
+                } else if ws.ix.palette_open() {
+                    // This read started before another operation invalidated
+                    // the store. Only a fresh discovery may re-enable it.
+                    ws.refresh_named_layouts(window, cx);
                 }
             });
         }).detach();
     }
 
     pub(super) fn named_layout_rows(&self) -> Vec<String> {
-        self.named_layouts.iter().map(|record| record.name.clone()).collect()
+        self.named_layout_catalog.visible.iter().map(|record| record.name.clone()).collect()
     }
 
     pub(super) fn can_save_named_layout(&self) -> bool {
         self.named_layouts_available()
+            && !self.named_layout_catalog_unavailable()
             && self.tabs.active().is_some_and(|tab| {
                 tab.name.is_some() && matches!(tab.panes, PaneTree::Split { .. })
                     && tab.panes.leaves().iter().all(|id| {
@@ -230,6 +286,10 @@ impl Workspace {
 
     pub(super) fn save_named_layout(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
+        if self.named_layout_catalog_unavailable() {
+            self.named_warning(STORE_UNAVAILABLE, cx);
+            return;
+        }
         if self.named_layout_busy {
             self.named_warning(BUSY, cx);
             return;
@@ -287,11 +347,15 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         {
             let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
+            if self.named_layout_catalog_unavailable() {
+                self.named_warning(STORE_UNAVAILABLE, cx);
+                return;
+            }
             if self.named_layout_busy {
                 self.named_warning(BUSY, cx);
                 return;
             }
-            let Some(record) = self.named_layouts.iter().find(|record| record.name == name).cloned() else {
+            let Some(record) = self.named_layout_catalog.visible.iter().find(|record| record.name == name).cloned() else {
                 self.named_warning(LAYOUT_CHANGED, cx);
                 return;
             };
@@ -312,10 +376,14 @@ impl Workspace {
                 let outcome = stage.await;
                 let _ = this.update_in(cx, |ws, window, cx| {
                     ws.named_layout_busy = false;
-                    let pending = ws.named_layout_pending.take();
-                    if pending.is_none() { return; }
+                    if let Err(StageError::Catalog(error)) = &outcome {
+                        // Cancelling the user's launch suppresses its toast
+                        // and focus change, not a real catalog read failure.
+                        ws.apply_named_layout_read(Err(*error), cx);
+                    }
+                    let Some(pending) = ws.named_layout_pending.take() else { return; };
                     let parked = ws.workspace_focus.is_focused(window);
-                    let current = pending.as_ref().is_some_and(|ticket| !ticket.0.load(Ordering::Acquire))
+                    let current = !pending.0.load(Ordering::Acquire)
                         && ws.named_launch_still_current(source, window);
                     drop(pending);
                     match outcome {
@@ -323,8 +391,14 @@ impl Workspace {
                             ws.publish_named_layout(record, staged, window, cx);
                         }
                         other => {
+                            let reason = match other {
+                                Err(StageError::Catalog(_)) => STORE_UNAVAILABLE,
+                                _ if ws.named_layout_catalog_unavailable() => STORE_UNAVAILABLE,
+                                Err(StageError::Other(reason)) => reason,
+                                Ok(_) => WORKSPACE_CHANGED,
+                            };
                             if parked { ws.focus_active(window, cx); }
-                            ws.named_warning(other.err().unwrap_or(WORKSPACE_CHANGED), cx);
+                            ws.named_warning(reason, cx);
                         }
                     }
                 });
@@ -385,17 +459,28 @@ fn materialize(node: &Node, ids: &mut impl Iterator<Item = u64>) -> Option<(Pane
 }
 
 #[cfg(target_os = "linux")]
+enum StageError {
+    Catalog(saved::Error),
+    Other(&'static str),
+}
+
+#[cfg(target_os = "linux")]
+impl From<&'static str> for StageError {
+    fn from(reason: &'static str) -> Self { Self::Other(reason) }
+}
+
+#[cfg(target_os = "linux")]
 fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &AtomicBool)
-    -> Result<(Record, Vec<(Profile, crate::session::Session)>), &'static str>
+    -> Result<(Record, Vec<(Profile, crate::session::Session)>), StageError>
 {
     use crate::session::{GridSize, LaunchSpec, Session, StrictCwd};
-    fn verify_record(path: &Path, record: &Record) -> Result<(), &'static str> {
-        let stored = saved::load(path).map_err(|_| STORE_UNAVAILABLE)?;
-        if stored.iter().any(|candidate| candidate == record) { Ok(()) } else { Err(LAYOUT_CHANGED) }
+    fn verify_record(path: &Path, record: &Record) -> Result<(), StageError> {
+        let stored = saved::load(path).map_err(StageError::Catalog)?;
+        if stored.iter().any(|candidate| candidate == record) { Ok(()) } else { Err(LAYOUT_CHANGED.into()) }
     }
 
     record.validate().map_err(|_| LAYOUT_CHANGED)?;
-    if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED); }
+    if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED.into()); }
     verify_record(&path, &record)?;
     verify_disk(&path, &record)?;
     let mut planned = Vec::new();
@@ -420,7 +505,7 @@ fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &Atomi
     options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(config);
     let mut staged = Vec::with_capacity(planned.len());
     for (profile, spec, dir) in planned {
-        if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED); }
+        if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED.into()); }
         let session = Session::spawn_strict(&spec, &dir, GridSize { cols: 80, rows: 24 }, options.clone())
             .map_err(|_| OPEN_FAILED)?;
         staged.push((profile, session));
@@ -435,6 +520,54 @@ fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &Atomi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layout_record(name: &str, focus: usize) -> Record {
+        let pane = Node::Leaf {
+            profile: None, fingerprint: Some(saved::fingerprint(&LocalOptions::default())),
+            cwd: std::env::temp_dir().to_str().unwrap().to_owned(),
+        };
+        Record {
+            name: name.to_string(), focus,
+            root: Node::Split { vertical: false, ratio: 0.6, first: Box::new(pane.clone()), second: Box::new(pane) },
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_unavailable_catalog_is_not_an_empty_catalog() {
+        let mut state = Catalog::default();
+        assert!(!state.unavailable());
+        assert!(!state.apply(Ok(vec![]), true));
+        assert!(state.apply(Err(saved::Error::Invalid), true));
+        assert!(state.unavailable());
+        // The notice remains the same, and only a post-failure scan can repair it.
+        let prior = state.invalidations;
+        assert!(!state.apply(Err(saved::Error::Io), true));
+        assert_ne!(state.invalidations, prior);
+        assert!(state.apply(Ok(vec![]), true));
+        assert!(!state.unavailable());
+        assert!(state.visible.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_discovery_revokes_exact_visible_and_cached_records_even_with_a_closed_palette() {
+        let mut state = Catalog::default();
+        let old = layout_record("Shell", 0);
+        let changed = layout_record("Shell", 1);
+        let other = layout_record("Build", 0);
+        assert!(!state.apply(Ok(vec![old.clone()]), false));
+        state.seed();
+        assert!(state.apply(Ok(vec![other.clone(), changed.clone()]), true));
+        // Refresh without failure never silently retargets the selected "Shell".
+        assert_eq!(state.visible, [old, other]);
+        assert!(state.apply(Err(saved::Error::UnsupportedVersion), false));
+        assert!(state.visible.is_empty());
+        state.seed();
+        assert!(state.visible.is_empty());
+        assert!(state.apply(Ok(vec![changed.clone()]), true));
+        assert_eq!(state.visible, [changed.clone()]);
+        state.seed();
+        assert_eq!(state.visible, [changed]);
+    }
 
     #[::core::prelude::v1::test]
     fn plan_refuses_same_id_command_change_or_deletion_without_substitution() {

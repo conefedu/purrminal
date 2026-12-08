@@ -31,6 +31,7 @@ mod pty_admission;
 mod remote;
 mod session;
 mod startup_args;
+mod tabby_layout_cli;
 #[cfg(feature = "settings-ui")]
 mod settings_view;
 #[cfg(feature = "settings-ui")]
@@ -65,12 +66,21 @@ fn open_vault() -> Option<purrminal_vault::UnlockedVault> {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut args = std::env::args_os().skip(1).peekable();
     let config_path = std::env::var_os("PURRMINAL_CONFIG")
         .map(std::path::PathBuf::from)
         .or_else(purrminal_config::default_config_path);
+    if args.peek().is_some_and(|arg| arg == "--import-tabby-layout") {
+        args.next();
+        if let Err(error) = tabby_layout_cli::run(config_path.as_deref(), args) {
+            eprintln!("{error}\n{}", tabby_layout_cli::USAGE);
+            std::process::exit(2);
+        }
+        return;
+    }
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let (config, config_file) = config_file::ConfigFile::load(config_path);
-    let initial = match startup_args::resolve(&config, std::env::args_os().skip(1)) {
+    let initial = match startup_args::resolve(&config, args) {
         Ok(startup_args::Startup::Default) => None,
         Ok(startup_args::Startup::Profile(profile)) => Some(profile),
         Ok(startup_args::Startup::Help) => {

@@ -1345,7 +1345,7 @@ impl SettingsView {
             let mut section = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
                 .child(div().w_full().whitespace_normal().text_color(rgb(TEXT())).child(locale.yaml_split_heading(preview.split_total)))
                 .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
-                    .child(self.tr("Named layouts aren’t imported yet. No panes are opened.")));
+                    .child(self.tr("This preview does not import or open layouts.")));
             if let Some(cap) = locale.yaml_split_cap(preview.split_rows.len(), preview.split_total) {
                 section = section.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(cap));
             }

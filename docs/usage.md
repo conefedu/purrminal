@@ -220,8 +220,8 @@ connections → Preview Tabby YAML**. Choose a file or drop it onto the preview
 panel. It never saves, applies settings or opens any of the listed connections.
 Named split layouts appear separately under **Skipped split layouts**. The
 preview identifies the layout and why it was skipped without showing embedded
-commands, paths or connection details. The converter does not import or launch
-named layouts. If one was the Tabby default, the converted default is a newly
+commands, paths or connection details. The ordinary profile converter neither
+imports nor launches named layouts. If one was the Tabby default, the converted default is a newly
 generated local shell, not another saved command. Existing per-profile shortcuts
 are not rebound.
 
@@ -248,8 +248,42 @@ split levels each. To back up the templates, keep the
 `<config-file>.named-layouts` directory with its configuration file.
 Templates are opened deliberately,
 not by startup session recovery or Reopen Closed Tab. Saving another layout
-under the same name does not replace the first. Imported Tabby layouts and
-remote panes are not eligible for this workflow.
+under the same name does not replace the first. Remote panes are not eligible.
+If the palette reports that saved layouts could not be read, back up and check
+the named-layout directory. Restoring under another config filename also
+requires renaming the directory to match that filename. Leave the files inside
+the directory unchanged.
+
+### Import a Tabby local split as a Purrminal layout (Linux)
+
+Use the original 1-based profile row shown in the YAML preview, not its order
+among the skipped rows. Run the first command to review the result. Only if you
+want to save exactly that plan, pass its displayed SHA-256 to the second command:
+
+```sh
+purrminal --import-tabby-layout ./config.yaml 2 'Build Matrix' --default-shell
+purrminal --import-tabby-layout ./config.yaml 2 'Build Matrix' --default-shell --save '<Plan SHA-256>'
+```
+
+Both commands are offline and open no terminals. `--default-shell` maps every
+pane to Purrminal's built-in local shell. The importer preserves supported
+split directions, proportions, and literal absolute working directories.
+It does not copy Tabby commands, environment, connection settings, pane titles
+or session state. Imported layouts focus the first pane. Only stateless local
+layouts with at most two branches per split are currently eligible; the command
+refuses unsupported panes, invalid proportions, and missing directories rather
+than saving a partial layout.
+
+The plan checks the YAML bytes, row, name, destination config path and shell.
+If something changes, run the preview command again. The YAML and any existing
+destination config must be regular, non-symlink files. Use the same
+`PURRMINAL_CONFIG` in both runs and when you open
+Purrminal. Saving adds only a named layout and never overwrites another one.
+Open it later by name in the command palette.
+
+Linux 下可按 YAML 预览中的原始行号导入本地分屏。先预览，用输出的 SHA-256
+确认后再保存；所有窗格使用 Purrminal 的内置本地外壳，不会执行或复制 Tabby
+中的命令。远程窗格、非二叉分屏和目录缺失的布局会明确拒绝。
 
 The `purrminal-config-import` command preserves original Tabby's SSH host,
 username and port from the profile, then its exact group, then global SSH

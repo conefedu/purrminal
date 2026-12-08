@@ -9,7 +9,7 @@ use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod split_layout;
-pub use split_layout::SplitLayoutReason;
+pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
 
 /// A skipped named layout; no recovery token or embedded pane data is retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ fn split_layout_skip_reason(reason: SplitLayoutReason) -> &'static str {
         SplitLayoutReason::InvalidLayout => "invalid saved layout structure",
         SplitLayoutReason::UnsupportedPane => "contains a non-local or unrecognized pane",
         SplitLayoutReason::UnrepresentableGeometry => "split ratios cannot be represented",
-        SplitLayoutReason::ValidLocalLayout => "named local layouts cannot be imported yet",
+        SplitLayoutReason::ValidLocalLayout => "ordinary profile conversion does not import named local layouts",
         SplitLayoutReason::ReviewLimit => "exceeds the offline inspection limit",
         SplitLayoutReason::LiveState => "contains session recovery state",
     }

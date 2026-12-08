@@ -202,18 +202,24 @@ impl Palette {
         self
     }
 
-    /// A directory read may finish after the user has typed, changed filters or
-    /// navigated. Only append genuinely new named actions to the existing action
-    /// section. Remap immutable item identities, never use an ordinal from the
-    /// filtered result list as an identity. Other entries remain exactly frozen.
-    pub(crate) fn insert_layout_rows(&mut self, rows: Vec<Item>) {
-        if rows.is_empty() { return; }
-        debug_assert!(rows.iter().all(|it| it.source == Source::Action
-            && matches!(it.command, Command::OpenNamedLayout(_))));
-        let at = self.items.iter().position(|it| it.source != Source::Action).unwrap_or(self.items.len());
+    /// Replace only the named actions. An empty replacement removes stale Open
+    /// and Save rows. Unrelated commands and their display-only metadata stay
+    /// frozen, even when a read finishes during a scoped search or navigation.
+    pub(crate) fn replace_layout_rows(&mut self, rows: Vec<Item>) {
+        debug_assert!(rows.iter().all(|it| it.source == Source::Action && it.command.is_named_layout()));
+        if self.items.iter().filter(|it| it.command.is_named_layout()).eq(&rows) { return; }
+        let removed: Vec<_> = self.items.iter().enumerate()
+            .filter_map(|(i, it)| it.command.is_named_layout().then_some(i)).collect();
+        let compact = |i| i - removed.partition_point(|&old| old < i);
+        let at = compact(self.items.iter().position(|it| it.source != Source::Action).unwrap_or(self.items.len()));
         let count = rows.len();
-        let remap = |index: usize| if index < at { index } else { index + count };
-        let previous = self.hits.get(self.selected).map(|hit| remap(hit.item));
+        let remap = |index| { let i = compact(index); if i < at { i } else { i + count } };
+        let previous = self.hits.get(self.selected).and_then(|hit| {
+            let cmd = &self.items[hit.item].command;
+            if cmd.is_named_layout() { rows.iter().position(|it| &it.command == cmd).map(|i| at + i) }
+            else { Some(remap(hit.item)) }
+        });
+        self.items.retain(|it| !it.command.is_named_layout());
         self.items.splice(at..at, rows);
         for index in &mut self.recent_with_identity { *index = remap(*index); }
         for (index, _) in &mut self.recent_display { *index = remap(*index); }
@@ -576,7 +582,7 @@ mod tests {
         p.set_query("Same");
         p.bump(1);
         assert_eq!(p.accept(), Some(Command::OpenProfile("b".into())));
-        p.insert_layout_rows(vec![Item::new(Source::Action, "Same", Command::OpenNamedLayout("Same".into()))]);
+        p.replace_layout_rows(vec![Item::new(Source::Action, "Same", Command::OpenNamedLayout("Same".into()))]);
         assert_eq!((p.query(), p.filter(), p.page), ("Same", Some(Source::Recent), 3));
         assert_eq!(p.selected_index(), Some(1));
         let it = &p.hits()[1];
@@ -592,14 +598,55 @@ mod tests {
         let mut p = Palette::new(vec![]);
         p.set_query("open");
         let row = |name: &str| Item::new(Source::Action, name, Command::OpenNamedLayout(name.into())).keywords("open");
-        p.insert_layout_rows(vec![row("Shop"), row("Night")]);
+        p.replace_layout_rows(vec![row("Shop"), row("Night")]);
         p.end();
         let selected = p.accept();
         // A much better exact match was discovered in the background. The
         // already-highlighted row remains the user's chosen launch target.
-        p.insert_layout_rows(vec![row("open")]);
+        p.replace_layout_rows(vec![row("open"), row("Night"), row("Shop")]);
         assert_eq!(p.accept(), selected);
         assert_eq!(p.items()[p.hits()[0].item].title, "open");
+    }
+
+    #[test]
+    fn failed_catalog_removes_save_and_open_but_keeps_exact_scoped_recent_across_repair() {
+        let save = Item::new(Source::Action, "Same", Command::SaveNamedLayout { tab_id: 7, name: "Source".into() });
+        let open = |name: &str| Item::new(Source::Action, "Same", Command::OpenNamedLayout(name.into()));
+        let profile = |source, id: &str| Item::new(source, "Same", Command::OpenProfile(id.into())).detail("just now");
+        let mut p = Palette::new(vec![save.clone(), open("Old"), profile(Source::Profile, "b"),
+            profile(Source::Recent, "a"), profile(Source::Recent, "b")])
+            .with_recent_display(vec![(3, "刚刚".into()), (4, "刚刚".into())]);
+        p.set_filter(Some(Source::Theme)); // The typed sigil overrides, but does not erase, the chip.
+        p.set_query("~ Same");
+        p.end();
+        for rows in [vec![], vec![save.clone(), open("Fresh")]] {
+            let repair = !rows.is_empty();
+            p.replace_layout_rows(rows);
+            assert_eq!((p.query(), p.scope(), p.filter()), ("~ Same", Some(Source::Recent), Some(Source::Theme)));
+            let i = p.hits()[p.selected_index().unwrap()].item;
+            assert_eq!(p.items()[i].source, Source::Recent);
+            assert_eq!(p.display_detail(i), "b · 刚刚");
+            assert_eq!(p.accept(), Some(Command::OpenProfile("b".into())));
+            let named = p.items().iter().filter(|it| it.command.is_named_layout()).map(|it| &it.command).collect::<Vec<_>>();
+            if repair { assert_eq!(named, [&save.command, &Command::OpenNamedLayout("Fresh".into())]); }
+            else { assert!(named.is_empty()); }
+        }
+    }
+
+    #[test]
+    fn unavailable_catalog_cannot_accept_a_vanished_name_and_an_empty_repair_stays_empty() {
+        let mut p = Palette::new(vec![Item::new(Source::Action, "Old", Command::OpenNamedLayout("Old".into())),
+            Item::new(Source::Action, "New tab", Command::Action("new-tab".into()))]);
+        p.set_query("> Old");
+        assert!(matches!(p.accept(), Some(Command::OpenNamedLayout(_))));
+        for _ in 0..2 {
+            p.replace_layout_rows(vec![]);
+            assert!(p.hits().is_empty());
+            assert_eq!(p.accept(), None);
+            assert_eq!(p.query(), "> Old");
+        }
+        p.set_query("New tab");
+        assert_eq!(p.accept(), Some(Command::Action("new-tab".into())));
     }
 
     #[test]

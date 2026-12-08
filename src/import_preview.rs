@@ -55,7 +55,7 @@ impl SplitPreviewRow {
             SplitLayoutReason::InvalidLayout => "The saved layout structure is invalid.",
             SplitLayoutReason::UnsupportedPane => "This layout includes an unsupported pane type.",
             SplitLayoutReason::UnrepresentableGeometry => "The original pane proportions cannot be preserved.",
-            SplitLayoutReason::ValidLocalLayout => "Local panes only. Named layout import is not supported yet.",
+            SplitLayoutReason::ValidLocalLayout => "Local panes only. Skipped by profile conversion.",
             SplitLayoutReason::ReviewLimit => "This layout exceeds the inspection limit.",
             SplitLayoutReason::LiveState => "This layout includes saved session state.",
         }
@@ -240,7 +240,7 @@ profiles:
             (InvalidLayout, "保存的分屏结构无效。"),
             (UnsupportedPane, "布局中有不支持的分屏类型。"),
             (UnrepresentableGeometry, "无法保留原有的分屏比例。"),
-            (ValidLocalLayout, "仅含本地分屏；暂不支持导入命名布局。"),
+            (ValidLocalLayout, "仅含本地分屏；普通配置转换会跳过此布局。"),
             (ReviewLimit, "布局超出检查上限。"),
             (LiveState, "布局中包含已保存的会话状态。"),
         ] {
