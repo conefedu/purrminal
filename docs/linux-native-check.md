@@ -208,3 +208,66 @@ The no-default-features app separately passed 363 checks (five ignored);
 these counts and the patched-build counts overlap the stock run. The recorded
 12 full-workspace SSH fixture failures, real-window X11/Wayland interactions,
 clean installs, other platforms, and formal release validation remain open.
+
+## Private-prefix lifecycle for Linux x86-64 previews
+
+This opt-in layout keeps complete versions in a directory you choose, and
+switches the `current` symlink atomically. It is for the four-file native
+GNU/Linux x86-64 preview above; not a system installer, signature, desktop
+entry, auto-update service, or configuration migration. It never downloads or
+launches the package, edits PATH, or removes your settings. Do not use sudo.
+Choose an existing parent you control on a local filesystem supporting POSIX
+flock and symlink rename. The prefix itself **must not already exist** at init.
+
+For each package obtain the reviewed 40-character source commit and a trusted
+SHA-256 of the **SHA256SUMS file itself**, independently of an untrusted
+download. A nearby hash file alone cannot authenticate the package. The
+install checks that manifest, the three file digests, the source/target
+metadata and ELF architecture before activating the staged bytes.
+
+```sh
+tool=tools/linux-preview-prefix.py
+prefix="$HOME/purrminal-previews"       # new directory, not ~/.local or ~/.config
+python3 "$tool" init --prefix "$prefix"
+python3 "$tool" install --prefix "$prefix" --package "$old_package" \
+  --commit "$old_commit" --manifest-sha256 "$old_manifest_sha"
+"$prefix/current/purrminal" --help
+python3 "$tool" install --prefix "$prefix" --package "$new_package" \
+  --commit "$new_commit" --manifest-sha256 "$new_manifest_sha"
+
+# Recheck and roll back to the preserved earlier executable.
+python3 "$tool" activate --prefix "$prefix" \
+  --commit "$old_commit" --manifest-sha256 "$old_manifest_sha"
+
+# Remove only these known versions. Modified/extra package files are refused.
+python3 "$tool" remove --prefix "$prefix" \
+  --commit "$new_commit" --manifest-sha256 "$new_manifest_sha"
+python3 "$tool" deactivate --prefix "$prefix" \
+  --commit "$old_commit" --manifest-sha256 "$old_manifest_sha"
+python3 "$tool" remove --prefix "$prefix" \
+  --commit "$old_commit" --manifest-sha256 "$old_manifest_sha"
+python3 "$tool" deinit --prefix "$prefix"    # requires an empty managed prefix
+```
+
+Run `python3 tools/check-linux-preview-prefix.py` for the display-free fixtures.
+To additionally run an installed program, give the checker **two trusted real
+Purrminal builds**; it launches only those, within a temporary test home:
+
+```sh
+python3 tools/check-linux-preview-prefix.py \
+  --old "$old_package" "$old_commit" "$old_manifest_sha" \
+  --new "$new_package" "$new_commit" "$new_manifest_sha"
+```
+
+On Debian 13 x86-64, two locally built previews,
+[0cda743](https://github.com/conefedu/purrminal/commit/0cda74366ad3b048492b1ff23157619cd629d8b7)
+and [b6f0541](https://github.com/conefedu/purrminal/commit/b6f0541f0e05e0962dab1fedd79ea67db267ec9c),
+completed this lifecycle without a display or private runtime library path.
+The installed old binary saved a 25% split; after upgrade **and** rollback,
+the selected binary started, refused an unknown profile and recognized the
+existing named layout without overwriting it. After all versions and the
+prefix were removed, the saved layout, config and source YAML were unchanged.
+The fixture also rejected wrong commits/hashes, a changed package, a foreign
+directory, a busy prefix, and a locally modified version without replacing
+the active installation. Rollback switches the program, not user data; this
+test is not a general promise of compatibility with future config formats.
