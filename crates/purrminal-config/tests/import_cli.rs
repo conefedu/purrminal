@@ -239,3 +239,49 @@ fn split_layout_needing_extra_dividers_reports_depth_and_stays_unimported() {
     assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn ssh_import_never_substitutes_a_different_endpoint_for_an_invalid_port() {
+    use purrminal_config::{Config, ProfileKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let yaml = br#"profileDefaults:
+  ssh:
+    options: {host: offline.invalid, user: test, port: '2222'}
+groups:
+  - id: overflow
+    defaults: {ssh: {options: {port: 65558}}}
+profiles:
+  - {id: global, type: ssh}
+  - {id: too-big, type: ssh, group: overflow}
+  - {id: fraction, type: ssh, options: {port: 22.5}}
+  - {id: text, type: ssh, options: {port: INVALID_FIXTURE_VALUE}}
+  - {id: reset, type: ssh, group: overflow, options: {port: null}}
+  - {id: highest, type: ssh, group: overflow, options: {port: 65535.0}}
+"#;
+    fs::write(&source, yaml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path())
+        .args(["source.yaml", "-"])
+        .output()
+        .unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let config = Config::from_toml_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    for (id, expected) in [
+        ("global", 2222), ("too-big", 0), ("fraction", 0),
+        ("text", 0), ("reset", 22), ("highest", 65535),
+    ] {
+        let ProfileKind::Ssh(o) = &config.profile(id).unwrap().kind else { panic!("{id}") };
+        assert_eq!(o.port, expected, "{id}");
+    }
+    for row in 2..=4 {
+        assert!(stderr.contains(&format!("ssh profile at source row {row}: options.port ")), "{stderr}");
+    }
+    assert_eq!(stderr.matches("not a valid TCP port").count(), 3);
+    assert_eq!(stderr.matches("options.port: port 0").count(), 3);
+    assert!(!stderr.contains("INVALID_FIXTURE_VALUE"));
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

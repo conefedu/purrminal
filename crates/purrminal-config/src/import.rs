@@ -293,6 +293,21 @@ impl<'a> ProfileOptionFields<'a> {
         ));
     }
 
+    /// Preserve a port reset, but never coerce a malformed port into a real
+    /// endpoint or silently inherit a different one. Zero fails validation.
+    fn tcp_port(&self, importer: &mut Importer, default: u16) -> u16 {
+        match self.get("port") {
+            None | Some(Value::Null) => default,
+            Some(v) => option_uint(v)
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .unwrap_or_else(|| {
+                    self.warn(importer, "port", "is not a valid TCP port; set the port before connecting");
+                    0
+                }),
+        }
+    }
+
     fn read<T>(
         &self,
         importer: &mut Importer,
@@ -698,7 +713,7 @@ impl Importer {
                 "ssh" => {
                     let group = defaults("ssh", s(p, "group").as_deref()).filter(|v| !v.is_null());
                     let global = global.and_then(|g| get(g, "ssh"));
-                    ProfileKind::Ssh(self.ssh(p, &name, group, global))
+                    ProfileKind::Ssh(self.ssh(p, &name, group, global, i + 1))
                 }
                 "serial" => {
                     let group = defaults("serial", p.get("group").and_then(Value::as_str));
@@ -795,6 +810,7 @@ impl Importer {
         name: &str,
         group_defaults: Option<&Value>,
         global_defaults: Option<&Value>,
+        row: usize,
     ) -> SshOptions {
         let d = SshOptions::default();
         if [group_defaults, global_defaults].into_iter().flatten().any(has_other_ssh_defaults) {
@@ -802,13 +818,10 @@ impl Importer {
                 "profile {name:?}: SSH defaults beyond host, user and port were not inherited; review settings before connecting"
             ));
         }
-        // Original Tabby uses the profile's own value if present (even null),
-        // then the exact group's defaults, then the global provider defaults.
-        let endpoint = |key: &str| {
-            [Some(p), group_defaults, global_defaults]
-                .into_iter()
-                .flatten()
-                .find_map(|layer| layer.get("options")?.get(key))
+        let endpoint = ProfileOptionFields {
+            layers: [Some(p), group_defaults, global_defaults]
+                .map(|layer| layer.and_then(|l| l.get("options"))),
+            provider: "ssh", row,
         };
         if get(p, "options.password").is_some() {
             self.warn(format!(
@@ -855,9 +868,9 @@ impl Importer {
             }
         }
         SshOptions {
-            host: endpoint("host").and_then(string_value).unwrap_or_default(),
-            port: endpoint("port").and_then(unsigned_value).map(|x| x as u16).unwrap_or(d.port),
-            user: endpoint("user").and_then(string_value).unwrap_or(d.user),
+            host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
+            port: endpoint.tcp_port(self, d.port),
+            user: endpoint.get("user").and_then(string_value).unwrap_or(d.user),
             auth,
             private_keys,
             keepalive_interval: u(p, "options.keepaliveInterval")
@@ -975,18 +988,7 @@ impl Importer {
                 String::new()
             }
         };
-        let port = match src.get("port") {
-            // Tabby connects to options.port ?? 23, including explicit null.
-            None | Some(Value::Null) => 23,
-            Some(v) => option_uint(v)
-                .and_then(|n| u16::try_from(n).ok())
-                .filter(|n| *n != 0)
-                .unwrap_or_else(|| {
-                    // Port 0 is a validation error. Never wrap to a real endpoint.
-                    src.warn(self, "port", "is not a valid TCP port; set the port before connecting");
-                    0
-                }),
-        };
+        let port = src.tcp_port(self, 23);
         let input_mode = match src.get("inputMode") {
             None => TelnetInputMode::LocalEcho, // provider default, not explicit null
             Some(Value::Null) => TelnetInputMode::Normal,
