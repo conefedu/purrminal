@@ -189,13 +189,21 @@ impl ProfilePicker {
         let prior = self.selected_row();
         let filter = &self.filters[self.filter].0;
         let query = self.query.trim().to_lowercase();
+        // An optional leading type filter uses the actual profile kind, not an
+        // ID convention. Keep ordinary (including multi-word) queries literal.
+        let (first, rest) = query.split_once(char::is_whitespace).unwrap_or((&query, ""));
+        let (kind, needle) = match first.strip_prefix("type:") {
+            Some(kind @ ("local" | "ssh" | "serial" | "telnet")) => (Some(kind), rest.trim_start()),
+            _ => (None, query.as_str()),
+        };
         self.visible = self.profiles.iter().enumerate().filter_map(|(row, profile)| {
             let matches = match filter {
                 GroupFilter::All => true,
                 GroupFilter::Ungrouped => profile.group.is_none(),
                 GroupFilter::Group(id) => profile.group.as_ref() == Some(id),
             };
-            (matches && self.search_keys[row].iter().any(|key| key.contains(&query))).then_some(row)
+            (matches && kind.is_none_or(|kind| kind == profile.type_name())
+                && self.search_keys[row].iter().any(|key| key.contains(needle))).then_some(row)
         }).collect();
         self.selected = prior.and_then(|prior| self.visible.iter().position(|row| *row == prior)).unwrap_or(0);
     }
@@ -365,6 +373,39 @@ mod tests {
         assert_eq!(picker.count(), 1);
         picker.change_filter(Some(true));
         assert_eq!(picker.count(), 0);
+    }
+
+    #[test]
+    fn search_can_limit_to_actual_profile_type_and_still_honor_group_and_text() {
+        let mut config = Config::default();
+        let mut lab = Profile::new("service", "夜班 Desk", ProfileKind::Ssh(Default::default()));
+        lab.group = Some("blue".into());
+        let serial = Profile::new("ssh:console", "夜班 Desk", ProfileKind::Serial(Default::default()));
+        let ssh = Profile::new("ambiguous", "Other", ProfileKind::Ssh(Default::default()));
+        let local = Profile::new("ambiguous", "Other", ProfileKind::Local(Default::default()));
+        let telnet = Profile::new("desk", "type:other", ProfileKind::Telnet(Default::default()));
+        config.profiles = vec![Profile::default_local(), lab, serial, ssh, local, telnet];
+        let mut picker = ProfilePicker::new(&config);
+        for (query, expected_rows) in [
+            ("type:ssh", vec![1, 3]), ("type:LOCAL", vec![0, 4]),
+            ("TYPE:serial", vec![2]), (" type:Telnet ", vec![5]),
+            ("type:SSH   夜班 dEsK", vec![1]), ("type:ssh blue", vec![1]),
+            ("type:local 夜班", vec![]),
+            // An unknown type prefix is ordinary text, not an ignored filter.
+            ("type:other", vec![5]), ("type:serialx", vec![]),
+        ] {
+            picker.delete_query(true);
+            assert!(picker.append_query(query));
+            assert_eq!(picker.visible, expected_rows, "{query}");
+        }
+        picker.delete_query(true);
+        assert!(picker.append_query("type:ssh"));
+        picker.select_row(3);
+        assert!(picker.profile(3).is_none()); // Duplicate in another type is hidden.
+        picker.change_filter(Some(true));
+        assert_eq!(picker.visible, [1]);
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "service");
+        assert_eq!(config.default_profile().id, "local:default");
     }
 
     #[test]

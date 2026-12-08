@@ -2359,7 +2359,11 @@ impl Workspace {
                 div().flex_shrink_0().text_sm().text_color(rgb(ui::TEXT_DIM())).child(self.tr("Search"))
             ))
             .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden()
-                .child(div().min_w_0().truncate()
+                .child(div().id("profile-search-hint").min_w_0().truncate()
+                    .when(query.is_empty() && marked.is_empty(), |d| d.tooltip(crate::design::components::tooltip_detail(
+                        self.tr("Search"), None,
+                        self.tr("Filter by type: type:local, type:ssh, type:serial or type:telnet. Add a name, group or ID to narrow results."),
+                    )))
                     .text_color(rgb(if query.is_empty() && marked.is_empty() {
                         ui::TEXT_DIM()
                     } else { ui::TEXT() }))

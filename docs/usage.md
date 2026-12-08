@@ -143,7 +143,10 @@ Open Profile and Settings stay visible on the right.
 Use `tools/check-tab-strip.sh [OUT_DIR]` for native Linux/X11 verification.
 
 The Open profile chooser shows group names beside profile IDs. Type to find
-saved profiles by name, group, or ID. Backspace removes the last character;
+saved profiles by name, group, or ID. To filter by the profile's actual type,
+start with `type:local`, `type:ssh`, `type:serial`, or `type:telnet`.
+For example, `type:ssh Sandbox Lab` searches SSH profiles for the phrase
+`Sandbox Lab` by name, group, or ID. Backspace removes the last character;
 **Clear** or Ctrl+Backspace clears the search. The left/right arrows filter
 by group independently; **Show all** clears only the group filter. Use Page Up
 and Page Down to move by a page of matching rows, or Home and End to select the

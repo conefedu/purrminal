@@ -403,6 +403,8 @@ impl Locale {
             "Split right" => "向右分屏",
             "Search" => "搜索",
             "Name, group, or ID" => "名称、分组或 ID",
+            "Filter by type: type:local, type:ssh, type:serial or type:telnet. Add a name, group or ID to narrow results." =>
+                "按类型筛选：type:local、type:ssh、type:serial 或 type:telnet。后面可加名称、分组或 ID 进一步筛选。",
             "Group" => "分组",
             "Show all" => "显示全部",
             "All profiles" => "全部配置",

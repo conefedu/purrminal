@@ -141,7 +141,14 @@ if [[ "${PURRMINAL_SEARCH_TEST_PINYIN:-0}" != 1 ]]; then
     key ctrl+shift+e
     visible search-ready
     need search-ready 'Name, group, or ID'
-    type_query 'saNDbox laB'
+    type_query 'type:ssh'
+    visible type-no-results
+    need type-no-results 'No matching profiles'
+    key Return
+    visible type-still-closed
+    only_base
+    key ctrl+BackSpace
+    type_query 'type:local saNDbox laB'
     visible searched-group
     need searched-group 'Conflict B'
     need searched-group 'Shared Shell'
