@@ -72,7 +72,10 @@ impl TelnetConfig {
 }
 
 struct Shared {
-    sock: Mutex<TcpStream>,
+    sock: TcpStream,
+    // Serialize whole application and negotiation frames, not shutdown.
+    wire_writer: Mutex<()>,
+    closing: AtomicBool,
     size: Mutex<(u16, u16)>,
     naws_on: AtomicBool,
     // Single writer (the negotiation reader). Odd revisions mean WILL ECHO.
@@ -90,10 +93,17 @@ struct Shared {
 
 impl Shared {
     fn send_raw(&self, bytes: &[u8]) -> io::Result<()> {
-        self.sock.lock().unwrap().write_all(bytes)
+        let _writer = self.wire_writer.lock().unwrap();
+        (&self.sock).write_all(bytes)
+    }
+    fn request_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        // Interrupt an active write even if the peer never drains its input.
+        // The reader owns EOF publication and draft cleanup.
+        let _ = self.sock.shutdown(Shutdown::Both);
     }
     fn checked_open(&self) -> io::Result<()> {
-        if self.state.is_closed() {
+        if self.closing.load(Ordering::Acquire) || self.state.is_closed() {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "telnet connection closed"))
         } else { Ok(()) }
     }
@@ -146,6 +156,19 @@ impl Shared {
     }
 }
 
+// Only the public writer and control (and their clones) own this guard. The
+// read worker keeps Shared alive, but must not keep an abandoned socket open.
+struct ClientHandles(Arc<Shared>);
+
+impl std::ops::Deref for ClientHandles {
+    type Target = Shared;
+    fn deref(&self) -> &Shared { &self.0 }
+}
+
+impl Drop for ClientHandles {
+    fn drop(&mut self) { self.request_close(); }
+}
+
 pub struct TelnetSession {
     reader: Option<ChunkReader>,
     writer: TelnetWriter,
@@ -186,7 +209,9 @@ impl TelnetSession {
         let _ = sock.set_nodelay(true);
         let read_sock = sock.try_clone()?;
         let shared = Arc::new(Shared {
-            sock: Mutex::new(sock),
+            sock,
+            wire_writer: Mutex::new(()),
+            closing: AtomicBool::new(false),
             size: Mutex::new((cfg.cols, cfg.rows)),
             naws_on: AtomicBool::new(false),
             echo_revision: AtomicU64::new(0),
@@ -203,6 +228,7 @@ impl TelnetSession {
         std::thread::Builder::new()
             .name("telnet-read".into())
             .spawn(move || read_loop(read_sock, t_shared, tx, term, cfg.input_newlines))?;
+        let shared = Arc::new(ClientHandles(shared));
         Ok(Self {
             reader: Some(reader),
             writer: TelnetWriter {
@@ -347,7 +373,7 @@ fn read_loop(
 /// Sends keyboard input (IAC-escaped, newline-translated).
 #[derive(Clone)]
 pub struct TelnetWriter {
-    shared: Arc<Shared>,
+    shared: Arc<ClientHandles>,
     nl: Arc<Mutex<NewlineTranslator>>,
 }
 
@@ -385,7 +411,7 @@ impl Write for TelnetWriter {
 
 #[derive(Clone)]
 pub struct TelnetControl {
-    shared: Arc<Shared>,
+    shared: Arc<ClientHandles>,
 }
 
 impl TelnetControl {
@@ -408,7 +434,7 @@ impl SessionControl for TelnetControl {
     fn readline_draft(&self) -> Option<String> {
         self.shared.draft_notify.get()?;
         // A negotiated hide must not wait behind an in-flight socket write.
-        if !self.shared.echo_on() { return None; }
+        if !self.shared.echo_on() || self.shared.closing.load(Ordering::Acquire) { return None; }
         self.shared.with_editor(|edit, rev| {
             if !self.shared.echo_on_at(rev) { return Ok(None); }
             let visible = edit.visible_draft().map(str::to_owned);
@@ -440,8 +466,7 @@ impl SessionControl for TelnetControl {
         }
     }
     fn close(&self) {
-        let _ = self.shared.sock.lock().unwrap().shutdown(Shutdown::Both);
-        self.shared.discard_readline();
+        self.shared.request_close();
     }
     fn is_closed(&self) -> bool {
         self.shared.state.is_closed()
@@ -457,6 +482,34 @@ mod draft_concurrency_tests {
     use std::net::TcpListener;
     use std::sync::TryLockError;
     use std::time::Instant;
+
+    #[test]
+    fn close_does_not_wait_for_the_wire_writer_or_readline_editor() {
+        let wait = Duration::from_secs(3);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = TelnetConfig::new("127.0.0.1", listener.local_addr().unwrap().port());
+        cfg.readline = true;
+        let client = TelnetSession::connect(cfg).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(wait)).unwrap();
+        let ctl = client.control();
+        client.writer().write_all(b"not submitted").unwrap();
+
+        // Model a sender that owns both locks while waiting on a full TCP
+        // buffer. No sleeps, buffer-size assumptions, or flood of test data.
+        let editor = ctl.shared.readline.as_ref().unwrap().lock().unwrap();
+        let wire = ctl.shared.wire_writer.lock().unwrap();
+        let closer = ctl.clone();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || { closer.close(); let _ = done.send(()); });
+        let independent = result.recv_timeout(wait).is_ok();
+        drop((wire, editor));
+        worker.join().unwrap();
+        assert!(independent, "close waited for a sender lock");
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0, "pending draft was sent");
+        assert!(ctl.wait_closed(wait));
+        assert!(client.writer().write_all(b"late").is_err());
+    }
 
     #[test]
     fn peer_echo_can_revoke_commit_while_sender_waits_for_socket() {
@@ -477,7 +530,7 @@ mod draft_concurrency_tests {
 
         // Force the exact interleaving without a flaky large-buffer timing
         // test. Enter holds the editor while waiting for this socket lock.
-        let socket = ctl.shared.sock.lock().unwrap();
+        let socket = ctl.shared.wire_writer.lock().unwrap();
         let entering = std::thread::spawn(move || writer.write_all(b"\r"));
         let until = Instant::now() + wait;
         loop {

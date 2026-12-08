@@ -189,3 +189,44 @@ fn localhost_connects_to_a_single_stack_server() {
     assert_eq!(read_until(&mut session.take_reader().unwrap(), b"ready"), b"ready");
     session.control().close();
 }
+
+#[test]
+fn last_public_handle_closes_an_idle_session_without_peer_activity() {
+    // Readers may outlive tabs. Conversely, taking a usable writer/control
+    // from a session must keep the connection alive when its container drops.
+    let wait = Duration::from_secs(3);
+    for drop_writer_last in [true, false] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = TelnetConfig::new("127.0.0.1", listener.local_addr().unwrap().port());
+        cfg.local_echo = false;
+        let mut session = TelnetSession::connect(cfg).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(wait)).unwrap();
+        let mut terminal = session.take_reader().unwrap();
+        let ctl = session.control();
+        let mut writer = session.writer();
+        drop(session);
+        if drop_writer_last {
+            drop(ctl);
+            writer.write_all(b"still open").unwrap();
+            let mut message = [0; 10];
+            peer.read_exact(&mut message).unwrap();
+            assert_eq!(&message, b"still open");
+            drop(writer);
+        } else {
+            drop(writer);
+            peer.write_all(b"still open").unwrap();
+            assert_eq!(read_until(&mut terminal, b"still open"), b"still open");
+            drop(ctl);
+        }
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0, "socket remained open");
+        // Keep the peer open; its own shutdown must not be needed for the
+        // client reader to see EOF and release its channel sender.
+        let (done, result) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = done.send(terminal.read(&mut [0; 1]));
+        });
+        assert_eq!(result.recv_timeout(wait).unwrap().unwrap(), 0);
+        reader.join().unwrap();
+    }
+}
