@@ -53,7 +53,7 @@ pub enum LocalSplitImportError {
     InvalidLayout,
     #[error("layout contains a non-local or unrecognized pane")]
     UnsupportedPane,
-    #[error("only binary splits and single-child wrappers are supported")]
+    #[error("unsupported number of children in split")]
     UnsupportedArity,
     #[error("original split proportions cannot be represented")]
     UnrepresentableGeometry,
@@ -169,36 +169,65 @@ fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<usize, SplitLa
     }
 }
 
-// Can the original order and proportions be represented by adjacent binary
-// splits? Find the shallowest tree by trying every interval/cut. Limit comparisons
-// use f32, the actual pane-divider storage precision (src/panes.rs).
-fn minimum_binary_depth(weights: &[f64], heights: &[usize]) -> Option<usize> {
-    let n = weights.len();
-    let scale = weights.iter().copied().fold(0.0, f64::max);
-    let mut sums = [[0.0; MAX_PANES + 1]; MAX_PANES];
-    let mut depths: [[Option<usize>; MAX_PANES + 1]; MAX_PANES] = [[None; MAX_PANES + 1]; MAX_PANES];
-    for i in (0..n).rev() {
-        depths[i][i + 1] = Some(heights[i]);
-        for j in (i + 1)..=n {
-            // Scale to avoid overflow, and sum each interval independently:
-            // subtracting prefix sums can erase a narrow trailing group.
-            sums[i][j] = sums[i][j - 1] + weights[j - 1] / scale;
-            let mut best: Option<usize> = None;
-            for k in (i + 1)..j {
-                if let (Some(left), Some(right)) = (depths[i][k], depths[k][j]) {
-                    let cut = (sums[i][k] / sums[i][j]) as f32;
-                    if (0.05..=0.95).contains(&cut) {
-                        let height = 1 + left.max(right);
-                        best = Some(best.map_or(height, |current| current.min(height)));
+// Find the shallowest binary tree of adjacent siblings. Both the read-only
+// review and the explicit import use exactly the same cuts, axis and f32
+// divider constraints. Among equally shallow trees use the leftmost valid cut.
+#[derive(Clone, Copy)]
+struct Cut { pivot: usize, ratio: f32 }
+
+struct BinaryPlan {
+    height: usize,
+    cuts: [[Option<Cut>; MAX_PANES + 1]; MAX_PANES],
+}
+
+impl BinaryPlan {
+    fn build(weights: &[f64], heights: &[usize]) -> Option<Self> {
+        let n = weights.len();
+        if !(1..=MAX_PANES).contains(&n) || n != heights.len() { return None; }
+        let scale = weights.iter().copied().fold(0.0, f64::max);
+        let mut sums = [[0.0; MAX_PANES + 1]; MAX_PANES];
+        let mut depths = [[None; MAX_PANES + 1]; MAX_PANES];
+        let mut cuts = [[None; MAX_PANES + 1]; MAX_PANES];
+        for i in (0..n).rev() {
+            depths[i][i + 1] = Some(heights[i]);
+            for j in (i + 1)..=n {
+                // Scaling prevents overflow; computing each interval separately
+                // avoids erasing a narrow trailing interval by subtraction.
+                sums[i][j] = sums[i][j - 1] + weights[j - 1] / scale;
+                for k in (i + 1)..j {
+                    if let (Some(left), Some(right)) = (depths[i][k], depths[k][j]) {
+                        let ratio = (sums[i][k] / sums[i][j]) as f32;
+                        let depth = 1 + left.max(right);
+                        if (0.05..=0.95).contains(&ratio)
+                            && depths[i][j].is_none_or(|old| depth < old) {
+                            depths[i][j] = Some(depth);
+                            cuts[i][j] = Some(Cut { pivot: k, ratio });
+                        }
                     }
                 }
             }
-            if j > i + 1 {
-                depths[i][j] = best;
-            }
         }
+        Some(Self { height: depths[0][n]?, cuts })
     }
-    depths[0][n]
+
+    // Consume fully validated child subtrees in source order, once each;
+    // no embedded profile or launch options are part of a projected leaf.
+    fn emit(
+        &self, i: usize, j: usize, vertical: bool,
+        children: &mut impl Iterator<Item = LocalSplitNode>,
+    ) -> Option<LocalSplitNode> {
+        if j == i + 1 { return children.next(); }
+        let Cut { pivot, ratio } = self.cuts[i][j]?;
+        Some(LocalSplitNode::Split {
+            vertical, ratio,
+            first: Box::new(self.emit(i, pivot, vertical, children)?),
+            second: Box::new(self.emit(pivot, j, vertical, children)?),
+        })
+    }
+}
+
+fn minimum_binary_depth(weights: &[f64], heights: &[usize]) -> Option<usize> {
+    BinaryPlan::build(weights, heights).map(|plan| plan.height)
 }
 
 // Only literal named fields have defined meaning here. In particular, serde_yaml
@@ -236,8 +265,8 @@ pub fn local_split_source(text: &str, source_row: usize) -> Result<LocalSplitNod
     if matches!(options, Value::Mapping(_)) && !literal_keys(options) { return Err(E::InvalidLayout); }
     // Reuse the offline review: the tree must already be bounded, structurally
     // valid, stateless, all-local, and have at least two panes. That review is
-    // deliberately broader than projection (it also recognizes n-ary rows and
-    // profiles without a captured directory). Never turn a rejection into a leaf.
+    // deliberately broader than projection (a profile need not have a captured
+    // directory for review). Never turn a rejection into a leaf.
     match assess(options) {
         SplitLayoutReason::MissingToken => return Err(E::MissingToken),
         SplitLayoutReason::InvalidLayout => return Err(E::InvalidLayout),
@@ -248,11 +277,11 @@ pub fn local_split_source(text: &str, source_row: usize) -> Result<LocalSplitNod
         SplitLayoutReason::LiveState => return Err(E::LiveState),
         SplitLayoutReason::ValidLocalLayout => {}
     }
-    project(field(options, "recoveryToken").ok_or(E::MissingToken)?)
+    project(field(options, "recoveryToken").ok_or(E::MissingToken)?).map(|(tree, _height)| tree)
 }
 
 // Called only after the same, immutable tree has passed assess().
-fn project(node: &Value) -> Result<LocalSplitNode, LocalSplitImportError> {
+fn project(node: &Value) -> Result<(LocalSplitNode, usize), LocalSplitImportError> {
     use LocalSplitImportError as E;
     if !literal_keys(node) { return Err(E::InvalidLayout); }
     match kind(node) {
@@ -261,31 +290,31 @@ fn project(node: &Value) -> Result<LocalSplitNode, LocalSplitImportError> {
             let options = field(profile, "options").ok_or(E::InvalidCwd)?;
             if matches!(options, Value::Mapping(_)) && !literal_keys(options) { return Err(E::InvalidLayout); }
             match field(options, "cwd") {
-                Some(Value::String(cwd)) if literal_cwd(cwd) => Ok(LocalSplitNode::Leaf { cwd: cwd.clone() }),
+                Some(Value::String(cwd)) if literal_cwd(cwd) => Ok((LocalSplitNode::Leaf { cwd: cwd.clone() }, 0)),
                 _ => Err(E::InvalidCwd),
             }
         }
         Some("app:split-tab") => {
             let Some(Value::Sequence(children)) = field(node, "children") else { return Err(E::InvalidLayout) };
-            let (first, second) = match &children[..] {
-                [child] => return project(child), // No divider/proportion to lose.
-                [a, b] => (a, b),
-                _ => return Err(E::UnsupportedArity),
-            };
             let Some(Value::Sequence(ratios)) = field(node, "ratios") else { return Err(E::InvalidLayout) };
-            let [a, b] = &ratios[..] else { return Err(E::InvalidLayout) };
-            let (a, b) = (positive_weight(a).ok_or(E::InvalidLayout)?, positive_weight(b).ok_or(E::InvalidLayout)?);
-            let scale = a.max(b); // Covers very large and subnormal finite weights.
-            let ratio = ((a / scale) / (a / scale + b / scale)) as f32;
-            if !(0.05..=0.95).contains(&ratio) { return Err(E::UnrepresentableGeometry); }
+            if children.len() != ratios.len() { return Err(E::InvalidLayout); }
+            match children.as_slice() {
+                [only] => return project(only), // No divider to retain.
+                [] => return Err(E::UnsupportedArity),
+                _ => {}
+            }
             let vertical = match field(node, "orientation") {
                 Some(Value::String(axis)) if axis == "h" => false,
                 Some(Value::String(axis)) if axis == "v" => true,
                 _ => return Err(E::InvalidLayout),
             };
-            Ok(LocalSplitNode::Split {
-                vertical, ratio, first: Box::new(project(first)?), second: Box::new(project(second)?),
-            })
+            let weights: Vec<_> = ratios.iter().map(positive_weight)
+                .collect::<Option<_>>().ok_or(E::InvalidLayout)?;
+            let (trees, heights): (Vec<_>, Vec<_>) = children.iter().map(project)
+                .collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+            let plan = BinaryPlan::build(&weights, &heights).ok_or(E::UnrepresentableGeometry)?;
+            let tree = plan.emit(0, trees.len(), vertical, &mut trees.into_iter()).ok_or(E::InvalidLayout)?;
+            Ok((tree, plan.height))
         }
         _ => Err(E::UnsupportedPane),
     }
@@ -530,9 +559,100 @@ profiles:
         t["orientation"] = "horizontal".into();
         assert_eq!(project_tree(t), Err(E::InvalidLayout));
         assert_eq!(project_tree(split(vec![local_at("/a")], &[1.], "h")), Err(E::InvalidLayout));
-        let t = split(vec![local_at("/a"); 3], &[1., 1., 1.], "h");
-        assert_eq!(review(t.clone()), ValidLocalLayout); // Preview is broader; never flatten or prune.
-        assert_eq!(project_tree(t), Err(E::UnsupportedArity));
+        // Check all siblings, including ones after a valid binary prefix.
+        let mut t = split(vec![local_at("/a"); 3], &[1., 1., 1.], "h");
+        t["children"][2]["profile"]["options"]["cwd"] = "relative".into();
+        assert_eq!(review(t.clone()), ValidLocalLayout); // Shape review need not inspect directories.
+        assert_eq!(project_tree(t), Err(E::InvalidCwd));
+    }
+
+    // Independent geometry oracle: traverse the actual emitted dividers, not
+    // the planner's weights. Each leaf must occupy its original interval.
+    fn intervals(tree: &super::LocalSplitNode, vertical: bool, start: f64, span: f64,
+                 out: &mut Vec<(String, f64, f64)>) {
+        use super::LocalSplitNode::{Leaf, Split};
+        match tree {
+            Leaf { cwd } => out.push((cwd.clone(), start, span)),
+            Split { vertical: axis, ratio, first, second } => {
+                assert_eq!(*axis, vertical);
+                assert!((0.05..=0.95).contains(ratio));
+                let first_span = span * f64::from(*ratio);
+                intervals(first, vertical, start, first_span, out);
+                intervals(second, vertical, start + first_span, span - first_span, out);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_multiway_layouts_preserve_every_interval_axis_and_cwd() {
+        for n in 3..=MAX_PANES {
+            let mut sets = vec![
+                vec![1.; n],
+                (0..n).map(|i| (1 + (i * 7) % 11) as f64).collect(),
+                vec![1e308; n],
+                vec![1e-309; n],
+            ];
+            if n == 3 {
+                sets.extend([vec![1., 1., 19.], vec![19., 1., 1.]]);
+            }
+            for weights in sets {
+                let vertical = n % 2 == 1;
+                let source = split((0..n).map(|i| local_at(&format!("/pane-{i}"))).collect(),
+                    &weights, if vertical { "v" } else { "h" });
+                let tree = project_tree(source.clone()).unwrap();
+                assert_eq!(project_tree(source.clone()).unwrap(), tree); // stable plan for --save
+                assert_eq!(review(source), ValidLocalLayout);
+                let mut actual = Vec::new();
+                intervals(&tree, vertical, 0., 1., &mut actual);
+                assert_eq!(actual.len(), n);
+                let scale = weights.iter().copied().fold(0.0, f64::max);
+                let total: f64 = weights.iter().map(|w| w / scale).sum();
+                let mut edge = 0.0;
+                for (i, (cwd, start, width)) in actual.into_iter().enumerate() {
+                    let original = (weights[i] / scale) / total;
+                    assert_eq!(cwd, format!("/pane-{i}"));
+                    assert!((start - edge).abs() < 2e-7);
+                    assert!((original - width).abs() < 2e-7);
+                    edge += original;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nary_planner_preserves_nested_axes_and_counts_existing_child_depth() {
+        use super::LocalSplitNode::{Leaf, Split};
+        // A left-to-right cut at 1/3 adds two levels to the last child, which
+        // is already seven levels deep. The 2/3 cut is the only usable tree.
+        let mut deep = local_at("/base");
+        for i in 0..7 {
+            deep = split(vec![local_at(&format!("/nested-{i}")), deep], &[1., 1.], "v");
+        }
+        let nested = project_tree(deep.clone()).unwrap();
+        let source = split(vec![local_at("/first"), local_at("/second"), deep], &[1.; 3], "h");
+        assert_eq!(project_tree(source).unwrap(), Split {
+            vertical: false, ratio: 2.0 / 3.0,
+            first: Box::new(Split { vertical: false, ratio: 0.5,
+                first: Box::new(Leaf { cwd: "/first".into() }),
+                second: Box::new(Leaf { cwd: "/second".into() }),
+            }),
+            second: Box::new(nested),
+        });
+    }
+
+    #[test]
+    fn nary_projection_never_drops_an_unrepresentable_or_unsupported_sibling() {
+        use super::LocalSplitImportError as E;
+        for (axis, weights) in [("h", [1., 1., 100.]), ("v", [100., 1., 1.])] {
+            assert_eq!(project_tree(split(vec![local_at("/here"); 3], &weights, axis)),
+                Err(E::UnrepresentableGeometry));
+        }
+        let mut source = split(vec![local_at("/ok"); MAX_PANES], &[1.; MAX_PANES], "v");
+        source["children"][MAX_PANES - 1]["savedState"] = true.into();
+        assert_eq!(project_tree(source.clone()), Err(E::LiveState));
+        source["children"][MAX_PANES - 1]["savedState"] = false.into();
+        source["children"][MAX_PANES - 1]["type"] = "app:ssh-tab".into();
+        assert_eq!(project_tree(source), Err(E::UnsupportedPane));
     }
 
     #[test]

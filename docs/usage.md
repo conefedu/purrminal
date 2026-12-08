@@ -285,10 +285,12 @@ Both commands are offline and open no terminals. `--default-shell` maps every
 pane to Purrminal's built-in local shell. The importer preserves supported
 split directions, proportions, and literal absolute working directories.
 It does not copy Tabby commands, environment, connection settings, pane titles
-or session state. Imported layouts focus the first pane. Only stateless local
-layouts with at most two branches per split are currently eligible; the command
-refuses unsupported panes, invalid proportions, and missing directories rather
-than saving a partial layout.
+or session state. Imported layouts focus the first pane. A row or column with
+three or more panes can be grouped into consecutive binary splits while
+preserving their order, axis and proportions. The same limits apply: at most
+16 panes and eight split levels, with each native divider between 5% and 95%.
+If those bounds cannot represent the original layout, or any pane has saved
+state, an unsupported type or a missing directory, the whole import is refused.
 
 The plan checks the YAML bytes, row, name, destination config path and shell.
 If something changes, run the preview command again. The YAML and any existing
@@ -299,7 +301,9 @@ Open it later by name in the command palette.
 
 Linux 下可按 YAML 预览中的原始行号导入本地分屏。先预览，用输出的 SHA-256
 确认后再保存；所有窗格使用 Purrminal 的内置本地外壳，不会执行或复制 Tabby
-中的命令。远程窗格、非二叉分屏和目录缺失的布局会明确拒绝。
+中的命令。同一行或列的多个窗格可按原顺序、方向和比例拆成二叉分屏；最多
+16 个窗格、8 层分屏，每条分隔线的比例为 5% 至 95%。无法在这些限制内保留
+比例，或任何窗格为远程会话、含恢复状态或缺少目录时，整个布局不会保存。
 
 Run `tools/check-named-layout-storage.sh` to test layout persistence without
 building the desktop app. This does not test opening panes through the UI.
