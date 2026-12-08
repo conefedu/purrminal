@@ -251,6 +251,9 @@ not by startup session recovery or Reopen Closed Tab. Saving another layout
 under the same name does not replace the first. Imported Tabby layouts and
 remote panes are not eligible for this workflow.
 
+Run `tools/check-named-layout-storage.sh` to test layout persistence without
+building the desktop app. This does not test opening panes through the UI.
+
 The `purrminal-config-import` command preserves original Tabby's SSH host,
 username and port from the profile, then its exact group, then global SSH
 defaults, in that order. It warns about other inherited SSH settings; review
