@@ -4,7 +4,9 @@
 //! leading sigil scopes the query (`>` actions, `@` profiles, `#` themes, `~` recent).
 //! GPUI-free so ranking and navigation are unit-tested.
 
-use crate::fuzzy::{FuzzyMatch, fuzzy_match_terms};
+use std::sync::OnceLock;
+
+use crate::fuzzy::{FuzzyMatch, fuzzy_match_terms, matches_terms};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
@@ -110,6 +112,11 @@ impl Item {
         self.enabled = e;
         self
     }
+
+    /// Parts of the fallback search text, including its literal separators.
+    fn search_fragments(&self) -> [&str; 5] {
+        [&self.title, " ", &self.detail, " ", &self.keywords]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +138,9 @@ pub struct Palette {
     query: String,
     filter: Option<Source>,
     hits: Vec<Hit>,
+    // Filter-chip totals are only needed by the view. Navigation/repaints
+    // can reuse them until refresh changes the query, scope or catalog.
+    source_counts: OnceLock<[(Source, usize); 4]>,
     selected: usize,
     /// Rows visible per page, for PageUp / PageDown.
     pub page: usize,
@@ -154,7 +164,7 @@ fn rank(item: &Item, query: &str) -> Option<(i32, Vec<usize>)> {
     let title = fuzzy_match_terms(query, &item.title);
     let combined = || {
         // Every term may come from the title or the keywords.
-        let hay = format!("{} {} {}", item.title, item.detail, item.keywords);
+        let hay = item.search_fragments().concat();
         fuzzy_match_terms(query, &hay)
     };
     match title {
@@ -186,7 +196,8 @@ impl Palette {
     pub fn new(items: Vec<Item>) -> Self {
         let recent_with_identity = recent_profile_rows_with_identity(&items);
         let mut p = Self { items, recent_with_identity, recent_display: Vec::new(),
-            query: String::new(), filter: None, hits: Vec::new(), selected: 0, page: 8 };
+            query: String::new(), filter: None, hits: Vec::new(), source_counts: OnceLock::new(),
+            selected: 0, page: 8 };
         p.refresh();
         p
     }
@@ -299,6 +310,7 @@ impl Palette {
     }
 
     fn refresh(&mut self) {
+        self.source_counts.take();
         // While filtering, the catalog is immutable. Anchoring by its item index
         // keeps different commands with the same visible title distinct.
         let previous = self.hits.get(self.selected).map(|hit| hit.item);
@@ -374,8 +386,23 @@ impl Palette {
 
     /// Count of hits per source under the current text (ignoring the scope), for the filter chips.
     pub fn counts(&self) -> [(Source, usize); 4] {
-        let (_, text) = parse_query(&self.query);
-        Source::ALL.map(|s| (s, self.items.iter().filter(|it| it.source == s && rank(it, text).is_some()).count()))
+        *self.source_counts.get_or_init(|| {
+            let (sigil, text) = parse_query(&self.query);
+            let scope = sigil.or(self.filter);
+            Source::ALL.map(|source| {
+                let count = match scope {
+                    None => self.hits.iter().filter(|h| self.items[h.item].source == source).count(),
+                    Some(visible) if visible == source => self.hits.len(),
+                    // Hidden sources have no ranked hits. For chip counts only
+                    // match existence matters. The title is already a prefix of
+                    // rank's combined search text; keep the same separators/cap.
+                    Some(_) => self.items.iter().filter(|it| {
+                        it.source == source && matches_terms(text, it.search_fragments().into_iter().flat_map(str::chars))
+                    }).count(),
+                };
+                (source, count)
+            })
+        })
     }
 }
 
@@ -695,6 +722,39 @@ mod tests {
         assert_eq!(counts[1], (Source::Profile, 1));
         assert_eq!(counts[3], (Source::Recent, 1));
         assert_eq!(counts[2], (Source::Theme, 0));
+    }
+
+    #[test]
+    fn chip_counts_agree_with_unscoped_ranking_after_edits_filters_and_catalog_changes() {
+        let mut items = catalog();
+        items.push(Item::new(Source::Theme, "界".repeat(254), Command::ApplyTheme("edge".into()))
+            .detail("Kİ").keywords("invisible"));
+        let mut p = Palette::new(items);
+        let check = |p: &Palette| {
+            let (_, text) = parse_query(p.query());
+            let expected = Source::ALL.map(|s| (s, p.items().iter()
+                .filter(|it| it.source == s && rank(it, text).is_some()).count()));
+            assert_eq!(p.counts(), expected, "{:?} {:?}", p.query(), p.filter());
+            assert_eq!(p.counts(), expected); // repaint with unchanged model
+        };
+        for query in ["", " ", "  @ prod", "分屏", "kl", "界 k", "ki", "invisible",
+            "db ssh", "  s h", "reopen", "#设置", "zz"] {
+            p.set_query(query);
+            for scope in [None, Some(Source::Profile), Some(Source::Theme), Some(Source::Recent)] {
+                p.set_filter(scope);
+                check(&p);
+            }
+        }
+        p.clear();
+        p.push_str("~split");
+        check(&p);
+        for _ in 0..2 { p.backspace(); check(&p); }
+        p.cycle_filter(true);
+        p.replace_layout_rows(vec![Item::new(Source::Action, "Split layout",
+            Command::OpenNamedLayout("team".into()))]);
+        check(&p);
+        p.replace_layout_rows(vec![]);
+        check(&p);
     }
 
     #[test]

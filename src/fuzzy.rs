@@ -52,6 +52,17 @@ fn boundaries(chars: &[char]) -> Vec<bool> {
         .collect()
 }
 
+fn is_subsequence(query: &str, candidate: impl Iterator<Item = char>) -> bool {
+    let mut chars = candidate.take(MAX_CANDIDATE);
+    query.chars().map(fold).all(|qc| chars.any(|cc| fold(cc) == qc))
+}
+
+/// Test the same capped, case-folded subsequences as `fuzzy_match_terms`
+/// without scoring or collecting highlights. Each term starts at the beginning.
+pub(crate) fn matches_terms(query: &str, candidate: impl Iterator<Item = char> + Clone) -> bool {
+    query.split_whitespace().all(|term| is_subsequence(term, candidate.clone()))
+}
+
 /// Match one whitespace-free `query` against `candidate`.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     if query.is_empty() {
@@ -59,8 +70,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     }
     // Reject a nonmatch without allocating either input. Success also proves
     // the query fits the candidate cap, including for a very long pasted query.
-    let mut chars = candidate.chars().take(MAX_CANDIDATE);
-    if !query.chars().map(fold).all(|qc| chars.any(|cc| fold(cc) == qc)) {
+    if !is_subsequence(query, candidate.chars()) {
         return None;
     }
     let q: Vec<char> = query.chars().map(fold).collect();
