@@ -57,6 +57,15 @@ pub enum Command {
     Action(String),
     OpenProfile(String),
     ApplyTheme(String),
+    /// The source tab and explicit name captured when the palette opened.
+    SaveNamedLayout { tab_id: u64, name: String },
+    OpenNamedLayout(String),
+}
+
+impl Command {
+    pub(crate) fn is_named_layout(&self) -> bool {
+        matches!(self, Self::SaveNamedLayout { .. } | Self::OpenNamedLayout(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +202,28 @@ impl Palette {
         self
     }
 
+    /// A directory read may finish after the user has typed, changed filters or
+    /// navigated. Only append genuinely new named actions to the existing action
+    /// section. Remap immutable item identities, never use an ordinal from the
+    /// filtered result list as an identity. Other entries remain exactly frozen.
+    pub(crate) fn insert_layout_rows(&mut self, rows: Vec<Item>) {
+        if rows.is_empty() { return; }
+        debug_assert!(rows.iter().all(|it| it.source == Source::Action
+            && matches!(it.command, Command::OpenNamedLayout(_))));
+        let at = self.items.iter().position(|it| it.source != Source::Action).unwrap_or(self.items.len());
+        let count = rows.len();
+        let remap = |index: usize| if index < at { index } else { index + count };
+        let previous = self.hits.get(self.selected).map(|hit| remap(hit.item));
+        self.items.splice(at..at, rows);
+        for index in &mut self.recent_with_identity { *index = remap(*index); }
+        for (index, _) in &mut self.recent_display { *index = remap(*index); }
+        self.hits.clear();
+        self.refresh();
+        if let Some(row) = previous.and_then(|item| self.hits.iter().position(|hit| hit.item == item)) {
+            self.selected = row;
+        }
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -262,7 +293,7 @@ impl Palette {
     }
 
     fn refresh(&mut self) {
-        // A palette's catalog is immutable. Anchoring by its item index
+        // While filtering, the catalog is immutable. Anchoring by its item index
         // keeps different commands with the same visible title distinct.
         let previous = self.hits.get(self.selected).map(|hit| hit.item);
         let (sigil, text) = parse_query(&self.query);
@@ -533,6 +564,42 @@ mod tests {
         assert_eq!(p.hits().iter().map(|hit| hit.item).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(p.hits()[0].score, p.hits()[1].score);
         assert_eq!(p.hits()[0].title_positions, p.hits()[1].title_positions);
+    }
+
+    #[test]
+    fn late_layout_rows_preserve_scoped_query_selection_and_display_identity() {
+        let prof = |s, id: &str| Item::new(s, "Same", Command::OpenProfile(id.into())).detail("recent");
+        let mut p = Palette::new(vec![prof(Source::Profile, "a"), prof(Source::Recent, "a"),
+            prof(Source::Recent, "b")]).with_recent_display(vec![(1, "刚刚".into()), (2, "刚刚".into())]);
+        p.page = 3;
+        p.set_filter(Some(Source::Recent));
+        p.set_query("Same");
+        p.bump(1);
+        assert_eq!(p.accept(), Some(Command::OpenProfile("b".into())));
+        p.insert_layout_rows(vec![Item::new(Source::Action, "Same", Command::OpenNamedLayout("Same".into()))]);
+        assert_eq!((p.query(), p.filter(), p.page), ("Same", Some(Source::Recent), 3));
+        assert_eq!(p.selected_index(), Some(1));
+        let it = &p.hits()[1];
+        assert_eq!(p.items()[it.item].source, Source::Recent);
+        assert_eq!(p.accept(), Some(Command::OpenProfile("b".into())));
+        assert_eq!(p.display_detail(it.item), "b · 刚刚");
+        p.set_filter(Some(Source::Action));
+        assert_eq!(p.accept(), Some(Command::OpenNamedLayout("Same".into())));
+    }
+
+    #[test]
+    fn late_layout_can_populate_an_empty_query_without_retargeting_a_nonempty_one() {
+        let mut p = Palette::new(vec![]);
+        p.set_query("open");
+        let row = |name: &str| Item::new(Source::Action, name, Command::OpenNamedLayout(name.into())).keywords("open");
+        p.insert_layout_rows(vec![row("Shop"), row("Night")]);
+        p.end();
+        let selected = p.accept();
+        // A much better exact match was discovered in the background. The
+        // already-highlighted row remains the user's chosen launch target.
+        p.insert_layout_rows(vec![row("open")]);
+        assert_eq!(p.accept(), selected);
+        assert_eq!(p.items()[p.hits()[0].item].title, "open");
     }
 
     #[test]

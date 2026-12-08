@@ -360,8 +360,8 @@ pub fn schedule_save(cx: &mut App) {
     .detach();
 }
 
-/// Snapshot every normal window. An empty result (the app is closing) keeps
-/// the previous file, so a window-manager close still restores next time.
+/// Snapshot every normal window. No live window keeps the previous file. A
+/// live window containing only explicit templates is intentionally empty.
 pub fn save_now(cx: &mut App) {
     let hub = cx.default_global::<Hub>();
     hub.save_pending = false;
@@ -371,22 +371,24 @@ pub fn save_now(cx: &mut App) {
     let Some(path) = sr::default_path() else { return };
     let mut file = SessionFile { version: sr::VERSION, windows: Vec::new() };
     let mut enabled = sr::enabled();
+    let mut named_only = false;
     for (h, flavor) in live(cx) {
         if flavor != Flavor::Normal {
             continue;
         }
-        if let Ok((on, state)) = h.update(cx, |ws, window, cx| {
+        if let Ok((on, state, only_named)) = h.update(cx, |ws, window, cx| {
             let mut state = ws.snapshot(cx);
             if let Some(s) = state.as_mut() {
                 s.geometry = Some(geometry_of(window));
             }
-            (ws.config.appearance.restore_session, state)
+            (ws.config.appearance.restore_session, state, ws.has_named_only())
         }) {
             enabled &= on;
             file.windows.extend(state);
+            named_only |= only_named;
         }
     }
-    if !enabled || file.windows.is_empty() || !checkpoint_writable(cx, &path) {
+    if !enabled || (file.windows.is_empty() && !named_only) || !checkpoint_writable(cx, &path) {
         return;
     }
     write_checkpoint(&path, &file);
@@ -420,10 +422,14 @@ fn save_last_normal_before_close(window: &Window, cx: &mut App) {
     let Some(path) = sr::default_path() else { return };
     // The closing window is already borrowed by GPUI. Read it directly
     // before teardown instead of reentering it through a window handle.
-    let Some(mut state) = workspace.read(cx).snapshot(cx) else { return };
-    state.geometry = Some(geometry_of(window));
+    let mut state = ws.snapshot(cx);
+    if let Some(state) = state.as_mut() {
+        state.geometry = Some(geometry_of(window));
+    } else if !ws.has_named_only() {
+        return;
+    }
     if checkpoint_writable(cx, &path) {
-        write_checkpoint(&path, &SessionFile { version: sr::VERSION, windows: vec![state] });
+        write_checkpoint(&path, &SessionFile { version: sr::VERSION, windows: state.into_iter().collect() });
     }
 }
 
@@ -637,13 +643,26 @@ impl Workspace {
 
     pub(super) fn snapshot(&self, cx: &App) -> Option<WindowState> {
         let mut tabs = Vec::new();
+        let original_active = self.tabs.active_index().unwrap_or(0);
+        let mut active = 0;
         for (i, tab) in self.tabs.iter().enumerate() {
+            // Startup restore is ID-only and best-effort. It cannot preserve
+            // named layout drift/whole-tree validation or deliberate open.
+            if tab.named_template {
+                continue;
+            }
             let Some(layout) = self.layout_of(&tab.panes, cx) else { continue };
+            if i <= original_active {
+                active = tabs.len();
+            }
             let focused = tab.panes.leaves().iter().position(|p| *p == tab.focused).unwrap_or(0);
             tabs.push(TabState { name: tab.name.clone(), pinned: self.tabs.is_pinned(i), focused, layout });
         }
-        let active = self.tabs.active_index().unwrap_or(0).min(tabs.len().saturating_sub(1));
         (!tabs.is_empty()).then_some(WindowState { geometry: None, active, tabs })
+    }
+
+    fn has_named_only(&self) -> bool {
+        !self.tabs.is_empty() && self.tabs.iter().all(|tab| tab.named_template)
     }
 
     fn layout_of(&self, tree: &PaneTree, cx: &App) -> Option<Layout> {
@@ -691,7 +710,7 @@ impl Workspace {
             let leaves = tree.leaves();
             let id = leaves[0];
             let focused = leaves.get(focused.remapped.unwrap_or(t.focused)).copied().unwrap_or(id);
-            let mut index = self.tabs.open(Tab { id, panes: tree, focused, maximized: false, name: t.name });
+            let mut index = self.tabs.open(Tab { id, panes: tree, focused, maximized: false, name: t.name, named_template: false });
             if t.pinned {
                 index = self.tabs.set_pinned(index, true).unwrap_or(index);
             }
@@ -878,7 +897,7 @@ mod adopted_tab_selection_tests {
     use super::*;
 
     fn tab(id: u64, pane: u64) -> Tab {
-        Tab { id, panes: PaneTree::Leaf(pane), focused: pane, maximized: false, name: None }
+        Tab { id, panes: PaneTree::Leaf(pane), focused: pane, maximized: false, name: None, named_template: false }
     }
 
     #[::core::prelude::v1::test]

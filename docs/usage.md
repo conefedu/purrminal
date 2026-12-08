@@ -225,6 +225,32 @@ named layouts. If one was the Tabby default, the converted default is a newly
 generated local shell, not another saved command. Existing per-profile shortcuts
 are not rebound.
 
+On Linux, you can save and reopen a **Purrminal** split layout independently of
+automatic session restore. Rename a tab with two or more local panes, open the
+command palette, and choose **Save named split layout**. To reopen it, search
+for the name in the palette and select the result marked **Open saved split
+layout**. Use Ctrl+F2 on those rows, or click the row. Escape cancels an
+open that is still in progress.
+If a confirmation dismisses an IME composition, make a fresh selection
+before confirming again. Release the shortcut keys before reusing them in
+the terminal.
+
+The template records split order, proportions, the focused pane and each
+shell's current working directory. It does not save scrollback, commands,
+environment values or credentials. The source profiles must still match their
+saved launch options; a changed or missing profile or working directory is an
+error, not a reason to open a substitute. Use a local profile with an absolute
+executable path or the default shell. The Linux desktop needs kernel support
+for close-on-exec descriptor ranges (Linux 5.11 or later).
+
+The limit is 32 named layouts per configuration, with up to 16 panes and eight
+split levels each. To back up the templates, keep the
+`<config-file>.named-layouts` directory with its configuration file.
+Templates are opened deliberately,
+not by startup session recovery or Reopen Closed Tab. Saving another layout
+under the same name does not replace the first. Imported Tabby layouts and
+remote panes are not eligible for this workflow.
+
 The `purrminal-config-import` command preserves original Tabby's SSH host,
 username and port from the profile, then its exact group, then global SSH
 defaults, in that order. It warns about other inherited SSH settings; review

@@ -42,6 +42,8 @@ use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
+#[path = "workspace_named_layout.rs"]
+mod workspace_named_layout;
 #[path = "workspace_probe.rs"]
 mod workspace_probe;
 use workspace_interaction::{Interaction, ToastTone};
@@ -58,6 +60,8 @@ pub struct Tab {
     pub maximized: bool,
     /// A live workspace label, never written to profile or terminal state.
     name: Option<String>,
+    // Only the explicit layout action may reopen a reviewed template.
+    named_template: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +125,13 @@ pub struct Workspace {
     gallery_subscription: Option<Subscription>,
     config: Config,
     config_file: ConfigFile,
+    named_layouts: Vec<crate::named_layout::Record>,
+    named_layout_cache: Vec<crate::named_layout::Record>,
+    named_layout_catalog_busy: bool,
+    named_layout_busy: bool,
+    named_layout_pending: Option<workspace_named_layout::LaunchTicket>,
+    named_layout_escape_guard: bool,
+    named_layout_confirm_guard: bool,
     vault: SharedVault,
     matcher: Matcher,
     /// Profile color-scheme override per terminal.
@@ -222,6 +233,9 @@ impl Workspace {
         let window_activation = cx.observe_window_activation(window, |ws, window, cx| {
             ws.bell_context_since = Instant::now();
             if !window.is_window_active() {
+                if ws.named_layout_pending.is_some() {
+                    ws.focus_active(window, cx);
+                }
                 if ws.clear_bell_cue() { cx.notify(); }
                 ws.copy_drag.cancel();
                 ws.overlay_transition_keys.clear();
@@ -251,6 +265,13 @@ impl Workspace {
             font_size: config.appearance.effective_font_size(),
             config,
             config_file,
+            named_layouts: Vec::new(),
+            named_layout_cache: Vec::new(),
+            named_layout_catalog_busy: false,
+            named_layout_busy: false,
+            named_layout_pending: None,
+            named_layout_escape_guard: false,
+            named_layout_confirm_guard: false,
             vault,
             schemes: HashMap::new(),
             #[cfg(feature = "settings-ui")]
@@ -564,7 +585,7 @@ impl Workspace {
                             ok
                         });
                         if !placed {
-                            self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+                            self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None, named_template: false });
                         }
                         self.remote.update(cx, |hub, _| hub.bind_pane(id));
                     }
@@ -643,7 +664,7 @@ impl Workspace {
 
     fn create_tab(&mut self, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.spawn_terminal(profile, recent, window, cx) else { return false };
-        self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None });
+        self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None, named_template: false });
         if self.tabs.len() > 1 {
             self.ix.tab_born.insert(id, Instant::now());
         }
@@ -713,7 +734,7 @@ impl Workspace {
         let Some(i) = self.tabs.position(|t| t.panes.contains(id)) else { return };
         if self.tabs.get(i).is_some_and(|t| t.panes.leaves().len() == 1) {
             let tab = self.tabs.get(i).expect("tab exists");
-            let snapshot = Tab { id: tab.id, panes: tab.panes.clone(), focused: tab.focused, maximized: false, name: None };
+            let snapshot = Tab { id: tab.id, panes: tab.panes.clone(), focused: tab.focused, maximized: false, name: None, named_template: tab.named_template };
             self.remember_closed_tab(&snapshot);
         } else {
             self.ix.pane_profiles.remove(&id);
@@ -841,6 +862,7 @@ impl Workspace {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop(self.named_layout_pending.take());
         self.bell_context_since = Instant::now();
         if self.bell_cue.is_some_and(|(pane, _)| !self.is_terminal_pointer_target(pane)) {
             self.clear_bell_cue();
@@ -1426,6 +1448,39 @@ impl Workspace {
     }
 
     fn on_key_capture(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A staged layout has not selected a destination for terminal input.
+        // Keep physical keys away from both the old and uncommitted panes.
+        if self.named_layout_pending.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.named_layout_escape_guard = true;
+                self.focus_active(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.named_layout_escape_guard {
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+            if !matches!(ev.keystroke.key.as_str(), "control" | "ctrl" | "shift" | "alt" | "super" | "meta") {
+                self.named_layout_escape_guard = false;
+            }
+        }
+        // X11 can emit fake KeyUp/Down pairs during auto-repeat. Keep the
+        // dedicated template-confirm key owned across modifier release and
+        // the focus change. The first fresh Enter or printable key still
+        // belongs to the terminal, not this guard.
+        if self.named_layout_confirm_guard {
+            let key = ev.keystroke.key.as_str();
+            if key.eq_ignore_ascii_case("f2") {
+                cx.stop_propagation();
+                return;
+            }
+            if !matches!(key, "control" | "ctrl" | "shift" | "alt" | "super" | "meta") {
+                self.named_layout_confirm_guard = false;
+            }
+        }
         self.copy_drag.cancel();
         // The connection manager and the SFTP panel own their keys.
         if self.remote.read(cx).open {
@@ -2817,6 +2872,9 @@ impl EntityInputHandler for Workspace {
 
     fn replace_and_mark_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str,
         selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        if !text.is_empty() {
+            self.latch_palette_composition(window);
+        }
         if let Some(entry) = self.ix_entry_mut(window) {
             entry.composition.mark(text, selection);
             cx.notify();
@@ -3020,6 +3078,11 @@ impl Render for Workspace {
             .when_some(badges, |b, el| b.child(el))
             .when_some(palette, |b, el| b.child(el))
             .when_some(menu, |b, el| b.child(el))
+            .when(self.named_layout_pending.is_some(), |b| b.child(
+                div().absolute().top_2().left_2().max_w_full().px_2().py_1()
+                    .rounded_md().bg(rgb(ui::TAB_ACTIVE_BG())).text_color(rgb(ui::TEXT()))
+                    .child(self.tr("Opening split layout… Escape cancels"))
+            ))
             .when_some(toasts, |b, el| b.child(el));
         let body = if let Some(rail) = rail {
             let row = div().flex().flex_row().flex_1().min_h_0().w_full();

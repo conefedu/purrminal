@@ -677,6 +677,10 @@ impl TerminalView {
     /// Current working directory of a local shell (session restore).
     pub fn cwd(&self) -> Option<String> { self.session.cwd() }
 
+    pub(crate) fn named_cwd(&self) -> Option<String> {
+        (!self.exited).then(|| self.session.named_cwd()).flatten()
+    }
+
     /// "3 / 17" while a match is current; `None` otherwise.
     pub fn find_count(&self) -> Option<String> {
         self.find_result.hit()?;

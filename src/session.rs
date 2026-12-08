@@ -288,6 +288,42 @@ pub struct Session {
     size: Arc<Mutex<GridSize>>,
     /// Local child process id, for session restore (working directory).
     child_pid: Option<u32>,
+    /// Pins the original task for explicit template capture even if its
+    /// leader exits and a descendant keeps the slave open past PID reuse.
+    #[cfg(target_os = "linux")]
+    child_proc: Option<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+fn pin_child_proc(pid: u32) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(format!("/proc/{pid}")).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_child_cwd(proc_dir: &std::fs::File) -> Option<String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+    // Resolve cwd exactly once through the original task's proc inode.
+    // After exit, procfs fails rather than following a recycled numeric PID.
+    let fd = unsafe {
+        libc::openat(proc_dir.as_raw_fd(), c"cwd".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if fd < 0 { return None; }
+    let cwd = unsafe { std::fs::File::from_raw_fd(fd) };
+    let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    if !path.is_absolute() { return None; }
+    let path = path.into_os_string().into_string().ok()?;
+    if path.ends_with(" (deleted)") {
+        // procfs uses this display suffix for an unlinked directory. Keep a
+        // real literal name ending in that text only if it is our directory.
+        let own = cwd.metadata().ok()?;
+        let named = std::fs::metadata(&path).ok()?;
+        if (own.dev(), own.ino()) != (named.dev(), named.ino()) { return None; }
+    }
+    Some(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -458,7 +494,156 @@ fn local_command(spec: &LaunchSpec) -> CommandBuilder {
     cmd
 }
 
+/// Directory pinned for an explicitly opened local layout. Ordinary startup
+/// keeps portable-pty's historical home fallback; templates must never use it.
+#[cfg(target_os = "linux")]
+pub(crate) struct StrictCwd {
+    dir: std::fs::File,
+    path: std::ffi::CString,
+    identity: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+impl StrictCwd {
+    pub(crate) fn open(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
+
+        anyhow::ensure!(path.is_absolute(), "layout directory is not absolute");
+        let mut dir = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path).context("open layout directory")?;
+        if dir.as_raw_fd() < 3 {
+            // std::process installs the slave on 0, 1 and 2 before pre_exec.
+            let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+            if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+            dir = unsafe { std::fs::File::from_raw_fd(fd) };
+        }
+        let stat = dir.metadata()?;
+        let cwd = Self {
+            dir, path: std::ffi::CString::new(path.as_os_str().as_bytes())?,
+            identity: (stat.dev(), stat.ino()),
+        };
+        if unsafe { libc::faccessat(cwd.dir.as_raw_fd(), c".".as_ptr(), libc::X_OK, 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Self::check_literal(&cwd.path, cwd.identity)?;
+        Ok(cwd)
+    }
+
+    // May run in the post-fork child; no allocation or locks.
+    fn check_literal(path: &std::ffi::CStr, identity: (u64, u64)) -> std::io::Result<()> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::stat(path.as_ptr(), st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let st = unsafe { st.assume_init() };
+        if (st.st_dev as u64, st.st_ino as u64) != identity {
+            return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
+    /// Mirror portable-pty's absolute, ./relative and PATH search rules. Use
+    /// the directory handle for relative checks, not the application's cwd.
+    /// Return a path with a slash so exec never performs a second PATH search.
+    fn executable(&self, spec: &LaunchSpec, builder: &CommandBuilder) -> anyhow::Result<std::path::PathBuf> {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        use std::path::{Component, Path};
+
+        anyhow::ensure!(!spec.program.is_empty() && !spec.program.contains('\0')
+            && spec.args.iter().all(|s| !s.contains('\0'))
+            && spec.env.iter().all(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0')),
+            "invalid local launch options");
+        let valid = |p: &Path| {
+            let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false; };
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            let fd = self.dir.as_raw_fd();
+            unsafe {
+                libc::fstatat(fd, path.as_ptr(), st.as_mut_ptr(), 0) == 0
+                    && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && libc::faccessat(fd, path.as_ptr(), libc::X_OK, 0) == 0
+            }
+        };
+        let exe = Path::new(&spec.program);
+        if exe.is_absolute() || matches!(exe.components().next(), Some(Component::CurDir | Component::ParentDir)) {
+            anyhow::ensure!(valid(exe), "layout executable is unavailable");
+            return Ok(exe.to_owned());
+        }
+        if let Some(path) = builder.get_env("PATH") {
+            for entry in std::env::split_paths(path) {
+                let candidate = entry.join(exe);
+                if valid(&candidate) {
+                    return Ok(if candidate.is_absolute() { candidate } else { Path::new(".").join(candidate) });
+                }
+            }
+        }
+        anyhow::bail!("layout executable is unavailable")
+    }
+
+    /// Preflight every leaf before staging the first session.
+    pub(crate) fn check_command(&self, spec: &LaunchSpec) -> anyhow::Result<()> {
+        Self::check_literal(&self.path, self.identity)?;
+        self.executable(spec, &local_command(spec)).map(drop)
+    }
+
+    fn spawn(&self, spec: &LaunchSpec, master: &dyn MasterPty)
+        -> anyhow::Result<Box<dyn portable_pty::Child + Send + Sync>>
+    {
+        use std::io;
+        use std::os::{fd::{AsRawFd, FromRawFd}, unix::process::CommandExt};
+
+        let builder = local_command(spec);
+        let mut cmd = std::process::Command::new(self.executable(spec, &builder)?);
+        cmd.arg0(&spec.program).args(&spec.args);
+        // Keep ambient OS-string environment entries (including non-UTF-8
+        // ones), the same configured terminal overrides and the vault scrub.
+        if let Some(shell) = builder.get_env("SHELL") { cmd.env("SHELL", shell); }
+        cmd.envs(builder.iter_extra_env_as_str()).env_remove(APP_VAULT_PASSPHRASE_ENV);
+
+        let master = master.as_raw_fd().context("layout PTY has no master fd")?;
+        // Open this master's actual slave, not a tty pathname that could
+        // point elsewhere in a different mount namespace.
+        let fd = unsafe { libc::ioctl(master, libc::TIOCGPTPEER as _, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(io::Error::last_os_error().into()); }
+        let slave = unsafe { std::fs::File::from_raw_fd(fd) };
+        cmd.stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave);
+        let (cwd_fd, literal, identity) = (self.dir.as_raw_fd(), self.path.clone(), self.identity);
+        // The handle remains alive across synchronous spawn. Only libc calls,
+        // fixed-size locals and errno errors are used after fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(cwd_fd) != 0 { return Err(io::Error::last_os_error()); }
+                Self::check_literal(&literal, identity)?;
+                for signo in [libc::SIGCHLD, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM] {
+                    if libc::signal(signo, libc::SIG_DFL) == libc::SIG_ERR { return Err(io::Error::last_os_error()); }
+                }
+                let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                if libc::sigemptyset(mask.as_mut_ptr()) != 0
+                    || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) != 0
+                    || libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Keep Rust's private exec-error pipe open until exec
+                // succeeds: a failing exec must not look like a live PTY.
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(Box::new(cmd.spawn()?))
+    }
+}
+
 impl Session {
+    pub(crate) fn named_cwd(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        { self.child_proc.as_ref().and_then(pinned_child_cwd) }
+        #[cfg(not(target_os = "linux"))]
+        { None }
+    }
+
     /// Working directory of the local child (its shell), if known.
     pub fn cwd(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
@@ -475,6 +660,16 @@ impl Session {
 
     #[cfg(target_os = "linux")]
     pub fn spawn(spec: &LaunchSpec, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
+        Self::spawn_linux(spec, None, size, options)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_strict(spec: &LaunchSpec, cwd: &StrictCwd, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
+        Self::spawn_linux(spec, Some(cwd), size, options)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_linux(spec: &LaunchSpec, cwd: Option<&StrictCwd>, size: GridSize, options: TermConfig) -> anyhow::Result<Self> {
         use std::sync::mpsc;
         use crate::linux_pty_driver::{Driver, Exit};
         use crate::pty_admission;
@@ -524,9 +719,14 @@ impl Session {
             if let Ok(child) = child_start.recv() { reap_local_child(child, stop_rx); }
         }).context("start local PTY child owner")?;
 
-        let cmd = local_command(spec);
-        let child = pty.slave.spawn_command(cmd).with_context(|| format!("spawn {}", spec.program))?;
+        let child = match cwd {
+            Some(cwd) => cwd.spawn(spec, pty.master.as_ref()).context("start local layout pane")?,
+            None => pty.slave.spawn_command(local_command(spec)).with_context(|| format!("spawn {}", spec.program))?,
+        };
         let child_pid = child.process_id();
+        // The reaper does not yet own the child, so this lookup is tied to
+        // its original PID. Never fall back to a bare PID for named layouts.
+        let child_proc = child_pid.and_then(pin_child_proc);
         // The child worker has no operation before this receive that can
         // fail. Releasing owner cancels it if I/O startup fails during handoff.
         start_child.send(child).map_err(|_| anyhow::anyhow!("local PTY child owner exited during launch"))?;
@@ -541,6 +741,7 @@ impl Session {
             owner: Owner::LinuxChild(owner),
             size: Arc::new(Mutex::new(size)),
             child_pid,
+            child_proc,
         })
     }
 
@@ -660,7 +861,10 @@ impl Session {
                 }
             }
         });
-        Session { term, events: rx, writer, resizer, owner: Owner::Remote, size: shared_size, child_pid: None }
+        Session {
+            term, events: rx, writer, resizer, owner: Owner::Remote, size: shared_size, child_pid: None,
+            #[cfg(target_os = "linux")] child_proc: None,
+        }
     }
 
     pub(crate) fn max_input_bytes(&self) -> Option<usize> {
@@ -1070,6 +1274,100 @@ mod tests {
             Some("keep")
         );
         assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("purrminal"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_cwd_tracks_original_child_not_deleted_path_or_pid_after_reap() {
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("literal (deleted)");
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = Command::new("/bin/cat").current_dir(&dir)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let task = pin_child_proc(child.id()).unwrap();
+        assert_eq!(pinned_child_cwd(&task).as_deref(), dir.to_str());
+        let live = tmp.path().join("renamed");
+        std::fs::rename(&dir, &live).unwrap();
+        assert_eq!(pinned_child_cwd(&task).as_deref(), live.to_str());
+        std::fs::remove_dir(&live).unwrap();
+        std::fs::create_dir(tmp.path().join("renamed (deleted)")).unwrap();
+        assert_eq!(pinned_child_cwd(&task), None);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(pinned_child_cwd(&task), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_local_spawn_uses_pinned_cwd_pty_literal_args_and_scrubbed_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work & 中文 ");
+        let bin = dir.join("tools");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("print-proof");
+        std::fs::write(&exe, r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+test -t 2
+: <> /dev/tty
+test "${PURRMINAL_VAULT_PASSPHRASE+x}" != x
+printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cwd = StrictCwd::open(&dir).unwrap();
+        let spec = LaunchSpec {
+            program: "print-proof".into(), args: vec!["literal ; & $HOME".into()],
+            cwd: Some(tmp.path().display().to_string()), // different startup dir in profile
+            env: BTreeMap::from([("PATH".into(), "absent:tools".into()), (APP_VAULT_PASSPHRASE_ENV.into(), "fixture".into())]),
+        };
+        cwd.check_command(&spec).unwrap();
+        let s = Session::spawn_strict(&spec, &cwd, GridSize { cols: 80, rows: 12 }, test_options(100)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(SessionEvent::Exited) = s.events.recv_timeout(Duration::from_millis(50)) { break; }
+        }
+        let proof = std::fs::read_to_string(dir.join("proof")).unwrap();
+        let fields: Vec<_> = proof.lines().collect();
+        assert_eq!(fields[0], dir.to_str().unwrap());
+        assert!(fields[1].ends_with("tools/print-proof"));
+        assert_eq!(&fields[2..], ["literal ; & $HOME", "purrminal"]);
+        assert!(!tmp.path().join("proof").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_local_spawn_refuses_substituted_removed_cwd_and_failed_exec() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let requested = tmp.path().join("original");
+        let old = tmp.path().join("retained");
+        std::fs::create_dir(&requested).unwrap();
+        let cwd = StrictCwd::open(&requested).unwrap();
+        let mut spec = LaunchSpec {
+            program: "/bin/sh".into(), args: vec!["-c".into(), "echo wrong > marker".into()],
+            cwd: None, env: BTreeMap::from([("HOME".into(), tmp.path().display().to_string())]),
+        };
+        let spawn = |spec: &LaunchSpec| Session::spawn_strict(spec, &cwd, GridSize { cols: 80, rows: 12 }, test_options(100));
+        cwd.check_command(&spec).unwrap();
+        std::fs::rename(&requested, &old).unwrap();
+        assert!(StrictCwd::open(&requested).is_err());
+        assert!(cwd.check_command(&spec).is_err());
+        assert!(spawn(&spec).is_err());
+        std::fs::create_dir(&requested).unwrap();
+        assert!(cwd.check_command(&spec).is_err());
+        assert!(spawn(&spec).is_err());
+        assert!([requested.as_path(), old.as_path(), tmp.path()].iter().all(|p| !p.join("marker").exists()));
+        std::fs::remove_dir(&requested).unwrap();
+        std::fs::rename(&old, &requested).unwrap();
+        let exe = requested.join("unstartable");
+        std::fs::write(&exe, b"#!/purrminal-test/nonexistent-interpreter\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        spec.program = "./unstartable".into();
+        cwd.check_command(&spec).unwrap();
+        assert!(spawn(&spec).is_err(), "exec failure must reach the caller");
     }
 
     #[cfg(unix)]
@@ -1510,6 +1808,7 @@ mod input_provenance_tests {
             term, events, writer: Arc::new(Mutex::new(writer)),
             resizer: Arc::new(Mutex::new(Some(Resizer::Remote(control)))), owner: Owner::Remote,
             size: Arc::new(Mutex::new(size)), child_pid: None,
+            #[cfg(target_os = "linux")] child_proc: None,
         }, trace)
     }
 

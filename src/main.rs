@@ -23,6 +23,7 @@ mod profile_picker;
 mod profile_preview_model;
 mod recent;
 mod session_restore;
+mod named_layout;
 mod state_file;
 mod smooth_scroll;
 #[cfg(target_os = "linux")]

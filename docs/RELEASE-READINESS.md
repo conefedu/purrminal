@@ -35,6 +35,8 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 - **文件管理器「在此打开终端」（未实现）。** Tabby 支持在 Windows 资源管理器的文件夹与背景菜单中选择目录，并将请求交给已有实例。发布前需验证路径按原样传给本地外壳（含空格、中文、`&` 与盘符根目录），并确认额外启动和关闭不影响原有布局。预览压缩包不等于安装或卸载验收。[Tabby 桌面集成入口](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-electron/src/services/shellIntegration.service.ts#L19-L34)
 - **命名分屏模板（仅离线预览，尚不能导入或打开）。** Tabby 可以把当前分屏保存成可重开的配置。Purrminal 的 YAML 预览单列跳过的布局、原因和原默认项，既不连接也不打开窗格；命令行转换不会复制内嵌配置。如果跳过了 Tabby 默认的分屏，转换后的默认项指向新生成的普通本地外壳，不会改用另一套已保存的命令。现有 `profile.*` 快捷键仍未启用，不会重绑到回退外壳。自动会话恢复不能代替命名模板。后续须验收嵌套方向、比例、各窗格的工作目录、自定义名称及独立显隐、内嵌配置的显式确认，以及任一窗格无法打开时不发布部分布局。[Tabby 分屏配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/profiles.ts#L17-L56) · [Tabby 窗格标题](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/tabRecovery.service.ts#L33-L65)
 
+- **Purrminal 本地命名分屏（Linux，独立于 Tabby 导入）。** 命令面板可以保存已命名的本地分屏，或显式重开已有布局，保留窗格顺序、比例、当前目录和焦点。只记录对本地启动设置的校验值，不保存命令参数、环境变量或滚动记录。源配置缺失、启动选项改变或目录不可用时拒绝重开，不换用其他命令或默认外壳。自动会话恢复不隐式打开这种模板。与 Tabby 的配置快照行为仍有差异；Tabby 模板导入、远程窗格模板、每窗格自定义标题和其他平台另行验收。
+
 ## 允许进入正式发布的条件
 
 - 声称支持的每个系统和架构均有对应构建、安装与原生验收记录；Windows 单列 ConPTY 双向输入输出和 resize，macOS 单列原生窗口与 IME，Linux X11 和 Wayland 分开。

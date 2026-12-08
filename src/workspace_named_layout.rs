@@ -1,0 +1,480 @@
+//! Explicit local named layouts, separate from startup recovery. A template
+//! stores the pane tree and directories, but not executable options or secrets.
+use super::*;
+use crate::named_layout::{self as saved, Node, Record};
+use purrminal_config::{LocalOptions, ProfileKind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+const NEEDS_TAB: &str = "This layout needs a named tab with two or more local panes";
+const PROFILE_CHANGED: &str = "A local profile is missing or changed. No panes were opened.";
+const CWD_MISSING: &str = "A saved working directory is unavailable. No panes were opened.";
+const EXECUTABLE: &str = "Choose a local profile with an absolute executable path.";
+const LAYOUT_CHANGED: &str = "The saved layout changed. Reopen the command palette.";
+const STORE_UNAVAILABLE: &str = "The split layout store is unavailable.";
+const BUSY: &str = "A split layout operation is already running.";
+const OPEN_FAILED: &str = "Split layout could not be opened";
+const WORKSPACE_CHANGED: &str = "The layout was not opened because the workspace changed.";
+
+pub(super) struct LaunchTicket(Arc<AtomicBool>);
+
+impl LaunchTicket {
+    pub(super) fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for LaunchTicket {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn effective_options(profile: &Profile) -> Result<LocalOptions, &'static str> {
+    let ProfileKind::Local(options) = &profile.kind else { return Err(PROFILE_CHANGED); };
+    let mut options = options.clone();
+    // The template uses the live CWD recorded on the leaf, not the profile's
+    // initial CWD. Resolve the implicit shell before making the witness.
+    options.cwd = None;
+    if options.command.trim().is_empty() {
+        options.command = crate::local_shell::default_shell();
+    }
+    if !Path::new(&options.command).is_absolute() || options.command.contains('\0')
+        || options.args.iter().any(|arg| arg.contains('\0'))
+        || options.env.iter().any(|(k, val)| k.is_empty() || k.contains(['=', '\0']) || val.contains('\0'))
+    {
+        return Err(EXECUTABLE);
+    }
+    Ok(options)
+}
+
+fn verified_profile(config: &Config, id: Option<&str>, witness: Option<&str>) -> Result<Profile, &'static str> {
+    let profile = match id {
+        Some(id) => config.profile(id).cloned().ok_or(PROFILE_CHANGED)?,
+        None => config.builtin_local_profile(),
+    };
+    let options = effective_options(&profile).map_err(|_| PROFILE_CHANGED)?;
+    if witness != Some(saved::fingerprint(&options).as_str()) {
+        return Err(PROFILE_CHANGED);
+    }
+    Ok(profile)
+}
+
+fn leaves(node: &Node, mut visit: impl FnMut(Option<&str>, Option<&str>, &str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    fn walk(node: &Node, visit: &mut impl FnMut(Option<&str>, Option<&str>, &str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        match node {
+            Node::Leaf { profile, fingerprint, cwd } => visit(profile.as_deref(), fingerprint.as_deref(), cwd),
+            Node::Split { first, second, .. } => { walk(first, visit)?; walk(second, visit) }
+        }
+    }
+    walk(node, &mut visit)
+}
+
+fn read_disk_config(path: &Path) -> Result<(Config, bool), &'static str> {
+    use std::io::Read;
+    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let config = match options.open(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(|_| STORE_UNAVAILABLE)?;
+            if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES { return Err(STORE_UNAVAILABLE); }
+            let mut text = String::new();
+            file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text).map_err(|_| STORE_UNAVAILABLE)?;
+            if text.len() as u64 > MAX_CONFIG_BYTES { return Err(STORE_UNAVAILABLE); }
+            let table: toml::Table = text.parse().map_err(|_| STORE_UNAVAILABLE)?;
+            (Config::from_toml_str(&text).map_err(|_| STORE_UNAVAILABLE)?, table.contains_key("profiles"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), false),
+        Err(_) => return Err(STORE_UNAVAILABLE),
+    };
+    Ok(config)
+}
+
+fn verify_disk(path: &Path, record: &Record) -> Result<(), &'static str> {
+    let (config, declared_profiles) = read_disk_config(path)?;
+    leaves(&record.root, |id, witness, _| {
+        if id.is_some() && !declared_profiles { return Err(PROFILE_CHANGED); }
+        verified_profile(&config, id, witness).map(drop)
+    })
+}
+
+/// First run synthesizes a normal default profile when no profiles are
+/// declared. Capture it as a builtin, never let it satisfy a later deletion
+/// of a literal configured ID while opening an existing template.
+fn normalize_implicit_default(path: &Path, record: &mut Record) -> Result<(), &'static str> {
+    fn visit(node: &mut Node, config: &Config) -> Result<(), &'static str> {
+        match node {
+            Node::Leaf { profile, fingerprint, .. } if profile.as_deref() == Some("local:default") => {
+                verified_profile(config, None, fingerprint.as_deref())?;
+                *profile = None;
+                Ok(())
+            }
+            Node::Leaf { .. } => Ok(()),
+            Node::Split { first, second, .. } => { visit(first, config)?; visit(second, config) }
+        }
+    }
+    let (config, declared_profiles) = read_disk_config(path)?;
+    if !declared_profiles {
+        visit(&mut record.root, &config)?;
+    }
+    Ok(())
+}
+
+impl Workspace {
+    fn named_layout_config_path(&self) -> Option<&Path> {
+        if !cfg!(target_os = "linux") || self.flavor != Flavor::Normal {
+            return None;
+        }
+        match &self.config_file {
+            ConfigFile::Writable { path, .. } => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn named_layouts_available(&self) -> bool {
+        self.named_layout_config_path().is_some()
+    }
+
+    pub(super) fn seed_named_layout_catalog(&mut self) {
+        drop(self.named_layout_pending.take());
+        self.named_layouts = self.named_layout_cache.clone();
+    }
+
+    /// One read at a time, off the UI thread. Existing rows in an already
+    /// visible palette keep their original launch identity; only new names
+    /// are appended. Exact content is checked again at deliberate open.
+    pub(super) fn refresh_named_layouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
+        if self.named_layout_catalog_busy { return; }
+        self.named_layout_catalog_busy = true;
+        let read = cx.background_executor().spawn(async move { saved::load(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let _ = this.update_in(cx, |ws, _, cx| {
+                ws.named_layout_catalog_busy = false;
+                let Ok(catalog) = result else {
+                    ws.named_layout_cache.clear();
+                    return;
+                };
+                ws.named_layout_cache = catalog;
+                if !ws.ix.palette_open() { return; }
+                let before = ws.named_layouts.len();
+                for record in &ws.named_layout_cache {
+                    if !ws.named_layouts.iter().any(|old| old.name == record.name) {
+                        ws.named_layouts.push(record.clone());
+                    }
+                }
+                if ws.named_layouts.len() != before {
+                    ws.replace_named_palette_catalog(cx);
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn named_layout_rows(&self) -> Vec<String> {
+        self.named_layouts.iter().map(|record| record.name.clone()).collect()
+    }
+
+    pub(super) fn can_save_named_layout(&self) -> bool {
+        self.named_layouts_available()
+            && self.tabs.active().is_some_and(|tab| {
+                tab.name.is_some() && matches!(tab.panes, PaneTree::Split { .. })
+                    && tab.panes.leaves().iter().all(|id| {
+                        self.ix.pane_profiles.get(id).is_some_and(|p| matches!(p.kind, ProfileKind::Local(_)))
+                    })
+            })
+    }
+
+    fn capture_named_node(&self, tree: &PaneTree, depth: usize, count: &mut usize, cx: &App) -> Result<Node, &'static str> {
+        if depth > 8 || *count >= 16 {
+            return Err(NEEDS_TAB);
+        }
+        match tree {
+            PaneTree::Leaf(id) => {
+                *count += 1;
+                let profile = self.ix.pane_profiles.get(id).ok_or(NEEDS_TAB)?;
+                if !matches!(profile.kind, ProfileKind::Local(_)) {
+                    return Err(NEEDS_TAB);
+                }
+                let options = effective_options(profile)?;
+                let witness = saved::fingerprint(&options);
+                let profile = (!profile.is_builtin_local()).then_some(profile.id.as_str());
+                verified_profile(&self.config, profile, Some(&witness))?;
+                // Never substitute the profile's configured starting directory
+                // or HOME for the current directory of a missing/exited pane.
+                let view = self.terminals.get(id).ok_or(CWD_MISSING)?.read(cx);
+                let cwd = view.named_cwd().ok_or(CWD_MISSING)?;
+                if !Path::new(&cwd).is_absolute() {
+                    return Err(CWD_MISSING);
+                }
+                Ok(Node::Leaf { profile: profile.map(str::to_owned), fingerprint: Some(witness), cwd })
+            }
+            PaneTree::Split { axis, ratio, first, second, .. } => Ok(Node::Split {
+                vertical: *axis == Axis::Vertical,
+                ratio: *ratio,
+                first: Box::new(self.capture_named_node(first, depth + 1, count, cx)?),
+                second: Box::new(self.capture_named_node(second, depth + 1, count, cx)?),
+            }),
+        }
+    }
+
+    fn named_warning(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.toast(self.tr(key).to_string(), None, ToastTone::Warning, cx);
+    }
+
+    pub(super) fn save_named_layout(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
+        if self.named_layout_busy {
+            self.named_warning(BUSY, cx);
+            return;
+        }
+        let record = (|| {
+            let tab = self.tabs.active().filter(|tab| {
+                tab.name.as_deref() == Some(name) && matches!(tab.panes, PaneTree::Split { .. })
+            }).ok_or(NEEDS_TAB)?;
+            let root = self.capture_named_node(&tab.panes, 0, &mut 0, cx)?;
+            let focus = tab.panes.leaves().iter().position(|id| *id == tab.focused).ok_or(NEEDS_TAB)?;
+            let record = Record { name: name.to_owned(), root, focus };
+            record.validate().map_err(|_| "Give the split layout a valid name and keep it within 16 panes and 8 levels.")?;
+            Ok(record)
+        })();
+        let mut record = match record {
+            Ok(record) => record,
+            Err(error) => { self.named_warning(error, cx); return; }
+        };
+        let loaded_config_text = match &self.config_file {
+            ConfigFile::Writable { snapshot, .. } => snapshot.borrow().as_ref().map(|s| s.as_str().to_owned()),
+            _ => return,
+        };
+        self.named_layout_busy = true;
+        let save = cx.background_executor().spawn(async move {
+            let loaded_implicit_default = loaded_config_text.as_deref().is_none_or(|text| {
+                text.parse::<toml::Table>().is_ok_and(|table| !table.contains_key("profiles"))
+            });
+            if loaded_implicit_default {
+                normalize_implicit_default(&path, &mut record)?;
+            }
+            verify_disk(&path, &record)?;
+            leaves(&record.root, |_, _, cwd| {
+                Path::new(cwd).is_dir().then_some(()).ok_or(CWD_MISSING)
+            })?;
+            saved::save_new(&path, &record).map_err(|e| match e {
+                saved::Error::Exists => "A layout with this name already exists",
+                _ => "Split layout could not be saved",
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = save.await;
+            let _ = this.update_in(cx, |ws, _window, cx| {
+                ws.named_layout_busy = false;
+                match result {
+                    Ok(()) => ws.toast(ws.tr("Split layout saved").to_string(), None, ToastTone::Accent, cx),
+                    Err(error) => ws.named_warning(error, cx),
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn open_named_layout(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (name, window, cx);
+        #[cfg(target_os = "linux")]
+        {
+            let Some(path) = self.named_layout_config_path().map(Path::to_owned) else { return; };
+            if self.named_layout_busy {
+                self.named_warning(BUSY, cx);
+                return;
+            }
+            let Some(record) = self.named_layouts.iter().find(|record| record.name == name).cloned() else {
+                self.named_warning(LAYOUT_CHANGED, cx);
+                return;
+            };
+            let Some(tab) = self.tabs.active() else { return; };
+            let source = (tab.id, tab.focused, self.config_generation);
+            let config = self.config.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.named_layout_pending = Some(LaunchTicket(cancelled.clone()));
+            self.named_layout_busy = true;
+            // Stay out of the old terminal's focus / IME context while no
+            // validated destination exists for this launch.
+            window.focus(&self.workspace_focus);
+            cx.notify();
+            let stage = cx.background_executor().spawn(async move {
+                stage_local(path, record, &config, &cancelled)
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let outcome = stage.await;
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    ws.named_layout_busy = false;
+                    let pending = ws.named_layout_pending.take();
+                    if pending.is_none() { return; }
+                    let parked = ws.workspace_focus.is_focused(window);
+                    let current = pending.as_ref().is_some_and(|ticket| !ticket.0.load(Ordering::Acquire))
+                        && ws.named_launch_still_current(source, window);
+                    drop(pending);
+                    match outcome {
+                        Ok((record, staged)) if current => {
+                            ws.publish_named_layout(record, staged, window, cx);
+                        }
+                        other => {
+                            if parked { ws.focus_active(window, cx); }
+                            ws.named_warning(other.err().unwrap_or(WORKSPACE_CHANGED), cx);
+                        }
+                    }
+                });
+            }).detach();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn named_launch_still_current(&self, (tab, pane, generation): (u64, u64, u64), window: &Window) -> bool {
+        window.is_window_active()
+            && self.config_generation == generation
+            && self.tabs.active().is_some_and(|current| current.id == tab && current.focused == pane)
+            && self.terminals.contains_key(&pane)
+            && self.workspace_focus.is_focused(window)
+            && !self.ix.palette_open()
+            && !self.ix.menu_open()
+            && self.ix.rename.is_none()
+            && self.profile_picker.is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_named_layout(&mut self, record: Record, staged: Vec<(Profile, crate::session::Session)>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<_> = (0..staged.len()).map(|_| workspace_windows::alloc_id()).collect();
+        let Some(&focused) = ids.get(record.focus) else { return };
+        let mut leaf_ids = ids.iter().copied();
+        let Some((panes, id)) = materialize(&record.root, &mut leaf_ids) else { return };
+        if leaf_ids.next().is_some() {
+            return;
+        }
+
+        // No GPUI pane or recent entry is published while staging. In this
+        // single foreground update, remember the pristine profiles without
+        // writing per-pane recents or checkpointing a half-installed tree.
+        let old_restoring = std::mem::replace(&mut self.ix.restoring, true);
+        for (id, (profile, session)) in ids.into_iter().zip(staged) {
+            self.install_session(id, session, &profile, None, window, cx);
+        }
+        self.tabs.open(Tab { id, panes, focused, maximized: false, name: Some(record.name), named_template: true });
+        self.ix.restoring = old_restoring;
+        self.workspace_launch_failed = false;
+        self.schedule_session_save(cx);
+        self.focus_active(window, cx);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn materialize(node: &Node, ids: &mut impl Iterator<Item = u64>) -> Option<(PaneTree, u64)> {
+    match node {
+        Node::Leaf { .. } => ids.next().map(|id| (PaneTree::Leaf(id), id)),
+        Node::Split { vertical, ratio, first, second } => {
+            let (first, left) = materialize(first, ids)?;
+            let (second, right) = materialize(second, ids)?;
+            let axis = if *vertical { Axis::Vertical } else { Axis::Horizontal };
+            Some((PaneTree::Split { id: right, axis, ratio: *ratio, first: Box::new(first), second: Box::new(second) }, left))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &AtomicBool)
+    -> Result<(Record, Vec<(Profile, crate::session::Session)>), &'static str>
+{
+    use crate::session::{GridSize, LaunchSpec, Session, StrictCwd};
+    fn verify_record(path: &Path, record: &Record) -> Result<(), &'static str> {
+        let stored = saved::load(path).map_err(|_| STORE_UNAVAILABLE)?;
+        if stored.iter().any(|candidate| candidate == record) { Ok(()) } else { Err(LAYOUT_CHANGED) }
+    }
+
+    record.validate().map_err(|_| LAYOUT_CHANGED)?;
+    if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED); }
+    verify_record(&path, &record)?;
+    verify_disk(&path, &record)?;
+    let mut planned = Vec::new();
+    // Validate every option and acquire every CWD descriptor before any
+    // launch. Neither a missing profile nor an invalid CWD can open a pane.
+    leaves(&record.root, |id, witness, cwd| {
+        let profile = verified_profile(config, id, witness)?;
+        let options = effective_options(&profile)?;
+        if !Path::new(&options.command).is_file() {
+            return Err(EXECUTABLE);
+        }
+        let dir = StrictCwd::open(Path::new(cwd)).map_err(|_| CWD_MISSING)?;
+        let spec = LaunchSpec { program: options.command, args: options.args, cwd: Some(cwd.into()), env: options.env };
+        dir.check_command(&spec).map_err(|_| EXECUTABLE)?;
+        planned.push((profile, spec, dir));
+        Ok(())
+    })?;
+    let mut options = alacritty_terminal::term::Config {
+        scrolling_history: config.terminal.effective_scrollback_lines() as usize,
+        ..Default::default()
+    };
+    options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(config);
+    let mut staged = Vec::with_capacity(planned.len());
+    for (profile, spec, dir) in planned {
+        if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED); }
+        let session = Session::spawn_strict(&spec, &dir, GridSize { cols: 80, rows: 24 }, options.clone())
+            .map_err(|_| OPEN_FAILED)?;
+        staged.push((profile, session));
+    }
+    // No new profile or record is adopted if disk state changed while
+    // staging. Dropping uncommitted Linux Sessions cancels and reaps them.
+    verify_record(&path, &record)?;
+    verify_disk(&path, &record)?;
+    Ok((record, staged))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn plan_refuses_same_id_command_change_or_deletion_without_substitution() {
+        let mut cfg = Config::default();
+        let actual = |marker: &str| Profile::new("saved", "Same name", ProfileKind::Local(LocalOptions {
+            command: "/bin/sh".into(), args: vec![marker.into()], cwd: Some("/start".into()),
+            ..Default::default()
+        }));
+        let witness = saved::fingerprint(&effective_options(&actual("A")).unwrap());
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
+        cfg.profiles.push(actual("B"));
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
+        cfg.profiles.pop();
+        cfg.profiles.push(actual("A"));
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)).unwrap(), actual("A"));
+        cfg.profiles.push(actual("A"));
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
+        assert_eq!(verified_profile(&cfg, None, Some(&witness)), Err(PROFILE_CHANGED));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_synthesized_default_cannot_satisfy_a_deleted_literal_reference() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("config.toml");
+        let config = Config::default();
+        let options = effective_options(config.profile("local:default").unwrap()).unwrap();
+        let leaf = Node::Leaf {
+            profile: Some("local:default".into()), fingerprint: Some(saved::fingerprint(&options)),
+            cwd: scratch.path().to_str().unwrap().to_owned(),
+        };
+        let mut record = Record { name: "Layout".into(), focus: 0, root: Node::Split {
+            vertical: false, ratio: 0.5, first: Box::new(leaf.clone()), second: Box::new(leaf),
+        } };
+        config.save(&path).unwrap();
+        assert_eq!(verify_disk(&path, &record), Ok(()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(verify_disk(&path, &record), Err(PROFILE_CHANGED));
+        normalize_implicit_default(&path, &mut record).unwrap();
+        leaves(&record.root, |id, _, _| { assert!(id.is_none()); Ok(()) }).unwrap();
+        assert_eq!(verify_disk(&path, &record), Ok(()));
+        assert!(!path.exists());
+    }
+}
