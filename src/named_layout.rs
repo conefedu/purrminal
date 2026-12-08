@@ -444,6 +444,39 @@ mod tests {
     }
 
     #[test]
+    fn maximum_pane_count_round_trips_and_overflow_leaves_catalog_unchanged() {
+        fn balanced_tree(path: &Path, count: usize) -> Node {
+            if count == 1 {
+                return leaf(path);
+            }
+            let first = count / 2;
+            Node::Split {
+                vertical: count % 2 == 0,
+                ratio: 0.5,
+                first: Box::new(balanced_tree(path, first)),
+                second: Box::new(balanced_tree(path, count - first)),
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let at_limit = Record {
+            name: "Maximum panes".into(),
+            root: balanced_tree(tmp.path(), MAX_PANES),
+            focus: MAX_PANES - 1,
+        };
+        save_new(&config, &at_limit).unwrap();
+
+        let overflow = Record {
+            name: "One pane too many".into(),
+            root: balanced_tree(tmp.path(), MAX_PANES + 1),
+            focus: MAX_PANES,
+        };
+        assert_eq!(save_new(&config, &overflow), Err(Error::Invalid));
+        assert_eq!(load(&config).unwrap(), [at_limit]);
+    }
+
+    #[test]
     fn writers_are_exclusive_and_duplicate_names_do_not_clobber() {
         use std::sync::{Arc, Barrier};
         let tmp = tempfile::tempdir().unwrap();

@@ -3,7 +3,12 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemes");
+    // Cargo may reuse this executable across temporary paths to the checkout.
+    let manifest = env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory");
+    let dir = Path::new(&manifest)
+        .join("schemes")
+        .canonicalize()
+        .expect("schemes directory");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut names: Vec<String> = fs::read_dir(&dir)
         .expect("schemes dir")
