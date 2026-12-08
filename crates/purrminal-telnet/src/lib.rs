@@ -1,6 +1,6 @@
 //! Telnet client sessions (RFC 854) for purrminal.
 //!
-//! Negotiation: we offer/accept NAWS (window size, RFC 1073) and
+//! Negotiation: we accept requests for NAWS (window size, RFC 1073) and
 //! TERMINAL-TYPE (RFC 1091), accept the server's ECHO and SUPPRESS-GO-AHEAD,
 //! and refuse everything else. `IAC` bytes in data are escaped/unescaped.
 //! Input mode `local-echo` echoes typed bytes locally until the server says
@@ -76,8 +76,9 @@ struct Shared {
     // Serialize whole application and negotiation frames, not shutdown.
     wire_writer: Mutex<()>,
     closing: AtomicBool,
-    size: Mutex<(u16, u16)>,
-    naws_on: AtomicBool,
+    // Negotiation and size updates share one ordering: no size frame may
+    // precede WILL, follow WONT, or overtake a later resize.
+    window: Mutex<WindowSize>,
     // Single writer (the negotiation reader). Odd revisions mean WILL ECHO.
     echo_revision: AtomicU64,
     local_echo: bool,
@@ -89,6 +90,11 @@ struct Shared {
     /// reader reaches EOF even while writers are still alive.
     echo: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     state: SessionState,
+}
+
+struct WindowSize {
+    size: (u16, u16),
+    enabled: bool,
 }
 
 impl Shared {
@@ -121,7 +127,7 @@ impl Shared {
     fn notify_draft(&self) {
         if let Some(notify) = self.draft_notify.get() { notify(); }
     }
-    fn set_remote_echo(&self, on: bool) {
+    fn set_remote_echo(&self, on: bool) -> bool {
         let previous = self.echo_revision.load(Ordering::SeqCst);
         if (previous & 1 != 0) != on {
             // Do not wait for an editor that may be in a blocking socket write.
@@ -129,7 +135,9 @@ impl Shared {
             // server completes a WILL/WONT pair with no intervening input.
             self.echo_revision.store(previous.wrapping_add(1), Ordering::SeqCst);
             self.notify_draft();
+            return true;
         }
+        false
     }
     fn discard_readline(&self) {
         if let Some(editor) = &self.readline {
@@ -150,9 +158,31 @@ impl Shared {
             None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "telnet connection closed")),
         }))
     }
-    fn send_naws(&self) -> io::Result<()> {
-        let (c, r) = *self.size.lock().unwrap();
-        self.send_raw(&naws_bytes(c, r))
+    fn set_naws(&self, on: bool) -> io::Result<()> {
+        let mut window = self.window.lock().unwrap();
+        if window.enabled == on {
+            return Ok(());
+        }
+        if on {
+            let (cols, rows) = window.size;
+            let mut reply = cmd(WILL, NAWS).to_vec();
+            reply.extend(naws_bytes(cols, rows));
+            self.send_raw(&reply)?;
+        } else {
+            self.send_raw(&cmd(WONT, NAWS))?;
+        }
+        window.enabled = on;
+        Ok(())
+    }
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        let mut window = self.window.lock().unwrap();
+        if window.size != (cols, rows) {
+            window.size = (cols, rows);
+            if window.enabled {
+                self.send_raw(&naws_bytes(cols, rows))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -212,8 +242,7 @@ impl TelnetSession {
             sock,
             wire_writer: Mutex::new(()),
             closing: AtomicBool::new(false),
-            size: Mutex::new((cfg.cols, cfg.rows)),
-            naws_on: AtomicBool::new(false),
+            window: Mutex::new(WindowSize { size: (cfg.cols, cfg.rows), enabled: false }),
             echo_revision: AtomicU64::new(0),
             local_echo: cfg.local_echo,
             readline: cfg.readline.then(|| Mutex::new(Some(readline::Readline::default()))),
@@ -281,6 +310,43 @@ mod connect_tests {
     }
 }
 
+// This client only responds to peer requests; there are no pending
+// client-initiated negotiations. RFC 854 requires a reply to a requested
+// change, not another acknowledgement of a state already reached.
+#[derive(Default)]
+struct Options {
+    terminal_type: bool, // client option
+    suppress_go_ahead: bool, // server option
+}
+
+impl Options {
+    fn local(&mut self, shared: &Shared, opt: u8, enable: bool) -> io::Result<()> {
+        let changed = match opt {
+            NAWS => return shared.set_naws(enable),
+            TTYPE => std::mem::replace(&mut self.terminal_type, enable) != enable,
+            _ if enable => return shared.send_raw(&cmd(WONT, opt)),
+            _ => false,
+        };
+        if changed {
+            shared.send_raw(&cmd(if enable { WILL } else { WONT }, opt))?;
+        }
+        Ok(())
+    }
+
+    fn remote(&mut self, shared: &Shared, opt: u8, enable: bool) -> io::Result<()> {
+        let changed = match opt {
+            ECHO => shared.set_remote_echo(enable),
+            SGA => std::mem::replace(&mut self.suppress_go_ahead, enable) != enable,
+            _ if enable => return shared.send_raw(&cmd(DONT, opt)),
+            _ => false,
+        };
+        if changed {
+            shared.send_raw(&cmd(if enable { DO } else { DONT }, opt))?;
+        }
+        Ok(())
+    }
+}
+
 fn read_loop(
     mut sock: TcpStream,
     shared: Arc<Shared>,
@@ -289,12 +355,13 @@ fn read_loop(
     input_newlines: NewlineMode,
 ) {
     let mut parser = Parser::default();
+    let mut options = Options::default();
     // One translator per application stream, not per socket read or IAC event.
     // With Keep, hand the parser's existing buffer directly to the reader.
     let mut newlines = (input_newlines != NewlineMode::Keep)
         .then(|| NewlineTranslator::new(input_newlines));
     let mut buf = [0u8; 8192];
-    loop {
+    'receive: loop {
         let n = match sock.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -305,7 +372,7 @@ fn read_loop(
             }
         };
         for ev in parser.feed(&buf[..n]) {
-            let reply: Option<Vec<u8>> = match ev {
+            let result = match ev {
                 Event::Data(d) => {
                     let d = match &mut newlines {
                         Some(t) => t.translate(&d),
@@ -314,54 +381,27 @@ fn read_loop(
                     if !d.is_empty() {
                         let _ = tx.send(d);
                     }
-                    None
+                    Ok(())
                 }
-                Event::Do(opt) => Some(match opt {
-                    NAWS => {
-                        // Agree, then report the size right away.
-                        let mut v = cmd(WILL, NAWS).to_vec();
-                        shared.naws_on.store(true, Ordering::SeqCst);
-                        let (c, r) = *shared.size.lock().unwrap();
-                        v.extend(naws_bytes(c, r));
-                        v
-                    }
-                    TTYPE => cmd(WILL, TTYPE).to_vec(),
-                    _ => cmd(WONT, opt).to_vec(),
-                }),
-                Event::Dont(opt) => {
-                    if opt == NAWS {
-                        shared.naws_on.store(false, Ordering::SeqCst);
-                    }
-                    Some(cmd(WONT, opt).to_vec())
-                }
-                Event::Will(opt) => Some(match opt {
-                    ECHO => {
-                        shared.set_remote_echo(true);
-                        cmd(DO, ECHO).to_vec()
-                    }
-                    SGA => cmd(DO, SGA).to_vec(),
-                    _ => cmd(DONT, opt).to_vec(),
-                }),
-                Event::Wont(opt) => {
-                    if opt == ECHO {
-                        shared.set_remote_echo(false);
-                    }
-                    Some(cmd(DONT, opt).to_vec())
-                }
-                Event::Subnegotiation(opt, data)
-                    if opt == TTYPE && data.first() == Some(&TTYPE_SEND) =>
+                Event::Do(opt) => options.local(&shared, opt, true),
+                Event::Dont(opt) => options.local(&shared, opt, false),
+                Event::Will(opt) => options.remote(&shared, opt, true),
+                Event::Wont(opt) => options.remote(&shared, opt, false),
+                Event::Subnegotiation(TTYPE, data)
+                    if options.terminal_type && data == [TTYPE_SEND] =>
                 {
                     let mut v = vec![IAC, SB, TTYPE, TTYPE_IS];
                     v.extend_from_slice(term.as_bytes());
                     v.extend_from_slice(&[IAC, SE]);
-                    Some(v)
+                    shared.send_raw(&v)
                 }
-                Event::Subnegotiation(..) | Event::Command(_) => None,
+                Event::Subnegotiation(..) | Event::Command(_) => Ok(()),
             };
-            if let Some(r) = reply {
-                if shared.send_raw(&r).is_err() {
-                    break;
+            if let Err(error) = result {
+                if !shared.closing.load(Ordering::Acquire) {
+                    shared.state.set_error(error.to_string());
                 }
+                break 'receive;
             }
         }
     }
@@ -460,10 +500,7 @@ impl SessionControl for TelnetControl {
 
 
     fn resize(&self, cols: u16, rows: u16) {
-        *self.shared.size.lock().unwrap() = (cols, rows);
-        if self.shared.naws_on.load(Ordering::SeqCst) {
-            let _ = self.shared.send_naws();
-        }
+        let _ = self.shared.resize(cols, rows);
     }
     fn close(&self) {
         self.shared.request_close();
