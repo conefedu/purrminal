@@ -106,9 +106,7 @@ fn locked_key_routes_to_passphrase_prompt_then_connects() {
 
 #[test]
 fn refused_port_is_a_network_error() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let (_reservation, port) = reserved_refused_port();
     let mut c = SshConfig::new("127.0.0.1", port, "nobody");
     c.host_key_policy = HostKeyPolicy::AcceptAny;
     let fe = classify(&connect_blocking(c).err().unwrap());

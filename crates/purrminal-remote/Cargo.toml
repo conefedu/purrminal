@@ -12,5 +12,6 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2.3"
 
 [dev-dependencies]
+socket2 = "0.6.5"
 tempfile = "3"
 purrminal-sftp = { path = "../purrminal-sftp" }

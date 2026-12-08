@@ -301,11 +301,7 @@ fn close_from_client_side() {
 
 #[test]
 fn connection_refused_and_async_api() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_reservation, port) = reserved_refused_port();
     let mut cfg = SshConfig::new("127.0.0.1", port, "nobody");
     cfg.host_key_policy = HostKeyPolicy::AcceptAny;
     assert!(matches!(

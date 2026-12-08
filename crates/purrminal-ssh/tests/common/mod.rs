@@ -47,6 +47,25 @@ fn keygen(path: &Path, kind: &str, pass: &str) {
     assert!(st.success());
 }
 
+/// Reserve, but never listen on, a private loopback TCP port. Closing a
+/// temporary listener before testing a refusal lets any parallel fixture
+/// claim the same port and turn a genuine refusal into a protocol error.
+pub fn reserved_refused_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    let any = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    reservation.bind(&SockAddr::from(any)).unwrap();
+    let addr = reservation.local_addr().unwrap().as_socket().unwrap();
+    // Prove this genuinely exercises refusal, not a missing service reached
+    // through a different transport. Keep the reservation alive in the caller.
+    let error = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused, "{error}");
+    assert!(matches!(addr, SocketAddr::V4(_)));
+    (reservation, addr.port())
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
