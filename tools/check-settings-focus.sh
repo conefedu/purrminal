@@ -49,6 +49,9 @@ with open(os.environ['FOCUS_LOG'], 'ab', buffering=0) as log:
 PY
 start() {
  [[ "${1:-default}" == custom ]] && printf 'version = 1\n[hotkeys]\nsettings = ["Ctrl-Shift-U"]\n' > "$PURRMINAL_CONFIG" || printf 'version = 1\n' > "$PURRMINAL_CONFIG"
+ if [[ "${1:-default}" == fonts ]]; then
+   printf 'version = 1\n[appearance]\nfont = "Missing Font Fixture"\nfont_size = 19.0\n' > "$PURRMINAL_CONFIG"
+ fi
  cp "$PURRMINAL_CONFIG" "$tmp/config.before"
  : > "$FOCUS_LOG"; : > "$FOCUS_START"
  "$bin" -e "$probe_python" "$tmp/probe.py" > "$out/$1.app.log" 2>&1 & pid=$!
@@ -146,4 +149,39 @@ if [[ "$test_holds" == 1 ]]; then
     grep -Fxq custom_focus_ready "$FOCUS_LOG"
     unchanged
     echo 'PASS holding a remapped Settings shortcut does not repeatedly toggle'
+fi
+
+# Optional real-window gate. The display must expose at least one public font.
+if [[ "${PURRMINAL_SETTINGS_TEST_FONTS:-0}" == 1 ]]; then
+    stop
+    start fonts
+    key ctrl+comma
+    on font-start
+    # Initial focus is the Settings surface. Eight navigation links, then Choose font.
+    xdotool key --clearmodifiers --repeat 9 --delay 100 Tab
+    key Return
+    capture font-list
+    contains font-list "Use font"
+    key Down
+    key Escape
+    on font-cancelled
+    unchanged
+    # Cancelling returns to the launcher. Accepting applies live but does not save.
+    key Return
+    key Down
+    key Return
+    on font-applied
+    unchanged
+    key Tab
+    key Return
+    python3 - "$PURRMINAL_CONFIG" <<'PYFONT'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    appearance = tomllib.load(f)["appearance"]
+assert appearance["font"] and appearance["font"] != "Missing Font Fixture", appearance
+assert appearance["font_size"] == 19.0, appearance
+PYFONT
+    empty_input
+    test "$(wc -l < "$FOCUS_START")" = 1
+    echo 'PASS choosing a font previews without writing; explicit Save persists; no key reaches the PTY'
 fi

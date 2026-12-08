@@ -13,6 +13,8 @@
 //! `Config::validate()`. Local profile editing keeps a draft separate from
 //! live settings and from the config file.
 
+mod font_picker;
+
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
 use crate::i18n::Locale;
 use crate::input::normalize_key;
@@ -89,6 +91,7 @@ enum SettingsControl {
     Section(usize),
     Language(usize),
     HotkeysSearch,
+    Font,
     Save,
 }
 
@@ -101,6 +104,7 @@ fn settings_controls(section: Section, can_save: bool) -> impl DoubleEndedIterat
         .chain((0..if section == Section::Language { LANGUAGES.len() } else { 0 })
             .map(SettingsControl::Language))
         .chain((section == Section::Hotkeys).then_some(SettingsControl::HotkeysSearch))
+        .chain((section == Section::Appearance).then_some(SettingsControl::Font))
         .chain(can_save.then_some(SettingsControl::Save))
 }
 
@@ -179,6 +183,13 @@ pub struct SettingsView {
     nav_focus: [FocusHandle; Section::ALL.len()],
     language_focus: [FocusHandle; LANGUAGES.len()],
     save_focus: FocusHandle,
+    appearance_scroll: ScrollHandle,
+    font_scroll: ScrollHandle,
+    font_focus: FocusHandle,
+    font_apply_focus: FocusHandle,
+    font_cancel_focus: FocusHandle,
+    font_catalog: OnceCell<font_picker::Catalog>,
+    font_picker: Option<font_picker::Picker>,
     scheme_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
     preview: Option<ImportPreview>,
@@ -336,6 +347,13 @@ impl SettingsView {
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             language_focus: std::array::from_fn(|_| cx.focus_handle()),
             save_focus: cx.focus_handle(),
+            appearance_scroll: ScrollHandle::new(),
+            font_scroll: ScrollHandle::new(),
+            font_focus: cx.focus_handle(),
+            font_apply_focus: cx.focus_handle(),
+            font_cancel_focus: cx.focus_handle(),
+            font_catalog: OnceCell::new(),
+            font_picker: None,
             scheme_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             preview: None,
@@ -367,6 +385,8 @@ impl SettingsView {
     }
 
     pub fn editing_local_profile(&self) -> bool { self.local_draft.is_some() }
+
+    pub fn choosing_font(&self) -> bool { self.font_picker.is_some() }
 
     pub fn section_label(&self) -> &'static str { self.section.label() }
 
@@ -601,6 +621,7 @@ impl SettingsView {
             SettingsControl::Section(index) => &self.nav_focus[index],
             SettingsControl::Language(index) => &self.language_focus[index],
             SettingsControl::HotkeysSearch => &self.search_focus,
+            SettingsControl::Font => &self.font_focus,
             SettingsControl::Save => &self.save_focus,
         }
     }
@@ -627,7 +648,7 @@ impl SettingsView {
             && let Some(control) = focused.filter(|control| *control != SettingsControl::HotkeysSearch)
         {
             if !held {
-                self.activate_control(control, cx);
+                self.activate_control(control, window, cx);
                 self.reveal_control = true;
                 cx.notify();
             }
@@ -637,7 +658,7 @@ impl SettingsView {
     }
 
     // Mouse and keyboard share the same edit, save and section handlers.
-    fn activate_control(&mut self, control: SettingsControl, cx: &mut Context<Self>) {
+    fn activate_control(&mut self, control: SettingsControl, window: &mut Window, cx: &mut Context<Self>) {
         match control {
             SettingsControl::Section(index) => self.set_section(Section::ALL[index], cx),
             SettingsControl::Language(index) if self.section == Section::Language => {
@@ -646,6 +667,7 @@ impl SettingsView {
                     self.edit(cx, |config| config.appearance.language = Some(locale.tag().into()));
                 }
             }
+            SettingsControl::Font if self.section == Section::Appearance => self.open_font_picker(window, cx),
             SettingsControl::Save if self.can_save() => self.save(cx),
             _ => {}
         }
@@ -952,8 +974,8 @@ impl SettingsView {
         label: &'static str, active: bool, window: &Window, cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         self.track_control(control, self.button_style(id, label, active).on_click(cx.listener(
-            move |this, click: &ClickEvent, _, cx| {
-                if !click.is_keyboard() { this.activate_control(control, cx); }
+            move |this, click: &ClickEvent, window, cx| {
+                if !click.is_keyboard() { this.activate_control(control, window, cx); }
             },
         )), window)
     }
@@ -1031,9 +1053,10 @@ impl SettingsView {
 
     // ---------- sections ----------
 
-    fn appearance(&self, cx: &mut Context<Self>) -> Div {
+    fn appearance(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let a = &self.config.appearance;
-        div()
+        div().id("appearance-scroll").min_h_0().min_w_0().flex_1().overflow_y_scroll()
+            .track_scroll(&self.appearance_scroll)
             .flex()
             .flex_col()
             .gap_2()
@@ -1044,8 +1067,8 @@ impl SettingsView {
                 cx,
                 |c| c.appearance.font_size = step_font_size(c.appearance.font_size, -1),
                 |c| c.appearance.font_size = step_font_size(c.appearance.font_size, 1),
-            ))
-            .child(self.row("Font", "Set in config.toml (free text)", div().text_color(rgb(TEXT())).child(a.font.clone())))
+            ).flex_shrink_0())
+            .child(self.font_launcher(window, cx).flex_shrink_0())
             .child(self.stepper_row(
                 ("Window opacity", "Background opacity, 0.3 – 1.0"),
                 "opacity",
@@ -1053,7 +1076,7 @@ impl SettingsView {
                 cx,
                 |c| c.appearance.opacity = ((c.appearance.opacity - 0.05).max(0.3) * 100.0).round() / 100.0,
                 |c| c.appearance.opacity = ((c.appearance.opacity + 0.05).min(1.0) * 100.0).round() / 100.0,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Cursor", "Cursor shape"),
                 "cursor",
@@ -1061,28 +1084,28 @@ impl SettingsView {
                 &[(CursorShape::Block, "Block"), (CursorShape::Beam, "Beam"), (CursorShape::Underline, "Underline")],
                 cx,
                 |c, v| c.appearance.cursor = v,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Blinking cursor", ""),
                 "blink", a.cursor_blink, &[(true, "On"), (false, "Off")], cx,
                 |c, v| c.appearance.cursor_blink = v,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Cursor motion", "Fade the blink, or glide between cells"),
                 "cursor-motion", a.cursor_motion,
                 &[(CursorMotion::Off, "Off"), (CursorMotion::Smooth, "Smooth"), (CursorMotion::Glide, "Glide")], cx,
                 |c, v| c.appearance.cursor_motion = v,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Reduce motion", "Make every animation an instant change"),
                 "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
                 |c, v| c.appearance.reduced_motion = v,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Smooth scrolling", "Glide and coast through history; off when motion is reduced"),
                 "smooth-scroll", a.smooth_scroll, &[(true, "On"), (false, "Off")], cx,
                 |c, v| c.appearance.smooth_scroll = v,
-            ))
+            ).flex_shrink_0())
             .child(self.choice_row(
                 ("Tabs location", "Where the tab bar is shown"),
                 "tabs",
@@ -1095,7 +1118,7 @@ impl SettingsView {
                 ],
                 cx,
                 |c, v| c.appearance.tabs_location = v,
-            ))
+            ).flex_shrink_0())
     }
 
     fn language(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -2102,6 +2125,7 @@ impl EntityInputHandler for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.choosing_font() { return self.font_picker_view(window, cx); }
         let problem_count = self.issues().len();
         let viewport_width = window.viewport_size().width;
         let hotkeys_compact = self.section.compact_hotkeys(viewport_width);
@@ -2144,8 +2168,8 @@ impl Render for SettingsView {
                 .hover(|d| d.bg(rgb(ROW())))
                 .when(narrow_nav, |link| link.px_2().whitespace_normal())
                 .child(label)
-                .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
-                    if !click.is_keyboard() { this.activate_control(control, cx); }
+                .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                    if !click.is_keyboard() { this.activate_control(control, window, cx); }
                 }));
             // A refused click on a section while drafting must not steal
             // the field's actual focus or detach its IME.
@@ -2184,6 +2208,7 @@ impl Render for SettingsView {
         match reveal {
             Some(SettingsControl::Section(index)) => self.nav_scroll.scroll_to_item(1 + index),
             Some(SettingsControl::Save) => self.nav_scroll.scroll_to_item(save_row),
+            Some(SettingsControl::Font) => self.appearance_scroll.scroll_to_item(1),
             // Both choices live below the hint and can wrap onto two rows.
             // Reveal that shelf, not the whole card (which can be taller
             // than the viewport and alternate between top and bottom).
@@ -2196,7 +2221,7 @@ impl Render for SettingsView {
 
         let reveal_local = std::mem::take(&mut self.reveal_local);
         let body: AnyElement = match self.section {
-            Section::Appearance => self.appearance(cx).into_any_element(),
+            Section::Appearance => self.appearance(window, cx).into_any_element(),
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
             Section::Profiles => match &self.local_draft {
                 Some(draft) => self.local_editor(draft, profiles_compact, reveal_local, cx).into_any_element(),
@@ -2224,7 +2249,7 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .when(hotkeys_compact || matches!(self.section, Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
+                    .when(hotkeys_compact || matches!(self.section, Section::Appearance | Section::ColorScheme | Section::Profiles | Section::Language | Section::Problems), |body| body.min_w_0())
                     .p_4()
                     .when(hotkeys_compact || profiles_compact || (self.section == Section::Language && viewport_width < px(400.)),
                         |body| body.px(px(8.)))
@@ -2343,9 +2368,12 @@ mod tests {
         use SettingsControl::{Language, Save, Section as Nav};
         assert_eq!(step_settings_focus(Section::Language, false, Some(Language(1)), false), Nav(0));
         assert_eq!(step_settings_focus(Section::Language, false, Some(Nav(0)), true), Language(1));
-        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Nav(7)), false), Save);
-        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Nav(7)), false), Nav(0));
-        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Language(1)), true), Nav(7));
+        use SettingsControl::Font;
+        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Nav(7)), false), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Font), false), Save);
+        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Font), false), Nav(0));
+        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Nav(0)), true), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Language(1)), true), Font);
     }
 
     #[test]

@@ -175,6 +175,13 @@ impl Locale {
             "Font size" => "字号",
             "Terminal font size in points" => "终端字号（磅）",
             "Font" => "字体",
+            "Choose font" => "选择字体",
+            "Use font" => "使用字体",
+            "Current font" => "当前字体",
+            "Configured default" => "配置默认值",
+            "Terminal font family" => "终端字体系列",
+            "Monospace suggestions first. Use ↑/↓ to preview, Enter to apply, Esc to cancel." =>
+                "优先显示等宽字体建议。使用 ↑/↓ 预览，回车应用，Esc 取消。",
             "Set in config.toml (free text)" => "在 config.toml 中填写字体名称",
             "Window opacity" => "窗口不透明度",
             "Background opacity, 0.3 – 1.0" => "背景不透明度：0.3 至 1.0",

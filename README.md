@@ -10,7 +10,7 @@ Purrminal is a Rust and GPUI terminal inspired by and partly ported from [Tabby]
 
 Still in development. The library crates (config, keymap, themes, ssh, session, serial, telnet, vault) are in place and wired into the app, which also has Settings, the VECTOR workbench, profile picking and offline preview, tabs and splits, Find, and a Simplified Chinese / English interface. Work continues, and native validation is incomplete outside tested Linux / X11 flows.
 
-See [docs/usage.md](docs/usage.md), [分屏与窗格编号 / Directional splits](docs/pane-navigation.md), [docs/vector-workbench.md](docs/vector-workbench.md), [Tabby 功能对齐与发布验收 / Release readiness](docs/RELEASE-READINESS.md), and [docs/windows-preview.md](docs/windows-preview.md).
+See [docs/usage.md](docs/usage.md), [分屏与窗格编号 / Directional splits](docs/pane-navigation.md), [终端字体选择 / Terminal fonts](docs/font-picker.md), [docs/vector-workbench.md](docs/vector-workbench.md), [Tabby 功能对齐与发布验收 / Release readiness](docs/RELEASE-READINESS.md), and [docs/windows-preview.md](docs/windows-preview.md).
 
 ## 快速开始 / Build
 

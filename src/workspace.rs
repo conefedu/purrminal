@@ -1721,6 +1721,18 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "settings-ui")]
+        if !m.control && !m.platform && !m.alt
+            && let Some(view) = self.settings.as_ref().filter(|v| v.read(cx).choosing_font()).cloned()
+            && view.update(cx, |settings, cx| settings.on_font_picker_key(&key, m.shift, ev.is_held, window, cx))
+        {
+            self.matcher.reset();
+            if !ev.is_held && matches!(key.as_str(), "enter" | "space" | "escape" | "tab") {
+                self.overlay_transition_keys.insert(key);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        #[cfg(feature = "settings-ui")]
         if let Some(view) = self.settings.as_ref().filter(|view| view.read(cx).recording_hotkey()).cloned() {
             // The keybinding recorder captures every chord, shortcuts included.
             self.matcher.reset();
