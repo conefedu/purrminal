@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Fixture tests for the private macOS preview. No Apple tools or runnable Mach-O image used."""
+import hashlib
+import importlib.util
+import json
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import plistlib
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import warnings
+import zipfile
+
+SCRIPT = Path(__file__).with_name("macos-preview.py").resolve()
+spec = importlib.util.spec_from_file_location("mac_preview", SCRIPT)
+preview = importlib.util.module_from_spec(spec)
+# Import without writing __pycache__ into the checkout.
+sys.dont_write_bytecode = True
+spec.loader.exec_module(preview)
+
+
+def image(cpu, kind=2):
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 0, 0, 0, 0) + b"fixture only"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class MacPreview(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.commit = preview.git("rev-parse", "HEAD").decode().strip()
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.path = self.root / "preview.zip"
+        self.arch = "arm64"
+        self.target, self.cpu = preview.TARGETS[self.arch]
+        self.version = preview.version_at(self.commit)
+        self.files = {name: preview.source(self.commit, original) for name, original in preview.TEXT.items()}
+        self.files[preview.INFO] = plistlib.dumps(preview.plist(self.version))
+        self.files[preview.BIN] = image(self.cpu)
+        self.files[preview.SEAL] = b"fixture only, not a code signature"
+        self.record = {"channel": "local-preview", "repository": preview.REPO,
+                       "version": self.version, "commit": self.commit, "target": self.target,
+                       "cargo_lock_sha256": sha(preview.source(self.commit, "Cargo.lock")),
+                       "executable_sha256": sha(self.files[preview.BIN]), "signature": preview.LOCAL_SIGNATURE,
+                       "sdk": "fixture", "cargo": "cargo fixture", "rustc": f"rustc fixture\nhost: {self.target}"}
+
+    def bundle(self, *, duplicate=False, bin_mode=stat.S_IFREG | 0o755):
+        self.files[preview.RECORD] = json.dumps(self.record).encode()
+        with zipfile.ZipFile(self.path, "w") as z:
+            for name, data in self.files.items():
+                e = zipfile.ZipInfo(name)
+                e.create_system = 3
+                e.external_attr = (bin_mode if name == preview.BIN else (stat.S_IFREG | 0o644)) << 16
+                z.writestr(e, data)
+            if duplicate:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    z.writestr(preview.RECORD, b"extra")
+
+    def check(self, error=None, *, digest=None, arch=None):
+        cmd = [sys.executable, SCRIPT, "verify", self.path, "--commit", self.commit,
+               "--sha256", digest or sha(self.path.read_bytes()), "--arch", arch or self.arch]
+        result = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("not a native run", result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_cross_platform_reader_for_each_arch_and_independent_hash(self):
+        for arch, (target, cpu) in preview.TARGETS.items():
+            self.files[preview.BIN] = image(cpu)
+            self.record.update(target=target, rustc=f"rustc fixture\nhost: {target}", executable_sha256=sha(self.files[preview.BIN]))
+            self.bundle()
+            self.check(arch=arch)
+        self.check("ZIP SHA-256", digest="0" * 64)
+
+    def test_architecture_not_just_label_or_digest(self):
+        for data in (image(0x01000007), image(self.cpu, kind=6), b"\xca\xfe\xba\xbe" + bytes(32)):
+            with self.subTest(data=data[:16]):
+                self.files[preview.BIN] = data
+                self.record["executable_sha256"] = sha(data)
+                self.bundle()
+                self.check("Mach-O")
+
+    def test_member_list_and_usable_executable(self):
+        self.bundle(duplicate=True)
+        self.check("ZIP member")
+        for mode in (stat.S_IFREG | 0o644, stat.S_IFLNK | 0o755):
+            self.bundle(bin_mode=mode)
+            self.check("type or permissions")
+        self.files.pop(preview.SEAL)
+        self.bundle()
+        self.check("ZIP member")
+
+    def test_record_and_notice_match_reviewed_sources(self):
+        for key in ("commit", "executable_sha256", "cargo_lock_sha256", "target", "signature"):
+            saved = self.record[key]
+            self.record[key] = "changed"
+            self.bundle()
+            self.check(f"mismatch: {key}")
+            self.record[key] = saved
+        self.files[preview.CONTENTS + "Resources/notices/LICENSE-MIT"] = b"changed"
+        self.bundle()
+        self.check("notice mismatch")
+
+    def test_plist_must_launch_the_right_executable(self):
+        props = preview.plist(self.version)
+        props["CFBundleExecutable"] = "another-program"
+        self.files[preview.INFO] = plistlib.dumps(props)
+        self.bundle()
+        self.check("Info.plist mismatch")
+
+    def fake_build(self, out, *, pty=True, external_lib=False, help_text="usage: purrminal [--help]", signature_ok=True):
+        def fake_output(*args):
+            cmd = tuple(str(a) for a in args)
+            if cmd[0] == "/usr/sbin/sysctl":
+                return "0"
+            if cmd == ("rustc", "-vV"):
+                return f"rustc fixture\nhost: {self.target}"
+            if cmd == ("cargo", "-V"):
+                return "cargo fixture"
+            if cmd[:2] == ("xcrun", "--sdk"):
+                return "fixture"
+            if cmd[:3] == ("xcrun", "lipo", "-archs"):
+                return self.arch
+            if cmd[:3] == ("xcrun", "otool", "-L"):
+                lib = "/fixture/developer/lib.dylib" if external_lib else "/usr/lib/libSystem.B.dylib"
+                return f"{cmd[3]}:\n\t{lib} (compatibility version 1.0.0, current version 1.2.3)"
+            self.fail(cmd)
+        real_run = preview.run
+
+        def fake_run(*args, **kwargs):
+            cmd = tuple(str(a) for a in args)
+            if cmd[0] in ("git", "tar"):
+                return real_run(*args, **kwargs)
+            if cmd[:2] in (("cargo", "test"), ("cargo", "build")):
+                self.assertIn("--locked", cmd)
+                self.assertIn("--release", cmd)
+                self.assertEqual(cmd[cmd.index("--target") + 1], self.target)
+                self.assertTrue((kwargs["cwd"] / "Cargo.toml").is_file())
+                if cmd[1] == "test":
+                    self.assertIn("--workspace", cmd)
+                    if pty:
+                        kwargs["stdout"].write(f"test {preview.PTY} ... ok\n".encode())
+                else:
+                    binary = Path(kwargs["env"]["CARGO_TARGET_DIR"]) / self.target / "release/purrminal"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(image(self.cpu))
+            elif cmd[:4] == ("/usr/bin/codesign", "--force", "--sign", "-"):
+                seal = Path(cmd[-1]) / "Contents/_CodeSignature/CodeResources"
+                seal.parent.mkdir()
+                seal.write_bytes(b"fixture, not a signature")
+            elif cmd[:3] == ("/usr/bin/ditto", "-x", "-k"):
+                # Read only the fixture binary from the newly produced ZIP.
+                with zipfile.ZipFile(cmd[3]) as z:
+                    binary = Path(cmd[4]) / preview.BIN
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(z.read(preview.BIN))
+            elif cmd[:3] == ("/usr/bin/codesign", "--verify", "--strict"):
+                self.assertIn("unpacked", Path(cmd[3]).parts)
+                if not signature_ok:
+                    raise subprocess.CalledProcessError(1, args)
+            elif len(cmd) == 2 and cmd[-1] == "--help":
+                self.assertIn("unpacked", Path(cmd[0]).parts)
+                self.assertEqual(Path(cmd[0]).read_bytes(), image(self.cpu))
+                return subprocess.CompletedProcess(args, 0, help_text, "")
+            else:
+                self.fail(cmd)
+
+        with mock.patch.object(preview.sys, "platform", "darwin"), \
+                mock.patch.object(preview.platform, "machine", return_value=self.arch), \
+                mock.patch.object(preview, "output", side_effect=fake_output), \
+                mock.patch.object(preview, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+            preview.build(self.commit, out)
+
+    def test_packager_produces_checked_zip_without_overwrite(self):
+        out = self.root / "new output"
+        self.fake_build(out)
+        artifact, = out.glob("*.zip")
+        self.assertEqual((out / (artifact.name + ".sha256")).read_text(),
+                         f"{sha(artifact.read_bytes())}  {artifact.name}\n")
+        preview.verify(artifact, self.commit, self.arch, sha(artifact.read_bytes()))
+        with self.assertRaises(FileExistsError):
+            self.fake_build(out)
+        self.assertTrue(artifact.is_file())
+
+    def test_failed_native_evidence_never_creates_a_zip(self):
+        for changes in (dict(pty=False), dict(external_lib=True), dict(signature_ok=False), dict(help_text="")):
+            with self.subTest(changes=changes):
+                out = self.root / next(iter(changes))
+                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    self.fake_build(out, **changes)
+                self.assertEqual(list(out.glob("*.zip*")), [])
+
+    @unittest.skipIf(sys.platform == "darwin", "non-Mac guard")
+    def test_non_macos_build_cli_is_refused_without_creating_output(self):
+        out = self.root / "unused"
+        result = subprocess.run([sys.executable, SCRIPT, "build", "--commit", self.commit, "--output", out],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a native Mac", result.stderr)
+        self.assertFalse(out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

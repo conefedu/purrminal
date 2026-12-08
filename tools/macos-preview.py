@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Build a local macOS preview, or inspect its ZIP offline without running anything."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "https://github.com/conefedu/purrminal"
+APP = "Purrminal Preview.app"
+CONTENTS = APP + "/Contents/"
+BIN = CONTENTS + "MacOS/purrminal"
+INFO = CONTENTS + "Info.plist"
+SEAL = CONTENTS + "_CodeSignature/CodeResources"
+RECORD = "build-info.json"  # Outside the signed bundle: records the final signed image hash.
+NOTICES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES",
+           "crates/purrminal-themes/README.md", "patches/LICENSE-GPUI-APACHE-2.0.txt",
+           "patches/xattr-0.2.3/LICENSE-MIT", "patches/xattr-0.2.3/LICENSE-APACHE")
+TEXT = {CONTENTS + "Resources/notices/" + name: name for name in NOTICES}
+TARGETS = {"arm64": ("aarch64-apple-darwin", 0x0100000C),
+           "x86_64": ("x86_64-apple-darwin", 0x01000007)}
+PTY = "session::tests::local_pty_input_reaches_the_child"
+LOCAL_SIGNATURE = "ad hoc; no Developer ID or notarization"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", ROOT, *args])
+
+
+def source(commit, name):
+    return git("cat-file", "blob", f"{commit}:{name}")
+
+
+def digest(stream):
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def plist(version):
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "expected a numeric bundle version")
+    return {"CFBundleInfoDictionaryVersion": "6.0", "CFBundlePackageType": "APPL",
+            "CFBundleName": "Purrminal Preview", "CFBundleIdentifier": "io.github.conefedu.purrminal.preview",
+            "CFBundleExecutable": "purrminal", "CFBundleVersion": version,
+            "CFBundleShortVersionString": version, "NSHighResolutionCapable": True}
+
+
+def version_at(commit):
+    return tomllib.loads(source(commit, "Cargo.toml").decode())["package"]["version"]
+
+
+def pin(commit):
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "supply the full reviewed commit")
+    require(git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip() == commit,
+            "expected a commit in this source checkout")
+
+
+def distinct_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate field in build record")
+    return fields
+
+
+def verify(path, commit, arch, expected):
+    pin(commit)
+    require(re.fullmatch(r"[0-9a-f]{64}", expected), "supply the independent ZIP SHA-256")
+    version = version_at(commit)
+    with path.open("rb") as stream:
+        require(digest(stream) == expected, "ZIP SHA-256 mismatch")
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as z:
+            require(sorted(z.namelist()) == sorted([BIN, INFO, SEAL, RECORD, *TEXT]),
+                    "missing, extra or duplicate ZIP member")
+            for e in z.infolist():
+                mode = e.external_attr >> 16
+                require(e.create_system == 3 and stat.S_ISREG(mode) and
+                        stat.S_IMODE(mode) == (0o755 if e.filename == BIN else 0o644),
+                        f"unexpected member type or permissions: {e.filename}")
+            def small(name, limit):
+                require(z.getinfo(name).file_size <= limit, f"{name} too large")
+                return z.read(name)
+
+            # This tool emits a known canonical plist. Compare bytes instead of parsing
+            # arbitrary XML from a downloaded package.
+            require(small(INFO, 65536) == plistlib.dumps(plist(version)), "bundle Info.plist mismatch")
+            require(z.getinfo(SEAL).file_size > 0, "missing bundle seal")
+            record = json.loads(small(RECORD, 65536), object_pairs_hook=distinct_fields)
+            require(isinstance(record, dict), "invalid build record")
+            target, cpu = TARGETS[arch]
+            with z.open(BIN) as image:
+                header = image.read(32)
+                require(len(header) == 32 and struct.unpack_from("<II4xI", header) ==
+                        (0xFEEDFACF, cpu, 2), "expected a thin Mach-O executable for " + arch)
+            with z.open(BIN) as image:
+                image_hash = digest(image)
+            fields = {"repository": REPO, "commit": commit, "target": target, "version": version,
+                      "cargo_lock_sha256": hashlib.sha256(source(commit, "Cargo.lock")).hexdigest(),
+                      "executable_sha256": image_hash, "channel": "local-preview", "signature": LOCAL_SIGNATURE}
+            require(set(record) == set(fields) | {"sdk", "rustc", "cargo"}, "unexpected or missing build fields")
+            require(isinstance(record["rustc"], str) and "host: " + target in record["rustc"].splitlines()
+                    and isinstance(record["cargo"], str) and record["cargo"].startswith("cargo ")
+                    and isinstance(record["sdk"], str) and record["sdk"].strip(),
+                    "missing or mismatched toolchain information")
+            for key, value in fields.items():
+                require(record.get(key) == value, f"build record mismatch: {key}")
+            for name, original in TEXT.items():
+                blob = source(commit, original)
+                require(small(name, len(blob)) == blob, f"notice mismatch: {original}")
+
+
+def write_zip(directory, output):
+    """Stable member order, modes and ZIP timestamps, not a promise of reproducible binaries."""
+    with zipfile.ZipFile(output, "x", allowZip64=True) as z:
+        for name in sorted([BIN, INFO, SEAL, RECORD, *TEXT]):
+            path = directory / name
+            require(not path.is_symlink() and path.is_file(), f"missing regular bundle member: {name}")
+            entry = zipfile.ZipInfo(name)
+            entry.create_system = 3
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = (stat.S_IFREG | (0o755 if name == BIN else 0o644)) << 16
+            entry.file_size = path.stat().st_size
+            with path.open("rb") as src, z.open(entry, "w") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def build(commit, out):
+    require(sys.platform == "darwin", "build requires a native Mac; offline verify works on other platforms")
+    arch = platform.machine()
+    require(arch in TARGETS and output("/usr/sbin/sysctl", "-in", "sysctl.proc_translated") in ("", "0"),
+            "use a native arm64 or x86_64 shell, not Rosetta")
+    target = TARGETS[arch][0]
+    pin(commit)
+    require(git("rev-parse", "HEAD").decode().strip() == commit, "HEAD differs from the reviewed commit")
+    rust = output("rustc", "-vV")
+    require("host: " + target in rust.splitlines(), "Rust host differs from the native target")
+    sdk = output("xcrun", "--sdk", "macosx", "--show-sdk-version")
+    for tool in ("metal", "metallib"):
+        output("xcrun", "--sdk", "macosx", "--find", tool)
+    out = out.absolute()
+    require(out.resolve() != ROOT and ROOT not in out.resolve().parents, "use a new output directory outside the checkout")
+    out.mkdir()  # Never replace any prior run, including a failed one.
+    version = version_at(commit)
+    with tempfile.TemporaryDirectory(dir=out, prefix=".build-") as tmp:
+        work = Path(tmp)
+        src = work / "source"
+        src.mkdir()
+        # Build the committed tree; ignored/untracked/generated inputs from a developer
+        # checkout, and the developer's own build directory, do not enter the preview.
+        archive = work / "source.tar"
+        run("git", "-C", ROOT, "archive", "--format=tar", "-o", archive, commit)
+        run("tar", "-xf", archive, "-C", src)
+        env = os.environ.copy()
+        state = work / "test-state"
+        state.mkdir()
+        for key, name in (("CONFIG", "config.toml"), ("SESSION", "session.toml"),
+                          ("RECENT", "recent.tsv"), ("VAULT", "vault")):
+            env["PURRMINAL_" + key] = str(state / name)
+        env.pop("PURRMINAL_VAULT_PASSPHRASE", None)
+        env.pop("PURRMINAL_UI_PROBE", None)
+        env["CARGO_TARGET_DIR"] = str(work / "target")
+        flags = ["--locked", "--release", "--target", target]
+        log = out / "tests.log"
+        print(f"Running locked release workspace tests; log: {log}", flush=True)
+        with log.open("wb") as f:
+            run("cargo", "test", *flags, "--workspace", "--", "--color", "never", cwd=src, env=env,
+                stdout=f, stderr=subprocess.STDOUT)
+        with log.open("rb") as f:
+            require(any(line.strip() == f"test {PTY} ... ok".encode() for line in f),
+                    "workspace tests did not confirm the native PTY input round-trip")
+        print(f"Building the native application; log: {out / 'build.log'}", flush=True)
+        with (out / "build.log").open("wb") as f:
+            run("cargo", "build", *flags, "-p", "purrminal", "--bin", "purrminal", cwd=src, env=env,
+                stdout=f, stderr=subprocess.STDOUT)
+        stage = work / "stage"
+        exe = stage / BIN
+        exe.parent.mkdir(parents=True)
+        shutil.copyfile(work / "target" / target / "release" / "purrminal", exe)
+        exe.chmod(0o755)
+        require(output("xcrun", "lipo", "-archs", exe) == arch, "unexpected native architecture")
+        libs = output("xcrun", "otool", "-L", exe).splitlines()[1:]
+        require(libs and all(line.strip().startswith(("/System/Library/", "/usr/lib/")) for line in libs),
+                "non-system linked library found; not a self-contained preview")
+        (stage / INFO).write_bytes(plistlib.dumps(plist(version)))
+        for name, original in TEXT.items():
+            p = stage / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(source(commit, original))
+        # Ad hoc for local use only; never select a Developer ID, notarize, or publish.
+        run("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", stage / APP)
+        with exe.open("rb") as f:
+            image_hash = digest(f)
+        record = {"channel": "local-preview", "repository": REPO, "commit": commit,
+                  "version": version, "target": target, "sdk": sdk, "rustc": rust, "cargo": output("cargo", "-V"),
+                  "cargo_lock_sha256": hashlib.sha256(source(commit, "Cargo.lock")).hexdigest(),
+                  "executable_sha256": image_hash, "signature": LOCAL_SIGNATURE}
+        (stage / RECORD).write_text(json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        name = f"purrminal-preview-{commit[:12]}-macos-{arch}.zip"
+        candidate = work / name
+        write_zip(stage, candidate)
+        with candidate.open("rb") as f:
+            archive_hash = digest(f)
+        verify(candidate, commit, arch, archive_hash)
+        # Test the just-created archive after unpacking, not merely its build-tree binary.
+        unpacked = work / "unpacked"
+        run("/usr/bin/ditto", "-x", "-k", candidate, unpacked)
+        run("/usr/bin/codesign", "--verify", "--strict", unpacked / APP)
+        result = run(unpacked / BIN, "--help", cwd=unpacked, env=env, capture_output=True, text=True, timeout=30)
+        require(result.stdout.startswith("usage: purrminal "), "packaged binary --help did not return expected usage")
+        with (work / "digest").open("x", encoding="ascii") as f:
+            f.write(f"{archive_hash}  {name}\n")
+        os.link(candidate, out / name)
+        os.link(work / "digest", out / (name + ".sha256"))
+        print(out / name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    builder = commands.add_parser("build", help="build, test and package on a native Mac")
+    builder.add_argument("--output", type=Path, required=True)
+    reader = commands.add_parser("verify", help="read-only ZIP checks; never extract or execute downloaded code")
+    reader.add_argument("zip", type=Path)
+    reader.add_argument("--arch", choices=TARGETS, required=True)
+    reader.add_argument("--sha256", required=True)
+    for sub in (builder, reader):
+        sub.add_argument("--commit", required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "build":
+            build(args.commit.lower(), args.output)
+        else:
+            verify(args.zip, args.commit.lower(), args.arch, args.sha256.lower())
+            print("macOS preview ZIP structure and provenance matched (not a native run or signature verification).")
+    except (OSError, ValueError, RuntimeError, EOFError, TypeError, KeyError,
+            zipfile.BadZipFile, subprocess.SubprocessError) as e:
+        parser.exit(1, f"macOS preview {args.command} failed: {e}\n")
+
+
+if __name__ == "__main__":
+    main()

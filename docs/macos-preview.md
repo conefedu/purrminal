@@ -1,0 +1,37 @@
+# macOS 本地预览包 / Local macOS preview
+
+此流程只制作供本机验收的单架构 `.app` ZIP，不上传、不安装，也不使用发行证书。Apple Silicon 和 Intel 须分别用对应的原生机器运行。Linux 的合成包测试不代表在任何一台 Mac 上执行过。
+
+## 在原生 Mac 构建
+
+准备独立的测试账号、Git、Python 3.11+、对应架构的 Rust 工具链及含 macOS SDK 和 Metal 工具的 Xcode。先确认 `xcrun --sdk macosx --find metal` 和 `xcrun --sdk macosx --find metallib` 均可用。不要使用真实连接、密码库或日常配置。构建可能需要下载 Cargo.lock 锁定的依赖；如已缓存，可设置 `CARGO_NET_OFFLINE=true`。输出目录的父目录须存在，输出目录本身不能存在，也不能位于源码树内。
+
+在已审核提交的干净源码仓库里运行：
+
+```sh
+printf '已审核的完整提交 SHA: '; read -r commit
+out="$(mktemp -d)/preview"
+python3 tools/macos-preview.py build --commit "$commit" --output "$out"
+```
+
+构建从指定提交导出源码，使用独立的 Cargo 目标目录。它要求本机架构与 Rust host 相符、锁定依赖的 release 工作区测试通过，并在测试日志中确认本地 PTY 收到了输入。随后构建 release 二进制；如果依赖本机非系统动态库，则不产出 ZIP。预览包只包含以下内容：
+
+- `Purrminal Preview.app`：可执行文件、与项目版本相符的 Info.plist、项目双许可证和仓库已记录的第三方声明等。
+- `build-info.json`：已审核提交、目标架构、工具链、SDK、Cargo.lock 和最终可执行文件的 SHA-256。
+
+只做本机 ad hoc 签名，不访问 Apple 账号。脚本先重读 ZIP，再用系统工具在临时目录解包，验证包内应用签名并运行该副本的 `--help`。这些步骤成功才会写出 ZIP 及配套的 `.sha256`；测试与构建日志保存在输出目录，不随包发布。重复运行要给新目录。通过这些检查仍不能证明 GUI、输入法、升级流程或干净系统均可用。
+
+## 离线核验已有 ZIP
+
+在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。
+
+```sh
+python3 tools/macos-preview.py verify /path/to/preview.zip \
+  --commit "$commit" --arch arm64 --sha256 "$trusted_sha256"
+```
+
+Intel 包使用 `--arch x86_64`。此检查比对 ZIP 摘要、成员、权限、Info.plist、单架构 Mach-O 类型、锁文件与可执行文件摘要和许可证原文。只核对签名资源文件的存在，不认证签名身份，也不能证明二进制一定编译自所声明的源码。桌面平台准入须另外完成原生窗口、键盘/IME、PTY resize、Finder 启动及干净安装、升级、回滚等验收。
+
+维护者可运行 `python3 tools/check-macos-preview-package.py` 离线回归打包流程。该测试使用替代的 Xcode/Cargo 输出以及不可运行的 Mach-O 头，不能计为 macOS 构建或原生验收。
+
+本地 ad hoc 签名不是 Developer ID，也不代表已经公证。不要为运行这类预览关闭系统保护。准备面向用户分发时，应按 [Apple 的 macOS 分发说明](https://developer.apple.com/macos/distribution/)另行处理正式签名和公证。
