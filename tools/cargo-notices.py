@@ -97,6 +97,47 @@ def safe_git_path(name):
             and all(p not in ('', '.', '..') for p in name.split('/')))
 
 
+def supplement_upstream(pkg, vcs, field):
+    """A branch in a declared URL is a locator only, never a source revision."""
+    require(field in ('repository', 'homepage') and (field != 'homepage' or not pkg.get('repository')),
+            'ambiguous supplement repository field')
+    raw = pkg.get(field) or ''
+    if field == 'repository' and upstream_repository(raw):
+        return upstream_repository(raw)
+    root, _, tail = raw.partition('/tree/')
+    ref, _, subpath = tail.partition('/')
+    if (ref not in ('.', '..') and re.fullmatch(r'[A-Za-z0-9_.-]+', ref)
+            and safe_git_path(subpath) and subpath == vcs.get('path_in_vcs')):
+        return upstream_repository(root)
+    return None
+
+
+def git_blob(data):
+    return hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data, usedforsecurity=False).hexdigest()
+
+
+def upstream_manifest(record, original):
+    # Optional, reversible, byte-for-byte Windows checkout conversion ONLY.
+    # Never canonicalize TOML, strip whitespace/BOM, or normalize notice bodies.
+    if 'manifest_checkout' not in record:
+        return original
+    require(record['manifest_checkout'] == 'git-lf-crate-crlf', 'unknown manifest checkout conversion')
+    git = original.replace(b'\r\n', b'\n')
+    require(b'\r\n' in original and b'\r' not in git and git.replace(b'\n', b'\r\n') == original
+            and record['archive_manifest_sha256'] == sha(original)
+            and record['manifest_git_blob'] == git_blob(git), 'different or mixed-line-ending upstream manifest')
+    return git
+
+
+def notice_reference(path, manifest):
+    if not safe_git_path(path):
+        return False
+    file, ancestors = PurePosixPath(path), PurePosixPath(manifest).parents
+    return ((TITLE.fullmatch(file.name) and file.parent in ancestors)
+            or (file.parent.name.lower() in DIRS and file.parent.parent in ancestors
+                and file.name in {'APACHE', 'MIT'}))
+
+
 def load_supplement(src):
     # Read exclusively from the pinned git archive, never the generator's checkout.
     root = src / DATA_DIR
@@ -126,8 +167,9 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
             and record['declaration'] == info['license'], f'supplement package mismatch: {ident}')
     require(HEX160.fullmatch(rev) and vcs.get('git', {}).get('sha1') == rev
             and vcs['git'].get('dirty', False) is False, f'unclean or different upstream revision: {ident}')
+    git_manifest = upstream_manifest(record, manifest_orig)
     require(safe_git_path(manifest) and PurePosixPath(manifest).name == 'Cargo.toml'
-            and record['manifest_sha256'] == sha(manifest_orig), f'upstream manifest mismatch: {ident}')
+            and record['manifest_sha256'] == sha(git_manifest), f'upstream manifest mismatch: {ident}')
     # Old .cargo_vcs_info files omit the path. In that case the original manifest
     # was matched by exact Git blob to a unique Cargo.toml in the recorded tree.
     if 'path_in_vcs' in vcs:
@@ -137,14 +179,13 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
     docs = {}
     for row in record['notices']:
         path, key = row['path'], row['sha256']
-        require(safe_git_path(path) and TITLE.fullmatch(PurePosixPath(path).name)
-                and PurePosixPath(path).parent in PurePosixPath(manifest).parents
-                and path not in docs and HEX256.fullmatch(key), f'invalid upstream notice reference: {ident}')
+        require(notice_reference(path, manifest) and path not in docs and HEX256.fullmatch(key),
+                f'invalid upstream notice reference: {ident}')
         local = root / (key + '.txt')
         require(local.is_file() and not local.is_symlink() and local.stat().st_size <= LIMIT,
                 f'supplement text unavailable: {ident}/{path}')
         data = local.read_bytes()
-        blob = hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data, usedforsecurity=False).hexdigest()
+        blob = git_blob(data)
         require(data.strip() and sha(data) == key and blob == row['git_blob'],
                 f'supplement text digest mismatch: {ident}/{path}')
         blobs[key] = data
@@ -154,8 +195,22 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
     info['archive_review'] = list(info['review'])
     info['review'] = [r for r in info['review'] if r != 'no-package-license-text-detected']
     info['supplement'] = {'upstream': f'https://github.com/{upstream}/tree/{rev}',
-                          'package_manifest': manifest, 'manifest_sha256': sha(manifest_orig),
+                          'package_manifest': manifest, 'manifest_sha256': sha(git_manifest),
                           'files': docs}
+    if 'manifest_checkout' in record:
+        for k in ('manifest_checkout', 'manifest_git_blob', 'archive_manifest_sha256'):
+            info['supplement'][k] = record[k]
+    if 'repository_field' in record:
+        info['supplement']['repository_field'] = record['repository_field']
+    # Additional primary texts may be useful even when some declared alternatives
+    # are not backed by a full text in the pinned repository. Do not waive review.
+    if 'unverified_full_texts' in record:
+        missing = record['unverified_full_texts']
+        ids = set(re.findall(r'[A-Za-z0-9.+-]+', info['license'] or '')) - {'OR', 'WITH', 'AND'}
+        require(isinstance(missing, list) and missing and len(set(missing)) == len(missing)
+                and all(x in ids for x in missing), f'invalid partial-text review: {ident}')
+        info['supplement']['unverified_full_texts'] = missing
+        info['review'].append('upstream-full-texts-incomplete')
 
 
 def crate_info(path, name, version, expected, blobs, supplement=None, supplement_root=None):
@@ -194,8 +249,9 @@ def crate_info(path, name, version, expected, blobs, supplement=None, supplement
                 require('.cargo_vcs_info.json' in files and 'Cargo.toml.orig' in files
                         and (supplement['name'], supplement['version']) == (name, version),
                         f'missing supplemental package identity: {ident}')
-                add_supplement(supplement, info, expected, upstream_repository(pkg.get('repository')),
-                               json.loads(get('.cargo_vcs_info.json')), get('Cargo.toml.orig'), supplement_root, blobs)
+                vcs = json.loads(get('.cargo_vcs_info.json'))
+                repo = supplement_upstream(pkg, vcs, supplement.get('repository_field', 'repository'))
+                add_supplement(supplement, info, expected, repo, vcs, get('Cargo.toml.orig'), supplement_root, blobs)
             return {'source': REGISTRY, 'crate_sha256': expected, **info}
 
 
@@ -280,7 +336,16 @@ def write_zip(path, manifest, blobs):
             z.writestr(entry, data)
 
 
-def generate(commit, cache, output):
+def review_rows(manifest):
+    for pkg in sorted(manifest['packages'], key=lambda p: (p['name'], p['version'])):
+        if not pkg['review']:
+            continue
+        missing = pkg.get('supplement', {}).get('unverified_full_texts', [])
+        extra = '; missing full texts: ' + ', '.join(missing) if missing else ''
+        yield f"{pkg['name']} {pkg['version']}: {', '.join(pkg['review'])}{extra}"
+
+
+def generate(commit, cache, output, list_review=False):
     require(re.fullmatch('[a-f0-9]{40}', commit) and
             readout('git', 'rev-parse', '--verify', f'{commit}^{{commit}}', cwd=ROOT).strip() == commit,
             'supply the full reviewed commit present in this checkout')
@@ -305,6 +370,9 @@ def generate(commit, cache, output):
     print(f"{target}: {len(manifest['packages'])} packages, {len(blobs)} distinct texts, "
           f"{supplied} packages with pinned upstream texts, "
           f"{pending} packages with an automatic review flag. NOT legal or release clearance.\n{output}")
+    if list_review:
+        for line in review_rows(manifest):
+            print(line)
     return pending
 
 
@@ -314,9 +382,10 @@ def main():
     ap.add_argument('--crate-cache', required=True, type=Path)
     ap.add_argument('--output', required=True, type=Path)
     ap.add_argument('--fail-on-review', action='store_true', help='write a completed inventory but exit 2 if flagged')
+    ap.add_argument('--list-review', action='store_true', help='print pending packages, reasons and incomplete terms')
     args = ap.parse_args()
     try:
-        pending = generate(args.commit.lower(), args.crate_cache, args.output)
+        pending = generate(args.commit.lower(), args.crate_cache, args.output, args.list_review)
         return 2 if pending and args.fail_on_review else 0
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as e:
         print('Cargo notice inventory failed:', e, file=sys.stderr)

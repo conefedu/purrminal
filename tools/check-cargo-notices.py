@@ -100,9 +100,11 @@ class Checks(unittest.TestCase):
                                  {'.cargo_vcs_info.json': b'{"git":{"sha1":"main"}}'})
         self.assertNotIn('upstream_review_hint', info)
 
-    def supplemental_fixture(self, *, dirty=False, declaration=b'license="MIT"'):
+    def supplemental_fixture(self, *, dirty=False, declaration=b'license="MIT"', orig=None):
         rev = 'b' * 40
-        orig, text = b'[package]\nname="example"\n', b'fixture-only original text\r\n'
+        if orig is None:
+            orig = b'[package]\nname="example"\n'
+        text = b'fixture-only original text\r\n'
         path, digest = self.make_crate(declaration + b'\nrepository="https://github.com/example/lib"', {
             'Cargo.toml.orig': orig,
             '.cargo_vcs_info.json': json.dumps({'git': {'sha1': rev, 'dirty': dirty},
@@ -161,6 +163,65 @@ class Checks(unittest.TestCase):
         (self.work / (row['notices'][0]['sha256'] + '.txt')).write_bytes(b'other text')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)
+
+    def test_uniform_git_checkout_is_reversible_and_digests_both_manifests(self):
+        git = b'[package]\nname="example"\n'; original = git.replace(b'\n', b'\r\n')
+        path, digest, row, _ = self.supplemental_fixture(orig=original)
+        self.assertNotEqual(row['manifest_sha256'], inventory.sha(git))
+        row.update(manifest_checkout='git-lf-crate-crlf', manifest_git_blob=inventory.git_blob(git),
+                   archive_manifest_sha256=inventory.sha(original), manifest_sha256=inventory.sha(git))
+        got = inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)['supplement']
+        self.assertEqual(got['manifest_git_blob'], inventory.git_blob(git))
+        self.assertEqual(got['archive_manifest_sha256'], inventory.sha(original))
+        for field in ('manifest_git_blob', 'archive_manifest_sha256', 'manifest_sha256', 'manifest_checkout'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, field: '0' * 64}, self.work)
+        # Even a matching normalized checksum is not sufficient for mixed EOLs/bare CRs.
+        for bad in [git, b'[package]\r\nname="example"\n', b'[package]\rname="example"\r\n']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inventory.upstream_manifest({**row, 'archive_manifest_sha256': inventory.sha(bad)}, bad)
+
+    def test_declared_subtree_is_locator_not_ref_for_source(self):
+        url = 'https://github.com/example/lib/tree/trunk/crates/example'
+        vcs = {'path_in_vcs': 'crates/example'}
+        self.assertEqual(inventory.supplement_upstream({'repository': url}, vcs, 'repository'), 'example/lib')
+        self.assertEqual(inventory.supplement_upstream({'homepage': url}, vcs, 'homepage'), 'example/lib')
+        for unsafe in (url + '/other', url + '?x', url.replace('trunk', '..'), url.replace('github.com', 'example.org'),
+                       url.replace('github.com', 'me@github.com'), url.replace('/tree/', '/blob/')):
+            with self.subTest(unsafe=unsafe):
+                self.assertIsNone(inventory.supplement_upstream({'repository': unsafe}, vcs, 'repository'))
+        self.assertIsNone(inventory.supplement_upstream({'repository': url}, {}, 'repository'))
+        self.assertIsNone(inventory.supplement_upstream({'homepage': 'https://github.com/example/lib'}, vcs, 'homepage'))
+        with self.assertRaises(ValueError):
+            inventory.supplement_upstream({'repository': 'different-source', 'homepage': url}, vcs, 'homepage')
+
+    def test_ancestor_license_directories_do_not_include_neighbor_packages(self):
+        manifest = 'crates/example/Cargo.toml'
+        for valid in ('license/MIT', 'crates/License/APACHE', 'crates/example/LICENSE-MIT'):
+            self.assertTrue(inventory.notice_reference(valid, manifest))
+        for bad in ('neighbor/license/MIT', 'crates/other/license/MIT', '../license/MIT', '/license/MIT',
+                    'license/misc/MIT', 'license/src.rs', 'vendor/LICENSE', 'crates/example/LIC/other'):
+            self.assertFalse(inventory.notice_reference(bad, manifest))
+
+    def test_partial_terms_are_evidence_not_clearance(self):
+        path, digest, row, _ = self.supplemental_fixture(declaration=b'license="MIT/Apache-2.0"')
+        row.update(declaration='MIT/Apache-2.0', unverified_full_texts=['Apache-2.0'])
+        info = inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)
+        self.assertEqual(info['archive_review'], ['no-package-license-text-detected'])
+        self.assertEqual(info['review'], ['upstream-full-texts-incomplete'])
+        self.assertEqual(info['supplement']['unverified_full_texts'], ['Apache-2.0'])
+        for bad in ([], ['other'], ['MIT','MIT'], 'MIT'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, 'unverified_full_texts':bad}, self.work)
+
+    def test_printable_review_rows_preserve_strict_pending_entries(self):
+        rows = [{'name': 'z', 'version': '2', 'review': ['upstream-full-texts-incomplete'],
+                 'supplement': {'unverified_full_texts': ['Apache-2.0']}},
+                {'name': 'ready', 'version': '3', 'review': []},
+                {'name': 'a', 'version': '1', 'review': ['no-package-license-text-detected']}]
+        self.assertEqual(list(inventory.review_rows({'packages': rows})), [
+            'a 1: no-package-license-text-detected',
+            'z 2: upstream-full-texts-incomplete; missing full texts: Apache-2.0'])
 
     def test_empty_legacy_or_duplicate_catalog(self):
         self.assertEqual(inventory.load_supplement(self.work), ({}, None))

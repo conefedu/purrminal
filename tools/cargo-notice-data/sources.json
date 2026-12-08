@@ -119,6 +119,105 @@
       ]
     },
     {
+      "name": "gpu-alloc",
+      "version": "0.6.2",
+      "crate_sha256": "45cf04b2726f02df5508c6de726acdc90cdf97ac771a9a0ffd8ba10a6e696bf9",
+      "repository": "zakarumych/gpu-alloc",
+      "revision": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+      "manifest": "gpu-alloc/Cargo.toml",
+      "manifest_sha256": "4cbf0d12b6510e60169073dc99cce51e7136847b2865fa323470133b1c5722d1",
+      "declaration": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "path": "COPYING",
+          "git_blob": "1787983c037783b8855a688f5d9c0b6a2ec30b40",
+          "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314"
+        },
+        {
+          "path": "license/APACHE",
+          "git_blob": "690245e2787c89e4332ff4c674112bea22dc41e3",
+          "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08"
+        },
+        {
+          "path": "license/MIT",
+          "git_blob": "3746e3bb20fc30b6f07688c561b87ee1eb7a439d",
+          "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879"
+        }
+      ],
+      "manifest_checkout": "git-lf-crate-crlf",
+      "archive_manifest_sha256": "5c9a324870b38b37deca2de624a477ce63b9a46212c53d344dcab120b75d0ce0",
+      "manifest_git_blob": "ca449ed814f041cb4a9ece3410bbaee7915dfc01",
+      "unverified_full_texts": [
+        "Apache-2.0"
+      ]
+    },
+    {
+      "name": "gpu-alloc-ash",
+      "version": "0.7.1",
+      "crate_sha256": "643756f08ef6def813c776199e4766596395a4c6530373c9a4374a64de2f53a1",
+      "repository": "zakarumych/gpu-alloc",
+      "revision": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+      "manifest": "ash/Cargo.toml",
+      "manifest_sha256": "9f1ee78e17e189eb79dcc44e46a20b273a3853d2b0e1aaeff92159354bd06fd1",
+      "declaration": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "path": "COPYING",
+          "git_blob": "1787983c037783b8855a688f5d9c0b6a2ec30b40",
+          "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314"
+        },
+        {
+          "path": "license/APACHE",
+          "git_blob": "690245e2787c89e4332ff4c674112bea22dc41e3",
+          "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08"
+        },
+        {
+          "path": "license/MIT",
+          "git_blob": "3746e3bb20fc30b6f07688c561b87ee1eb7a439d",
+          "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879"
+        }
+      ],
+      "manifest_checkout": "git-lf-crate-crlf",
+      "archive_manifest_sha256": "1cc016f2ebbc21df00422a0e0daa15f19650dd387ec81913ed06fc260fef9089",
+      "manifest_git_blob": "2e5f1eb05eb6d6fe91b049f9b8c656c9d75b205e",
+      "unverified_full_texts": [
+        "Apache-2.0"
+      ]
+    },
+    {
+      "name": "gpu-alloc-types",
+      "version": "0.3.1",
+      "crate_sha256": "b2bbed164dd10ed526c2e4fe3e721ca4a71c61730e5aafac6844b417b3227058",
+      "repository": "zakarumych/gpu-alloc",
+      "revision": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+      "manifest": "types/Cargo.toml",
+      "manifest_sha256": "142b2a2b41c02866d189200da1b3fe9cdcd8120047eb9f9adde204a097c9d467",
+      "declaration": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "path": "COPYING",
+          "git_blob": "1787983c037783b8855a688f5d9c0b6a2ec30b40",
+          "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314"
+        },
+        {
+          "path": "license/APACHE",
+          "git_blob": "690245e2787c89e4332ff4c674112bea22dc41e3",
+          "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08"
+        },
+        {
+          "path": "license/MIT",
+          "git_blob": "3746e3bb20fc30b6f07688c561b87ee1eb7a439d",
+          "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879"
+        }
+      ],
+      "manifest_checkout": "git-lf-crate-crlf",
+      "archive_manifest_sha256": "1b01a661d9e5ed74a93f264d5d5455921570e9bb25f679c8d6d2263133267f62",
+      "manifest_git_blob": "beb6539a33812b79ccdbe3a969854d282504d911",
+      "unverified_full_texts": [
+        "Apache-2.0"
+      ]
+    },
+    {
       "name": "lyon",
       "version": "1.0.19",
       "crate_sha256": "bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7",
@@ -227,6 +326,31 @@
           "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
         }
       ]
+    },
+    {
+      "name": "naga",
+      "version": "25.0.1",
+      "crate_sha256": "2b977c445f26e49757f9aca3631c3b8b836942cb278d69a92e7b80d3b24da632",
+      "repository": "gfx-rs/wgpu",
+      "revision": "060a779fc5f56560215ea84bda70278cbbd31e72",
+      "manifest": "naga/Cargo.toml",
+      "manifest_sha256": "62b0039a005df63e7be44e9ad2fd29a4162cca942cf4441485034dfd5d3ccfde",
+      "declaration": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "path": "LICENSE.APACHE",
+          "git_blob": "d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "LICENSE.MIT",
+          "git_blob": "4699691b8ed37738afcbcd591c91f7759472c3d0",
+          "sha256": "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4"
+        }
+      ],
+      "manifest_checkout": "git-lf-crate-crlf",
+      "archive_manifest_sha256": "c28f6a48bc9bb9c3f39e4abab6e8394bdb5770c35ae558cb988e84b02c33730e",
+      "manifest_git_blob": "6499e77095b479811f001504e99e96b65caa8b6f"
     },
     {
       "name": "pathfinder_simd",
@@ -380,6 +504,26 @@
       ]
     },
     {
+      "name": "svg_fmt",
+      "version": "0.4.5",
+      "crate_sha256": "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb",
+      "repository": "nical/rust_debug",
+      "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "manifest": "svg_fmt/Cargo.toml",
+      "manifest_sha256": "1ec9c98196c4e873d78f2e07c0803679266835efb6ecd223f0bc67a4ae39ed29",
+      "declaration": "MIT/Apache-2.0",
+      "notices": [
+        {
+          "path": "LICENSE",
+          "git_blob": "9ad7b40bcf7bb89a9866e5e2e8fdb370fb528e36",
+          "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1"
+        }
+      ],
+      "unverified_full_texts": [
+        "Apache-2.0"
+      ]
+    },
+    {
       "name": "taffy",
       "version": "0.9.0",
       "crate_sha256": "a13e5d13f79d558b5d353a98072ca8ca0e99da429467804de959aa8c83c9a004",
@@ -445,6 +589,33 @@
           "git_blob": "122b7734602689689ba95a48f5277d66f767e83c",
           "sha256": "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e"
         }
+      ]
+    },
+    {
+      "name": "zune-inflate",
+      "version": "0.2.54",
+      "crate_sha256": "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02",
+      "repository": "etemesi254/zune-image",
+      "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+      "manifest": "zune-inflate/Cargo.toml",
+      "manifest_sha256": "a7e3d8fd82218e7f9f2172d41a048e4879abc81228589539e1ec750d72811f90",
+      "declaration": "MIT OR Apache-2.0 OR Zlib",
+      "notices": [
+        {
+          "path": "LICENSE-ZLIB",
+          "git_blob": "582ec653390adaf4893b71f3e113a6ac4d392463",
+          "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352"
+        },
+        {
+          "path": "LICENSE.md",
+          "git_blob": "ee9ce454f54f6dfd13d10218af4178f07497fde0",
+          "sha256": "e870d7fd7819a9f0453c62798cb52ae95d148a8c91dc2de1d983f997143c72de"
+        }
+      ],
+      "repository_field": "homepage",
+      "unverified_full_texts": [
+        "Apache-2.0",
+        "MIT"
       ]
     }
   ]
