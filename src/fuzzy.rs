@@ -18,16 +18,19 @@ const WORD_START: i32 = 20;
 const FIRST_CHAR: i32 = 12;
 const GAP_OPEN: i32 = 3;
 const GAP_EXTEND: i32 = 1;
+const GAP_CAP: i32 = 20;
 const LEADING_MAX: i32 = 9;
 /// Candidates longer than this are matched on their prefix only.
 const MAX_CANDIDATE: usize = 256;
+// Traceback stores candidate indices in one byte.
+const _: () = assert!(MAX_CANDIDATE <= u8::MAX as usize + 1);
 
 fn is_separator(c: char) -> bool {
     c.is_whitespace() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':' | '@' | '(' | ')' | '[' | ']' | ',' | '·')
 }
 
 fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
 /// Word-start bonus for every candidate position.
@@ -51,69 +54,67 @@ fn boundaries(chars: &[char]) -> Vec<bool> {
 
 /// Match one whitespace-free `query` against `candidate`.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let q: Vec<char> = query.chars().map(fold).collect();
-    if q.is_empty() {
+    if query.is_empty() {
         return Some(FuzzyMatch { score: 0, positions: Vec::new() });
     }
+    // Reject a nonmatch without allocating either input. Success also proves
+    // the query fits the candidate cap, including for a very long pasted query.
+    let mut chars = candidate.chars().take(MAX_CANDIDATE);
+    if !query.chars().map(fold).all(|qc| chars.any(|cc| fold(cc) == qc)) {
+        return None;
+    }
+    let q: Vec<char> = query.chars().map(fold).collect();
     let raw: Vec<char> = candidate.chars().take(MAX_CANDIDATE).collect();
     let c: Vec<char> = raw.iter().copied().map(fold).collect();
     let (n, m) = (q.len(), c.len());
-    if n > m {
-        return None;
-    }
-    // Quick reject: is it a subsequence at all?
-    {
-        let mut it = c.iter();
-        if !q.iter().all(|qc| it.any(|cc| cc == qc)) {
-            return None;
-        }
-    }
     let word = boundaries(&raw);
     const NONE: i32 = i32::MIN / 2;
-    // best[i][j]: best score with q[i] matched at c[j]; from[i][j]: previous j.
-    let mut best = vec![vec![NONE; m]; n];
-    let mut from = vec![vec![usize::MAX; m]; n];
+    // Only adjacent score rows are needed. Keep one byte per predecessor for
+    // traceback; the first row has no predecessors.
+    let mut prev = vec![NONE; m];
+    let mut from = vec![0_u8; (n - 1) * m];
     for j in 0..m {
-        if c[j] != q[0] {
-            continue;
+        if c[j] == q[0] {
+            let mut s = MATCH;
+            if word[j] { s += WORD_START; }
+            if j == 0 { s += FIRST_CHAR; }
+            prev[j] = s - (j as i32).min(LEADING_MAX);
         }
-        let mut s = MATCH;
-        if word[j] { s += WORD_START; }
-        if j == 0 { s += FIRST_CHAR; }
-        s -= (j as i32).min(LEADING_MAX);
-        best[0][j] = s;
     }
+    let mut next = if n > 1 { vec![NONE; m] } else { Vec::new() };
     for i in 1..n {
+        // A nonadjacent link k -> j has two possible scores. Before adding
+        // MATCH/word bonuses they are:
+        //   prev[k] + k*EXTEND - (j-2)*EXTEND - OPEN   (growing gap)
+        //   prev[k] - CAP*EXTEND - OPEN                (capped gap)
+        // The real score is their maximum. The j-dependent terms are constant
+        // across predecessors, so prefix maxima replace rescanning k for each j.
+        // Reverse(k) preserves the original leftmost-predecessor tie break.
+        use std::cmp::Reverse;
+        let mut growing = None;
+        let mut capped = None;
+        next.fill(NONE);
         for j in i..m {
-            if c[j] != q[i] {
-                continue;
-            }
-            let base = MATCH + if word[j] { WORD_START } else { 0 };
-            let mut top = NONE;
-            let mut arg = usize::MAX;
-            for k in (i - 1)..j {
-                let prev = best[i - 1][k];
-                if prev == NONE {
-                    continue;
-                }
-                let gap = j - k - 1;
-                let link = if gap == 0 {
-                    CONSECUTIVE
-                } else {
-                    -(GAP_OPEN + GAP_EXTEND * (gap as i32 - 1).min(20))
-                };
-                if prev + link > top {
-                    top = prev + link;
-                    arg = k;
+            if j >= 2 {
+                let k = j - 2;
+                if prev[k] != NONE {
+                    growing = growing.max(Some((prev[k] + k as i32 * GAP_EXTEND, Reverse(k))));
+                    capped = capped.max(Some((prev[k], Reverse(k))));
                 }
             }
-            if arg != usize::MAX {
-                best[i][j] = top + base;
-                from[i][j] = arg;
+            if c[j] != q[i] { continue; }
+            let consecutive = (prev[j - 1] != NONE)
+                .then(|| (prev[j - 1] + CONSECUTIVE, Reverse(j - 1)));
+            let linear = growing.map(|(s, k)| (s - (j as i32 - 2) * GAP_EXTEND - GAP_OPEN, k));
+            let flat = capped.map(|(s, k)| (s - GAP_CAP * GAP_EXTEND - GAP_OPEN, k));
+            if let Some((top, Reverse(k))) = consecutive.max(linear).max(flat) {
+                next[j] = top + MATCH + if word[j] { WORD_START } else { 0 };
+                from[(i - 1) * m + j] = k as u8;
             }
         }
+        std::mem::swap(&mut prev, &mut next);
     }
-    let (end, &score) = best[n - 1].iter().enumerate().max_by_key(|&(j, s)| (*s, std::cmp::Reverse(j)))?;
+    let (end, &score) = prev.iter().enumerate().max_by_key(|&(j, s)| (*s, std::cmp::Reverse(j)))?;
     if score == NONE {
         return None;
     }
@@ -122,7 +123,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     for i in (0..n).rev() {
         positions[i] = j;
         if i > 0 {
-            j = from[i][j];
+            j = usize::from(from[(i - 1) * m + j]);
         }
     }
     // Shorter candidates win ties: "Copy" over "Copy current path" for "copy".
@@ -193,6 +194,8 @@ mod tests {
     fn case_insensitive() {
         assert!(fuzzy_match("SPLIT", "split right").is_some());
         assert!(fuzzy_match("split", "SPLIT RIGHT").is_some());
+        // The ASCII fast path must not change the existing Unicode fold.
+        assert_eq!(fuzzy_match("ki", "Kİ").unwrap().positions, vec![0, 1]);
     }
 
     #[test]
@@ -248,9 +251,69 @@ mod tests {
         assert_eq!(highlight_runs("ab", &[]), vec![("ab".to_string(), false)]);
     }
 
+    /// Enumerate complete alignments without using the prefix maximum algorithm.
+    /// Equal totals prefer the earliest end, then its earliest predecessor, etc.
+    fn exhaustive(query: &str, candidate: &str) -> Option<FuzzyMatch> {
+        let raw: Vec<_> = candidate.chars().take(MAX_CANDIDATE).collect();
+        let words = boundaries(&raw);
+        let mut paths = vec![FuzzyMatch { score: 0, positions: Vec::new() }];
+        for ch in query.chars().map(fold) {
+            let mut next = Vec::new();
+            for path in &paths {
+                let last = path.positions.last().copied();
+                for j in last.map_or(0, |k| k + 1)..raw.len() {
+                    if fold(raw[j]) != ch { continue; }
+                    let link = match last {
+                        None => if j == 0 { FIRST_CHAR } else { -(j as i32).min(LEADING_MAX) },
+                        Some(k) if j == k + 1 => CONSECUTIVE,
+                        Some(k) => -GAP_OPEN - GAP_EXTEND * ((j - k - 2) as i32).min(GAP_CAP),
+                    };
+                    let mut positions = path.positions.clone();
+                    positions.push(j);
+                    next.push(FuzzyMatch {
+                        score: path.score + link + MATCH + if words[j] { WORD_START } else { 0 },
+                        positions,
+                    });
+                }
+            }
+            paths = next;
+        }
+        let mut best = paths.into_iter().max_by(|a, b| a.score.cmp(&b.score)
+            .then_with(|| b.positions.iter().rev().cmp(a.positions.iter().rev())))?;
+        if !best.positions.is_empty() {
+            best.score -= ((raw.len() - best.positions.len()) as i32).min(24) / 4;
+        }
+        Some(best)
+    }
+
+    #[test]
+    fn exact_scores_and_tie_positions_match_exhaustive_alignment() {
+        for mask in 0..(1 << 8) {
+            let candidate: String = (0..8).map(|bit| {
+                if mask & (1 << bit) == 0 { 'a' } else { 'B' }
+            }).collect();
+            for query in ["a", "ab", "BA", "aba", "bbab", "aaaa"] {
+                assert_eq!(fuzzy_match(query, &candidate), exhaustive(query, &candidate),
+                    "{query:?} against {candidate:?}");
+            }
+        }
+        // Just below, exactly at and beyond the capped gap cost; exercise
+        // distant ties, mixed case and Unicode character (not byte) offsets.
+        for gap in [0, 1, 19, 20, 21, 22, 23, 80, 248] {
+            let candidate = format!("aA-界{}abA界", ".".repeat(gap));
+            for query in ["Aa", "aab", "a界", "界a界", "aA界", "xyz"] {
+                assert_eq!(fuzzy_match(query, &candidate), exhaustive(query, &candidate),
+                    "{query:?} against gap {gap}");
+            }
+        }
+    }
+
     #[test]
     fn very_long_candidates_do_not_panic() {
         let long = "a".repeat(10_000);
         assert!(fuzzy_match("aaa", &long).is_some());
+        let exact = "a".repeat(MAX_CANDIDATE);
+        assert_eq!(fuzzy_match(&exact, &long).unwrap().positions, (0..MAX_CANDIDATE).collect::<Vec<_>>());
+        assert!(fuzzy_match(&long, &long).is_none());
     }
 }
