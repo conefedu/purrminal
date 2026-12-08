@@ -22,10 +22,26 @@ python3 tools/cargo-notices.py --commit "$PIN" --crate-cache "$CACHE" \
 - `review` 非空表示存在机械检查不能确认的项目，例如只查到许可标识没有找到包级原文。可以从归档内的 `inventory.json` 过滤这些行；可用时 `upstream_review_hint` 提供包作者填报的公开上游仓库和固定提交，供人工核对，**不是已经验证的来源**。记录审核到的具体路径、版本、文本及证据，不要用通用模板代替原作者声明。
 - 默认生成清单后退出 0；使用 `--fail-on-review` 时，有待核实项则保留完整清单并退出 2。输入错误或不完整导致退出 1，不创建或覆盖结果文件。没有自动标记也**不等同于**全部授权义务或兼容性已经审核。
 
+### 依赖包本身未附原文时
+
+仅在指定的 Purrminal 提交包含[固定来源目录](../tools/cargo-notice-data/sources.json)时，生成器才使用该提交附带的补充原文；**不联网，不从当前工作区补入，不使用另一个版本的声明**。对于每条记录，它将包名、版本、锁定归档 SHA-256、原许可字段、仓库和干净的 Git 提交绑定在一起。上游清单必须与已校验归档内的 `Cargo.toml.orig` 匹配；记录了 `path_in_vcs` 的包还须匹配包路径。收录的文件来自该清单所在目录或其祖先的许可证文件，逐一核对 Git blob ID 和 SHA-256。任何已适用记录不匹配都中止生成，不静默跳过。
+
+生成结果中的 `files` 仍只表示包内文件。`archive_review` 保留包内原文缺失的事实；`supplement` 单独记录上游提交、清单路径及补充文件的原路径、Git blob ID 和 SHA-256。只消除“未找到包级许可原文”这一项，其他复核项保持原样。上游仓库的声明不等于对仓库内每个文件的许可判定。
+
+**独立复核一条记录：** 从对应的公开上游取得列明的提交，在其检出目录中运行以下只读命令（`REV`、`MANIFEST`、`NOTICE` 取自对应记录）。检查清单和原文的 SHA-256、原文的 Git blob ID，并将清单与已核对摘要的 `.crate` 中 `Cargo.toml.orig` 的原始字节比对。
+
+```sh
+git cat-file blob "$REV:$MANIFEST" | sha256sum
+git rev-parse "$REV:$NOTICE"
+git cat-file blob "$REV:$NOTICE" | sha256sum
+```
+
 本工具只覆盖未打预览补丁的**原生默认 Cargo 依赖图**。单独检查 X11 预览的 GPUI 补丁、系统／SDK 动态库、构建中生成或另行下载的材料、内嵌非 Cargo 组件、字体与主题；必须针对实际出货变体重新核对。不以这里的 ZIP 替代平台预览包原有的许可原文，也不以它代替签名、应用构建、桌面验收或正式发行批准。
 
 ## 已复现的 Linux 基线
 
 对 [432c72d](https://github.com/conefedu/purrminal/commit/432c72da6920ac9024956a66a3e69c1e9d4503ec) 的 `x86_64-unknown-linux-gnu` 原生默认目标，清单包含 **655 个包**（643 个逐一核对摘要的 crates.io 包、11 个工作区包、1 个提交内的 vendored 包），保留 **414 份不同的原文**。其中 **34 个包**未自动识别到包级许可原文，须继续审核。这不是说这些包缺少许可。普通模式及 `--fail-on-review` 在相同工具链上独立运行，两份 ZIP 逐字节相同，后者按预期退出 2。
+
+在相同 Linux 依赖图（以 `44d40f3` 的源码和锁文件为基线）复测补充目录，两次独立生成的 ZIP 逐字节一致：**23 个**包增加了固定上游来源，全部 655 个条目共引用 **420 份**不同原文。其余 **11 个**依赖的包级原文仍需核对：`convert_case`、`gpu-alloc`、`gpu-alloc-ash`、`gpu-alloc-types`、`hexf-parse`、`naga`、`pathfinder_geometry`、`russh-util`、`seahash`、`svg_fmt`、`zune-inflate`。未采用脏提交的线索、不同的原始清单或不完整的来源替代缺失证据。其他平台、嵌入材料以及人工许可审阅仍是独立要求。
 
 测试工具本身：`python3 tools/check-cargo-notices.py`。小型临时 Cargo 项目验证依赖边和目标选择；合成 `.crate` 检查内容摘要、许可原文字节、去重、未审项、固定来源线索和不覆盖行为，不需要编译桌面应用。

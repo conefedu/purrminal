@@ -19,6 +19,9 @@ REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 LIMIT = 4 * 1024 * 1024  # Per notice; never silently truncate or drop large files.
 TITLE = re.compile(r'(?:licen[cs]es?|copying|copyright|notices?)(?:[. _-].*)?', re.I)
 DIRS = {'licenses', 'licences', 'license', 'licence', 'notices'}
+DATA_DIR = Path('tools/cargo-notice-data')
+HEX256 = re.compile(r'[a-f0-9]{64}')
+HEX160 = re.compile(r'[a-f0-9]{40}')
 PROJECT_NOTICES = ('LICENSE-APACHE', 'LICENSE-MIT', 'THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES.md',
                    'crates/purrminal-themes/README.md', 'patches/LICENSE-GPUI-APACHE-2.0.txt',
                    'patches/xattr-0.2.3/LICENSE-APACHE', 'patches/xattr-0.2.3/LICENSE-MIT')
@@ -84,7 +87,78 @@ def package_info(pkg, paths, get, blobs):
     return {'license': pkg.get('license'), 'license_file': raw, 'files': files, 'review': issues}
 
 
-def crate_info(path, name, version, expected, blobs):
+def upstream_repository(raw):
+    m = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?', raw or '')
+    return '/'.join(m.groups()) if m and all(p not in ('.', '..') for p in m.groups()) else None
+
+
+def safe_git_path(name):
+    return (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.+ /-]+', name)
+            and all(p not in ('', '.', '..') for p in name.split('/')))
+
+
+def load_supplement(src):
+    # Read exclusively from the pinned git archive, never the generator's checkout.
+    root = src / DATA_DIR
+    if not os.path.lexists(root):
+        return {}, None  # Earlier project commits have no supplemental evidence.
+    require(root.resolve(strict=True) == root and root.is_dir(), 'invalid supplement directory')
+    catalog = root / 'sources.json'
+    require(catalog.is_file() and not catalog.is_symlink() and catalog.stat().st_size <= LIMIT,
+            'supplement catalog unavailable')
+    raw = catalog.read_bytes()
+    doc = json.loads(raw)
+    require(doc['format'] == 1 and isinstance(doc['packages'], list), 'unsupported supplement catalog')
+    rows = {}
+    for row in doc['packages']:
+        key = (row['name'], row['version'])
+        require(key not in rows, f'duplicate supplement for {key}')
+        rows[key] = row
+    return rows, sha(raw)
+
+
+def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, blobs):
+    """Bind a curated copy to this exact crate, not to a similarly named project."""
+    ident = f"{record['name']}-{record['version']}"
+    rev, manifest = record['revision'], record['manifest']
+    require('no-package-license-text-detected' in info['review'], f'unexpected supplement: {ident}')
+    require(record['crate_sha256'] == archive and upstream and record['repository'] == upstream
+            and record['declaration'] == info['license'], f'supplement package mismatch: {ident}')
+    require(HEX160.fullmatch(rev) and vcs.get('git', {}).get('sha1') == rev
+            and vcs['git'].get('dirty', False) is False, f'unclean or different upstream revision: {ident}')
+    require(safe_git_path(manifest) and PurePosixPath(manifest).name == 'Cargo.toml'
+            and record['manifest_sha256'] == sha(manifest_orig), f'upstream manifest mismatch: {ident}')
+    # Old .cargo_vcs_info files omit the path. In that case the original manifest
+    # was matched by exact Git blob to a unique Cargo.toml in the recorded tree.
+    if 'path_in_vcs' in vcs:
+        prefix = vcs['path_in_vcs']
+        require(manifest == (f'{prefix}/Cargo.toml' if prefix else 'Cargo.toml'),
+                f'upstream package path mismatch: {ident}')
+    docs = {}
+    for row in record['notices']:
+        path, key = row['path'], row['sha256']
+        require(safe_git_path(path) and TITLE.fullmatch(PurePosixPath(path).name)
+                and PurePosixPath(path).parent in PurePosixPath(manifest).parents
+                and path not in docs and HEX256.fullmatch(key), f'invalid upstream notice reference: {ident}')
+        local = root / (key + '.txt')
+        require(local.is_file() and not local.is_symlink() and local.stat().st_size <= LIMIT,
+                f'supplement text unavailable: {ident}/{path}')
+        data = local.read_bytes()
+        blob = hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data, usedforsecurity=False).hexdigest()
+        require(data.strip() and sha(data) == key and blob == row['git_blob'],
+                f'supplement text digest mismatch: {ident}/{path}')
+        blobs[key] = data
+        docs[path] = {'sha256': key, 'git_blob': blob}
+    require(any(re.match(r'(?:licen[cs]e|copying)', PurePosixPath(p).name, re.I) for p in docs),
+            f'supplement has no license text: {ident}')
+    info['archive_review'] = list(info['review'])
+    info['review'] = [r for r in info['review'] if r != 'no-package-license-text-detected']
+    info['supplement'] = {'upstream': f'https://github.com/{upstream}/tree/{rev}',
+                          'package_manifest': manifest, 'manifest_sha256': sha(manifest_orig),
+                          'files': docs}
+
+
+def crate_info(path, name, version, expected, blobs, supplement=None, supplement_root=None):
     ident = f'{name}-{version}'
     with path.open('rb') as stream:
         require(hashlib.file_digest(stream, 'sha256').hexdigest() == expected, f'locked crate digest mismatch: {ident}')
@@ -111,13 +185,17 @@ def crate_info(path, name, version, expected, blobs):
             # Save reviewers a lookup, but never fetch a URL or follow instructions
             # in the package. Only plain public GitHub coordinates may enter the ZIP.
             if info['review'] and '.cargo_vcs_info.json' in files:
-                repo = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?',
-                                    pkg.get('repository') or '')
+                repo = upstream_repository(pkg.get('repository'))
                 vcs = json.loads(get('.cargo_vcs_info.json'))
                 rev = vcs.get('git', {}).get('sha1', '')
-                if (repo and all(part not in ('.', '..') for part in repo.groups())
-                        and isinstance(rev, str) and re.fullmatch('[a-f0-9]{40}', rev)):
-                    info['upstream_review_hint'] = f'https://github.com/{repo[1]}/{repo[2]}/tree/{rev}'
+                if repo and isinstance(rev, str) and HEX160.fullmatch(rev):
+                    info['upstream_review_hint'] = f'https://github.com/{repo}/tree/{rev}'
+            if supplement is not None:
+                require('.cargo_vcs_info.json' in files and 'Cargo.toml.orig' in files
+                        and (supplement['name'], supplement['version']) == (name, version),
+                        f'missing supplemental package identity: {ident}')
+                add_supplement(supplement, info, expected, upstream_repository(pkg.get('repository')),
+                               json.loads(get('.cargo_vcs_info.json')), get('Cargo.toml.orig'), supplement_root, blobs)
             return {'source': REGISTRY, 'crate_sha256': expected, **info}
 
 
@@ -160,6 +238,7 @@ def collect(src, commit, target, cache):
                                  '--filter-platform', target, cwd=src))
     by_source = {(p['name'], p['version'], p['source']): p for p in metadata['packages']}
     records, blobs = [], {}
+    supplements, catalog_sha = load_supplement(src)
     for name, version in keys:
         rows = [r for r in locked if (r['name'], r['version']) == (name, version)]
         require(len(rows) == 1, f'missing or ambiguous source for {name} {version}')
@@ -168,7 +247,8 @@ def collect(src, commit, target, cache):
         if 'source' in row:
             require(row['source'] == REGISTRY and re.fullmatch('[a-f0-9]{64}', row.get('checksum', '')),
                     f'unsupported or unpinned source for {name} {version}')
-            info = crate_info(cache / f'{name}-{version}.crate', name, version, row['checksum'], blobs)
+            info = crate_info(cache / f'{name}-{version}.crate', name, version, row['checksum'], blobs,
+                              supplements.get((name, version)), src / DATA_DIR)
         else:
             info = local_info(src, resolved, metadata['workspace_members'], blobs)
         records.append({'name': name, 'version': version, **info})
@@ -184,6 +264,8 @@ def collect(src, commit, target, cache):
                 'variant': 'stock', 'project_notices': project_notices, 'root_package': 'purrminal', 'features': 'default', 'edges': ['normal', 'build'],
                 'cargo': readout('cargo', '-V', cwd=src).strip(), 'rustc': readout('rustc', '-V', cwd=src).strip(),
                 'packages': records}
+    if catalog_sha:
+        manifest['supplement_catalog_sha256'] = catalog_sha
     return manifest, blobs
 
 
@@ -219,7 +301,9 @@ def generate(commit, cache, output):
         write_zip(tmp / 'inventory.zip', manifest, blobs)
         os.link(tmp / 'inventory.zip', output)  # Atomic no-overwrite, including concurrent runs.
     pending = sum(bool(p['review']) for p in manifest['packages'])
+    supplied = sum('supplement' in p for p in manifest['packages'])
     print(f"{target}: {len(manifest['packages'])} packages, {len(blobs)} distinct texts, "
+          f"{supplied} packages with pinned upstream texts, "
           f"{pending} packages with an automatic review flag. NOT legal or release clearance.\n{output}")
     return pending
 

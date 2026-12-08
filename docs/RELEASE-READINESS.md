@@ -25,10 +25,10 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 
 - **串口配置继承（离线导入）。** 全局串口默认值、直接所属组默认值、连接自身设置按此顺序叠加。命令行回归覆盖继承 RTS/CTS、组内 7 数据位、覆盖波特率、显式关闭 RTS/CTS、原 YAML 不写回；同时验收 Tabby 键盘→设备和设备→屏幕的换行设置转换到正确的本地方向。已有 Purrminal TOML 的字段含义不变。离线预览会把方向和格式警告标到对应配置，不展示原始设备路径或诊断值。Linux/X11 使用虚拟串口实测：终端按键产生的 CR 字节与手写 TOML 一致，设备发来的 CR 按 LF 显示；此结果不代表实体设备验收。[Tabby 配置解析](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L382-L414)
 - **串口设备选择（Linux/X11 合成设备）。** 在连接编辑器显式扫描，选择只填写设备路径；保存和连接仍需单独操作。扫描无结果、失败时可手填，未列出的原路径（包括持久别名）不会自动替换。读取测试使用隔离的设备清单，不代表 Windows、macOS 或实体串口验收。
-- **串口仍待对齐。** Tabby 的 Strip、两种 implicit 换行模式、跨块处理、未指定端口时的行为、打开时询问波特率、从设备列表直接启动、重连、1.5 停止位及 Mark/Space 校验须单独验收。不能从离线 TOML 转换推断真实串口设备或各平台行为。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L51-L139)
+- **串口仍待对齐。** Strip 及两种 implicit 模式已在导入后经 Linux socat 虚拟串口双向字节验证，不是实体设备或 GUI 验收。其他换行模式跨块处理、未指定端口时的行为、打开时询问波特率、从设备列表直接启动、重连、1.5 停止位及 Mark/Space 校验须单独验收。不能从离线 TOML 转换推断真实串口设备或各平台行为。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L51-L139)
 - **串口慢速发送（Linux/X11 虚拟串口已验收）。** 串口在后台按顺序发送。测试在 1,536 字节尚未送完时打开设置，并在另一终端输入；发送和设备查询回复的顺序保持不变。关闭时取消还在排队的内容，已交给驱动的字节不能撤回。实体设备断连、硬件流控停滞下的驱动关闭、Windows 和 macOS 仍需分别验收。
 - **Telnet 配置继承（离线导入）。** 导入按全局默认、直属组、连接自身设置叠加主机和端口，保留显式设置；不再把设备到屏幕的换行规则套到发送方向。Purrminal 原生 TOML 的 `output_newlines` 仍表示终端到设备，不自动重写已有文件。Linux/X11 回环已验证仅凭继承的地址和端口可连接，发送规则和接收规则分别转换；原生配置未指定接收规则时保留原始接收字节。[Tabby Telnet 配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-telnet/src/profiles.ts)
-- **Telnet 基础整行输入与接收换行。** Readline 在本地缓冲单行文本，支持退格，按回车才发送；终端协议回复不进入草稿。接收方向单独支持保留、CR、LF、CRLF。Linux/X11 回环已验证按回车之前没有草稿字节、退格后的内容准确发送、独立的终端协议回复、关闭不发送草稿以及接收换行。本地草稿独立显示，不覆盖远端内容；Linux/X11 回环验证了逐键擦除、远端回显切换、配置不变及实际发送字节。十六进制输入、光标移动和历史、Strip 与两种 implicit 模式仍待对齐；尚不宣称完整兼容。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L43-L139)
+- **Telnet 基础整行输入与接收换行。** Readline 在本地缓冲单行文本，支持退格，按回车才发送；终端协议回复不进入草稿。接收方向单独支持保留、CR、LF、CRLF。Linux/X11 回环已验证按回车之前没有草稿字节、退格后的内容准确发送、独立的终端协议回复、关闭不发送草稿以及接收换行。本地草稿独立显示，不覆盖远端内容；Linux/X11 回环验证了逐键擦除、远端回显切换、配置不变及实际发送字节。导入后的 Strip、Implicit CR、Implicit LF 经原生 IPv4 Telnet 回环验证，键盘到设备及设备到屏幕方向分别验证，不含 GUI。十六进制输入、光标移动和历史仍待对齐；尚不宣称完整兼容。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L43-L139)
 - **Telnet 输入模式入口（Linux/X11 回环）。** 连接中心可为保存的配置选择逐键发送、本地回显或回车发送；临时连接可用单独按钮或 Shift+Enter 启用回车发送。普通连接不改默认值，修改端点也不改模式与收发换行规则。真实界面验证了重启后仍使用保存的模式、按回车前无草稿字节、逐键模式仍立即发送，以及快速连接不会改写保存的配置。
 - **显式启动与原有布局隔离（Linux/X11）。** `--profile` 和 `--exec` 跳过会话恢复，也不会替换或删除原布局。已用临时双窗口存档验收定时保存、快捷键关闭末尾标签、原生窗口关闭，以及两进程同时运行时普通实例仍能维护自己的布局。这不代表多个普通启动进程已共享布局或实现实例间交接。
 - **分屏比例恢复（Linux/X11）。** 实际拖到接近四个边缘，关闭后重启，分隔线位置、PTY 行列数和输入焦点一致。会话文件中的非有限比例恢复为等分，不因此丢弃窗格。此项为自动会话恢复；手动保存和重开命名布局见下方的「Purrminal 本地命名分屏」。
@@ -46,7 +46,7 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 
 ### 按目标核对传递依赖声明
 
-[离线依赖清单](cargo-notices.md)把指定提交、原生目标的默认应用依赖与可核对的许可声明原文关联起来。Linux x86_64 对 `432c72d` 的两次真实运行均列出 655 个包，其中 34 个仍需核对包级许可原文。工具不代替人工审核，不是签名、正式发行或其他平台的验收。
+[离线依赖清单](cargo-notices.md)把指定提交、原生目标的默认应用依赖与可核对的许可声明原文关联起来。Linux x86_64 默认图有 655 个包。先前 34 个包未自动找到包级原文；现有 23 个已补齐可独立核对的固定上游来源，仍有 11 个待查。工具不代替人工审核，不是签名、正式发行或其他平台的验收。
 
 ### Windows x64 预览的独立包检查（不是实机验收）
 

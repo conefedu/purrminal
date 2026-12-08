@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the Cargo inventory without downloading dependencies or running any crate."""
+import copy
 import hashlib
 import importlib.util
 import io
@@ -98,6 +99,97 @@ class Checks(unittest.TestCase):
         info, _ = self.summarize(b'license="MIT"\nrepository="https://github.com/example/lib"',
                                  {'.cargo_vcs_info.json': b'{"git":{"sha1":"main"}}'})
         self.assertNotIn('upstream_review_hint', info)
+
+    def supplemental_fixture(self, *, dirty=False, declaration=b'license="MIT"'):
+        rev = 'b' * 40
+        orig, text = b'[package]\nname="example"\n', b'fixture-only original text\r\n'
+        path, digest = self.make_crate(declaration + b'\nrepository="https://github.com/example/lib"', {
+            'Cargo.toml.orig': orig,
+            '.cargo_vcs_info.json': json.dumps({'git': {'sha1': rev, 'dirty': dirty},
+                                                'path_in_vcs': 'crates/example'}).encode()})
+        key = inventory.sha(text)
+        (self.work / (key + '.txt')).write_bytes(text)
+        row = {'name': 'example', 'version': '1.2.3', 'crate_sha256': digest, 'declaration': 'MIT',
+               'repository': 'example/lib', 'revision': rev, 'manifest': 'crates/example/Cargo.toml',
+               'manifest_sha256': inventory.sha(orig), 'notices': [
+                   {'path': 'LICENSE', 'sha256': key,
+                    'git_blob': hashlib.sha1(b'blob ' + str(len(text)).encode() + b'\0' + text,
+                                            usedforsecurity=False).hexdigest()}]}
+        return path, digest, row, text
+
+    def test_verified_supplement_is_distinct_from_crate_files(self):
+        path, digest, row, text = self.supplemental_fixture()
+        original = inventory.crate_info(path, 'example', '1.2.3', digest, {})
+        blobs = {}
+        info = inventory.crate_info(path, 'example', '1.2.3', digest, blobs, row, self.work)
+        self.assertEqual(info['archive_review'], original['review'])
+        self.assertIn('no-package-license-text-detected', info['archive_review'])
+        self.assertEqual(info['review'], [])
+        self.assertFalse(info['files'])
+        self.assertEqual(info['supplement']['files']['LICENSE']['sha256'], inventory.sha(text))
+        self.assertEqual(blobs, {inventory.sha(text): text})
+        self.assertTrue(info['supplement']['upstream'].endswith(row['revision']))
+
+    def test_unsupported_supplement_bindings_fail_closed(self):
+        path, digest, row, _ = self.supplemental_fixture()
+        for field, value in [('name', 'another'), ('version', '2'), ('repository', 'other/example'),
+                             ('revision', 'c' * 40), ('crate_sha256', '0' * 64), ('declaration', 'CC0'),
+                             ('manifest', 'other/Cargo.toml'), ('manifest_sha256', '0' * 64)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, field: value}, self.work)
+        path, digest, row, _ = self.supplemental_fixture(dirty=True)
+        with self.assertRaisesRegex(ValueError, 'unclean'):
+            inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)
+
+    def test_supplement_does_not_clear_unrelated_obligation(self):
+        path, digest, row, _ = self.supplemental_fixture(declaration=b'license-file="UNAVAILABLE"')
+        row['declaration'] = None
+        info = inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)
+        self.assertEqual(info['review'], ['declared-file-unavailable'])
+
+    def test_supplement_requires_exact_safe_originals(self):
+        path, digest, row, _ = self.supplemental_fixture()
+        for field, v in [('path', 'vendor/other/LICENSE'), ('path', '../LICENSE'), ('path', '/LICENSE'),
+                         ('path', 'NOTICE'), ('path', '.hidden'), ('git_blob', 'c' * 40),
+                         ('sha256', '../unrelated'), ('sha256', '0' * 64)]:
+            with self.subTest(field=field, v=v), self.assertRaises(ValueError):
+                wrong = copy.deepcopy(row)
+                wrong['notices'][0][field] = v
+                inventory.crate_info(path, 'example', '1.2.3', digest, {}, wrong, self.work)
+        with self.assertRaises(ValueError):
+            inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, 'notices': row['notices'] * 2}, self.work)
+        (self.work / (row['notices'][0]['sha256'] + '.txt')).write_bytes(b'other text')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            inventory.crate_info(path, 'example', '1.2.3', digest, {}, row, self.work)
+
+    def test_empty_legacy_or_duplicate_catalog(self):
+        self.assertEqual(inventory.load_supplement(self.work), ({}, None))
+        root = self.work / inventory.DATA_DIR
+        root.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            inventory.load_supplement(self.work)
+        row = self.supplemental_fixture()[2]
+        (root / 'sources.json').write_text(json.dumps({'format': 1, 'packages': [row, row]}))
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            inventory.load_supplement(self.work)
+
+    def test_repository_catalog_has_no_orphan_or_altered_texts(self):
+        records, _ = inventory.load_supplement(inventory.ROOT)
+        self.assertTrue(records)
+        root = inventory.ROOT / inventory.DATA_DIR
+        referenced = set()
+        for row in records.values():
+            for notice in row['notices']:
+                key = notice['sha256']
+                self.assertRegex(key, r'^[a-f0-9]{64}$')
+                file = root / (key + '.txt')
+                self.assertFalse(file.is_symlink())
+                data = file.read_bytes()
+                self.assertEqual(inventory.sha(data), key)
+                self.assertEqual(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data,
+                                              usedforsecurity=False).hexdigest(), notice['git_blob'])
+                referenced.add(file.name)
+        self.assertEqual({p.name for p in root.glob('*.txt')}, referenced)
 
     def test_native_graph_includes_build_but_not_dev_or_foreign_target(self):
         # Isolated source without a registry, checkout, new Git branch or external toolchain download.

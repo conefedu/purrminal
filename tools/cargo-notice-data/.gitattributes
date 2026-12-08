@@ -1,0 +1,2 @@
+# Keep upstream files byte-identical on platforms with autocrlf.
+*.txt -text
