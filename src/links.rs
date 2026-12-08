@@ -24,8 +24,6 @@ impl Link {
     }
 }
 
-const SCHEMES: &[&str] = &["https://", "http://", "ftp://", "file://", "ssh://", "sftp://", "mailto:"];
-
 fn url_char(c: char) -> bool {
     !c.is_whitespace() && !c.is_control() && !matches!(c, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '\\' | '^')
 }
@@ -34,87 +32,97 @@ fn path_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | ':' | ',' | '%' | '=')
 }
 
-/// Strip trailing punctuation that is almost always sentence text, and an unbalanced `)`/`]`.
-fn trim_tail(chars: &[char], start: usize, mut end: usize) -> usize {
-    loop {
-        if end <= start {
-            return end;
-        }
-        let last = chars[end - 1];
-        let unbalanced = |open: char, close: char| {
-            let seg = &chars[start..end];
-            seg.iter().filter(|&&c| c == close).count() > seg.iter().filter(|&&c| c == open).count()
-        };
-        let drop = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
-            ')' => unbalanced('(', ')'),
-            ']' => unbalanced('[', ']'),
-            _ => false,
-        };
-        if drop { end -= 1 } else { return end }
-    }
+fn punctuation(b: u8) -> bool {
+    matches!(b, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"')
 }
 
-fn starts_with_at(chars: &[char], i: usize, pat: &str) -> bool {
-    let mut k = i;
-    for p in pat.chars() {
-        match chars.get(k) {
-            Some(c) if c.to_ascii_lowercase() == p => k += 1,
-            _ => return false,
+/// Only ASCII punctuation can be discarded. When the tail includes closing
+/// brackets, count their excess once instead of rescanning for each removal.
+fn trim_tail(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && punctuation(bytes[end - 1]) { end -= 1; }
+    if matches!(bytes[..end].last(), Some(b')' | b']')) {
+        let mut parens = 0isize;
+        let mut squares = 0isize;
+        for &b in &bytes[..end] {
+            match b {
+                b'(' => parens -= 1,
+                b')' => parens += 1,
+                b'[' => squares -= 1,
+                b']' => squares += 1,
+                _ => {}
+            }
+        }
+        while end > 0 {
+            match bytes[end - 1] {
+                b')' if parens > 0 => parens -= 1,
+                b']' if squares > 0 => squares -= 1,
+                b if punctuation(b) => {}
+                _ => break,
+            }
+            end -= 1;
         }
     }
-    true
+    &s[..end]
 }
 
-fn boundary_before(chars: &[char], i: usize) -> bool {
-    i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '/' | '.' | '_' | '-' | '~'))
+/// All scheme prefixes are ASCII. Targets themselves may be arbitrary Unicode.
+fn scheme_len(rest: &str) -> Option<usize> {
+    let prefixes: &[&[u8]] = match rest.as_bytes()[0].to_ascii_lowercase() {
+        b'h' => &[b"https://", b"http://"],
+        b'f' => &[b"ftp://", b"file://"],
+        b's' => &[b"ssh://", b"sftp://"],
+        b'm' => &[b"mailto:"],
+        _ => return None,
+    };
+    prefixes.iter().find_map(|p| {
+        rest.as_bytes().get(..p.len())?.eq_ignore_ascii_case(p).then_some(p.len())
+    })
+}
+
+/// Parse a marker at a word boundary. Return slices of the original line, not
+/// a char buffer; only accepted targets need to be copied into owned Links.
+fn link_prefix(rest: &str) -> Option<(&str, usize, LinkKind)> {
+    if let Some(scheme) = scheme_len(rest) {
+        let body = &rest[scheme..];
+        let end = scheme + body.find(|c| !url_char(c)).unwrap_or(body.len());
+        let target = trim_tail(&rest[..end]);
+        let columns = target.chars().count();
+        return (columns > scheme + 1).then_some((target, columns, LinkKind::Url));
+    }
+
+    let path = rest.starts_with("~/") || rest.starts_with("./") || rest.starts_with("../")
+        || rest.strip_prefix('/').and_then(|s| s.chars().next()).is_some_and(|c| c != '/' && path_char(c));
+    if !path { return None; }
+    let end = rest.find(|c| !path_char(c)).unwrap_or(rest.len());
+    let target = trim_tail(&rest[..end]);
+    // None of the leading markers ('.', '~', '/') are alphanumeric.
+    target.chars().any(char::is_alphanumeric).then(|| (target, target.chars().count(), LinkKind::Path))
 }
 
 pub fn detect(line: &str) -> Vec<Link> {
-    let chars: Vec<char> = line.chars().collect();
     let mut links = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some(scheme) = SCHEMES.iter().find(|s| starts_with_at(&chars, i, s)) {
-            if boundary_before(&chars, i) || chars[i - 1] == '(' || chars[i - 1] == '[' {
-                let body_start = i + scheme.chars().count();
-                let mut end = body_start;
-                while end < chars.len() && url_char(chars[end]) {
-                    end += 1;
-                }
-                let end = trim_tail(&chars, i, end);
-                if end > body_start + 1 {
-                    links.push(Link {
-                        start: i,
-                        end,
-                        kind: LinkKind::Url,
-                        target: chars[i..end].iter().collect(),
-                    });
-                    i = end;
-                    continue;
-                }
-            }
+    // Every supported path or URL contains '/' or ':'. Ordinary output is
+    // common in hover hit-testing; reject it without allocating a character map.
+    if !line.as_bytes().contains(&b'/') && !line.as_bytes().contains(&b':') { return links; }
+    // Trailing terminal padding cannot belong to a URL or path.
+    let mut rest = line.trim_ascii_end();
+    let mut column = 0;
+    let mut previous = None;
+    while let Some(ch) = rest.chars().next() {
+        if !previous.is_some_and(|p: char| p.is_alphanumeric() || matches!(p, '/' | '.' | '_' | '-' | '~'))
+            && let Some((target, width, kind)) = link_prefix(rest)
+        {
+            links.push(Link { start: column, end: column + width, kind, target: target.to_owned() });
+            column += width;
+            previous = target.chars().next_back();
+            rest = &rest[target.len()..];
+        } else {
+            column += 1;
+            previous = Some(ch);
+            rest = &rest[ch.len_utf8()..];
         }
-        let path_start = (chars[i] == '/' && chars.get(i + 1).is_some_and(|c| path_char(*c) && *c != '/'))
-            || (chars[i] == '~' && chars.get(i + 1) == Some(&'/'))
-            || (chars[i] == '.' && chars.get(i + 1) == Some(&'/'))
-            || (chars[i] == '.' && chars.get(i + 1) == Some(&'.') && chars.get(i + 2) == Some(&'/'));
-        if path_start && boundary_before(&chars, i) {
-            let mut end = i;
-            while end < chars.len() && path_char(chars[end]) {
-                end += 1;
-            }
-            let end = trim_tail(&chars, i, end);
-            let text: String = chars[i..end].iter().collect();
-            // Require something after the leading marker (not just "/" or "./").
-            let meaningful = text.trim_start_matches(['.', '~', '/']).chars().any(char::is_alphanumeric);
-            if meaningful {
-                links.push(Link { start: i, end, kind: LinkKind::Path, target: text });
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
     }
     links
 }
@@ -212,6 +220,106 @@ mod tests {
         assert_eq!(links[0].start, 3);
         assert_eq!(links[1].target, "/tmp/x");
         assert_eq!(links[1].start, 18);
+    }
+
+    #[test]
+    fn all_prefixes_keep_their_spelling_and_unicode_column_offsets() {
+        for (kind, target) in [
+            (LinkKind::Url, "hTtPs://[::1]/Foo_(文)"),
+            (LinkKind::Url, "HTTP://例.test/🙂"),
+            (LinkKind::Url, "fTp://例.test/a"),
+            (LinkKind::Url, "FiLe:///tmp/文"),
+            (LinkKind::Url, "SsH://user@host"),
+            (LinkKind::Url, "sFtP://host/a"),
+            (LinkKind::Url, "MAilTo:猫é"),
+            (LinkKind::Path, "/tmp/猫:12:7"),
+            (LinkKind::Path, "~/目录/é"),
+            (LinkKind::Path, "./文"),
+            (LinkKind::Path, "../文"),
+        ] {
+            let prefix = "日志😀 (";
+            let sep = "), ";
+            let next = "./next";
+            let line = format!("{prefix}{target}{sep}{next}   ");
+            let start = prefix.chars().count();
+            let end = start + target.chars().count();
+            let later = end + sep.len();
+            assert_eq!(detect(&line), [
+                Link { start, end, kind, target: target.into() },
+                Link { start: later, end: later + next.len(), kind: LinkKind::Path, target: next.into() },
+            ]);
+        }
+        // Colon-only URLs don't need a slash, but still need two body scalars.
+        assert_eq!(targets("MAilTo:猫é"), [("MAilTo:猫é".into(), LinkKind::Url)]);
+        for line in ["MAILTO:猫", "前hTTp://ab", "甲./文", "A.MAILTO:xy", "/--/:"] {
+            assert!(detect(line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn suffix_balance_matches_the_counting_rule_for_mixed_closers() {
+        fn reference(mut s: &str) -> &str {
+            while let Some(b) = s.bytes().next_back() {
+                let count = |needle| s.bytes().filter(|&c| c == needle).count();
+                let discard = match b {
+                    b')' => count(b')') > count(b'('),
+                    b']' => count(b']') > count(b'['),
+                    _ => matches!(b, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"'),
+                };
+                if !discard { break; }
+                s = &s[..s.len() - 1];
+            }
+            s
+        }
+        // All 6^5 combinations include interrupted excess closers and balanced
+        // outer brackets. In particular, don't blindly trim every final ')'.
+        let alphabet = ['(', ')', '[', ']', '!', '猫'];
+        for mut pattern in 0..6_usize.pow(5) {
+            let mut text = String::from("https://例.test/🙂");
+            for _ in 0..5 {
+                text.push(alphabet[pattern % 6]);
+                pattern /= 6;
+            }
+            assert_eq!(trim_tail(&text), reference(&text), "{text}");
+        }
+        let target = "https://example.test/Foo_(bar)";
+        let text = format!("{target}{}", "])".repeat(512));
+        assert_eq!(trim_tail(&text), target);
+    }
+
+    #[test]
+    #[ignore = "manual link-scanner microbenchmark; use an optimized build and --nocapture"]
+    fn time_hover_link_scan() {
+        use std::{hint::black_box, time::Instant};
+
+        // The grid supplies a whole row, including its blank columns.
+        let rows: Vec<String> = [
+            "   Compiling terminal-model v0.1.0",
+            "test grid_reflow_handles_wide_characters ... ok",
+            "12:09:15 INFO processed 128 frames; mean: 2.4ms",
+            "note: retry https://example.test/docs/Foo_(bar).",
+            "诊断：请见 ./src/终端.rs:12:4 和 ~/notes.txt",
+            "shell$ cd ../purrminal && cat /tmp/report.txt",
+            "Unicode 画面 進度 51% ✔  memory usage: 786 MiB",
+            "index (sha256 e51203450fdc) 42.1 KiB, 2 warnings",
+        ].iter().map(|s| format!("{s:<120}")).collect();
+        let closers = [format!("Read https://example.test/Foo_(bar){}", "])".repeat(128))];
+        for (label, corpus, repeats) in [
+            ("mixed rows", rows.as_slice(), 12_000),
+            ("link-bearing rows", &rows[3..6], 12_000),
+            ("256 closing brackets", closers.as_slice(), 512),
+        ] {
+            let mut samples = [0.; 9];
+            for sample in &mut samples {
+                let t = Instant::now();
+                for _ in 0..repeats {
+                    for row in corpus { black_box(detect(black_box(row))); }
+                }
+                *sample = t.elapsed().as_secs_f64() * 1e9 / (repeats * corpus.len()) as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("{label}: {:.1} ns/row (median of 9)", samples[4]);
+        }
     }
 
     #[test]
