@@ -1434,6 +1434,65 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
         out.flush().unwrap();
     }
 
+    fn wait_for_pty_line(s: &Session, expected: &str, deadline: Instant) {
+        let mut stopped = false;
+        loop {
+            let text = screen_text(&s.term);
+            if text.lines().any(|line| line.trim_end_matches(' ') == expected) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!stopped && !left.is_zero(), "missing child line {expected:?}: {text}");
+            match s.events.recv_timeout(left) {
+                Ok(SessionEvent::InputFailed) => panic!("local PTY delivery failed"),
+                Ok(SessionEvent::Exited) | Err(_) => stopped = true, // check final grid once
+                Ok(_) => {}
+            }
+        }
+    }
+
+    // Check the slave's view (stty reads the child's controlling terminal),
+    // not just Purrminal's cached size or the master's bookkeeping. No desktop
+    // display, external SSH host, or real user settings are involved.
+    #[cfg(unix)]
+    #[test]
+    fn local_pty_geometry_reaches_the_child_after_grow_and_shrink() {
+        const PROBE: &str = r#"
+set -eu
+test -t 0
+report() {
+    size=$(stty size) || exit 1
+    printf 'PTY-SIZE:%s:%s\n' "$1" "$size"
+}
+report start
+for i in 1 2; do
+    IFS= read -r tag
+    report "$tag"
+done
+"#;
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), PROBE.into()],
+            cwd: None,
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        };
+        let deadline = Instant::now() + INPUT_PROBE_TIMEOUT;
+        let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
+        wait_for_pty_line(&s, "PTY-SIZE:start:16 80", deadline);
+        for (tag, cols, rows) in [("grow", 103, 27), ("shrink", 43, 9)] {
+            s.resize(GridSize { cols, rows }, 8, 16);
+            assert_eq!(s.size(), GridSize { cols, rows });
+            {
+                let term = s.term.lock().unwrap();
+                assert_eq!((term.columns(), term.screen_lines()), (cols, rows));
+            }
+            // The input never includes the expected geometry. Only the probe
+            // can print the complete receipt after asking its actual terminal.
+            assert!(matches!(s.write(format!("{tag}\n").as_bytes()), InputAdmission::Accepted));
+            wait_for_pty_line(&s, &format!("PTY-SIZE:{tag}:{rows} {cols}"), deadline);
+        }
+    }
+
     fn drive_local_pty_input() {
         use std::collections::hash_map::RandomState;
         use std::hash::BuildHasher;
@@ -1447,30 +1506,14 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
             env: BTreeMap::from([(INPUT_PROBE_FLAG.into(), "1".into())]),
         };
         let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
-        let wait_for_line = |s: &Session, expected: &str| {
-            let mut stopped = false;
-            loop {
-                let text = screen_text(&s.term);
-                if text.lines().any(|line| line.trim_end_matches(' ') == expected) {
-                    return;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                assert!(!stopped && !left.is_zero(), "missing child line {expected:?}: {text}");
-                match s.events.recv_timeout(left) {
-                    Ok(SessionEvent::InputFailed) => panic!("local PTY delivery failed"),
-                    Ok(SessionEvent::Exited) | Err(_) => stopped = true, // check final grid once
-                    Ok(_) => {}
-                }
-            }
-        };
-        wait_for_line(&s, INPUT_PROBE_READY);
+        wait_for_pty_line(&s, INPUT_PROBE_READY, deadline);
 
         // Generated after READY; never present in child args, environment or plain echo as an ACK.
         let token = format!("{:08X}{:016x}", std::process::id(), RandomState::new().hash_one(0u8));
         let mut input = token.as_bytes().to_vec();
         input.push(if cfg!(windows) { b'\r' } else { b'\n' });
         assert!(matches!(s.write(&input), InputAdmission::Accepted), "PTY rejected input");
-        wait_for_line(&s, &format!("PURRMINAL_INPUT_ACK:{token}"));
+        wait_for_pty_line(&s, &format!("PURRMINAL_INPUT_ACK:{token}"), deadline);
     }
 
     fn exercise_local_pty_input() {
