@@ -16,6 +16,21 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
 
 解压前比较 `Get-FileHash -Algorithm SHA256 -LiteralPath <ZIP路径>` 与预期 SHA-256；解压后可再核对 EXE 与 `build-info.txt`。一同收到的校验文件只能检出内容差异，不能替代可信来源或签名。
 
+## 下载后的离线包核验
+
+如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
+从可信渠道分别取得完整源码提交与 ZIP 摘要，不要把现场计算的摘要或随 ZIP 收到的摘要当作独立凭据。
+
+```powershell
+$commit = Read-Host '已审核的完整提交 SHA'
+$digest = Read-Host '独立取得的 ZIP SHA-256'
+python tools/verify-windows-preview.py 'C:\Downloads\purrminal-preview.zip' --commit $commit --sha256 $digest
+```
+
+此检查不解压、不运行 EXE：核对 ZIP 摘要、精确成员清单、构建记录中的提交及目标、EXE
+摘要和 x64 映像头，并把说明书与已知许可证文本同该提交逐一比对（允许 Git 的 LF/CRLF 转换）。
+通过只表示包内容符合上述核验，不是签名验证、可复现构建证明或原生 ConPTY/IME 验收。
+
 ## 实机输入验收（只用本地分屏）
 
 1. 解压后，在**专用的临时 PowerShell 终端**中运行下列命令，从空的测试配置启动。测试期间不启用密码库，不使用 SSH、串口、Telnet 或真实账号。

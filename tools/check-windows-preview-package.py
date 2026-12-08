@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Exercise the Windows preview verifier CLI using a synthetic ZIP, not Windows."""
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import warnings
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECK = ROOT / "tools" / "verify-windows-preview.py"
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", ROOT, *args])
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest().upper()
+
+
+def image(machine=0x8664, flags=2, magic=0x20B):
+    # Only PE header identification is under test. This is not a runnable EXE.
+    stub = b"MZ" + bytes(58) + struct.pack("<I", 0x80) + bytes(64)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, flags)
+    return stub + b"PE\0\0" + coff + struct.pack("<H", magic) + bytes(238)
+
+
+class PreviewChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.commit = git("rev-parse", "HEAD").decode().strip()
+        members = (
+            "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES",
+            "crates/purrminal-themes/README.md", "patches/LICENSE-GPUI-APACHE-2.0.txt",
+            "patches/xattr-0.2.3/LICENSE-MIT", "patches/xattr-0.2.3/LICENSE-APACHE",
+        )
+        cls.source = {p: git("cat-file", "blob", f"{cls.commit}:{p}") for p in members}
+        cls.source["windows-preview.md"] = git("cat-file", "blob", f"{cls.commit}:docs/windows-preview.md")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "preview.zip"
+        self.files = dict(self.source)
+        self.files["purrminal.exe"] = image()
+        self.files["build-info.txt"] = self.metadata()
+
+    def metadata(self, commit=None, target="x86_64-pc-windows-msvc", exe_hash=None):
+        repo = "https://github.com/conefedu/purrminal"
+        commit = commit or self.commit
+        exe_hash = exe_hash or sha(self.files["purrminal.exe"])
+        return (f"Repository: {repo}\r\nCommit: {commit}\r\nSource revision: {repo}/tree/{commit}\r\n"
+                f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n").encode("utf-8")
+
+    def run_check(self, error=None, archive_hash=None, duplicate=False):
+        with zipfile.ZipFile(self.path, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in self.files.items():
+                z.writestr(name, data)
+            if duplicate:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    z.writestr("build-info.txt", self.files["build-info.txt"])
+        result = subprocess.run([sys.executable, CHECK, self.path, "--commit", self.commit,
+                                 "--sha256", archive_hash or sha(self.path.read_bytes())],
+                                cwd=self.tmp.name, capture_output=True, text=True)
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("not a native run", result.stdout)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_matching_bundle_with_lf_or_windows_checkout(self):
+        self.run_check()
+        for name in self.source:
+            self.files[name] = self.files[name].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.run_check()
+
+    def test_wrong_trusted_digest(self):
+        self.run_check("ZIP SHA-256", archive_hash="0" * 64)
+
+    def test_wrong_commit_and_target(self):
+        self.files["build-info.txt"] = self.metadata(commit="a" * 40)
+        self.run_check("field: Commit")
+        self.files["build-info.txt"] = self.metadata(target="i686-pc-windows-msvc")
+        self.run_check("field: Target")
+
+    def test_actual_image_does_not_match_manifest(self):
+        self.files["purrminal.exe"] += b"changed exe contents"
+        self.run_check("field: EXE SHA-256")
+
+    def test_actual_image_has_wrong_format_or_architecture(self):
+        for exe in (b"not an exe", image(machine=0x14C), image(flags=0x2002), image(magic=0x10B)):
+            with self.subTest(exe=exe[:2]):
+                self.files["purrminal.exe"] = exe
+                self.files["build-info.txt"] = self.metadata()
+                self.run_check("EXE header" if exe == b"not an exe" else "AMD64 PE32+")
+
+    def test_source_text_must_match_pin(self):
+        self.files["LICENSE-MIT"] += b"changed license text"
+        self.run_check("LICENSE-MIT differs")
+
+    def test_exact_members(self):
+        self.run_check("ZIP member", duplicate=True)
+        self.files["build.log"] = b"unintended local file"
+        self.run_check("ZIP member")
+        self.files.pop("build.log")
+        self.files.pop("windows-preview.md")
+        self.run_check("ZIP member")
+
+
+if __name__ == "__main__":
+    unittest.main()
