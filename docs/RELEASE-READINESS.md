@@ -44,4 +44,20 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 - 每个发布产物都能追溯到已审查的提交，有 SHA-256、许可与第三方声明。预览标签、正式版本号、更新渠道和回退步骤明确区分。
 - 发布候选的测试记录和已知限制可复核，功能通过、性能测量、平台支持三件事分别表述。以上条件不满足之前，不打正式标签、不发正式安装包。
 
+### Linux X11 预览的来源与完整性检查（不是正式发布验收）
+
+在原生 Linux 上，把已审查的完整提交 SHA 传给 `PURRMINAL_EXPECTED_COMMIT`，用
+`tools/build-linux-focus-preview.sh /path/to/empty-output` 构建该提交，不包含未提交改动。
+提交不符时立即停止。脚本先运行应用测试，再生成使用两项 GPUI 补丁的开发版。
+
+在输出目录运行 `sha256sum --strict --check SHA256SUMS`，三项均须通过：
+可执行文件 `purrminal`、含源码提交、目标三元组、锁文件摘要和工具链的 `build-info.txt`，
+以及含项目双许可证和仓库已记录的第三方声明的 `notices.tar`（用 `tar -tf notices.tar` 查看）。
+与预期提交独立核对；同目录里的摘要不等于可信签名。此步骤不证明全部传递依赖许可已审完，
+也不证明启动、X11 输入法、Wayland、安装升级或回滚已通过。
+
+仅检查打包逻辑时，可运行 `tools/check-linux-preview-package.sh /path/to/gpui-0.2.2.crate`。
+它验证固定源码、失败时不生成产物、声明原文、覆盖保护和摘要失配；使用替代 Cargo 和假二进制，
+无需桌面依赖，不可把结果记为应用构建、测试或原生平台验收。
+
 上游参考：[Tabby 项目功能与模块](https://github.com/Eugeny/tabby)、[固定版本功能资料](https://github.com/Eugeny/tabby/blob/v1.0.238/README.md)。本项目当前可运行核查入口：[使用指南](usage.md)、[Windows 预览](windows-preview.md)、[工程验证记录](engineering-review.md)。
