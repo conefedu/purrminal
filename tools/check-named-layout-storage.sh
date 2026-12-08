@@ -3,6 +3,8 @@
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# Keep compiled dependencies between runs without sharing the app build dir.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target/named-layout-storage}"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 

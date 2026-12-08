@@ -253,6 +253,8 @@ remote panes are not eligible for this workflow.
 
 Run `tools/check-named-layout-storage.sh` to test layout persistence without
 building the desktop app. This does not test opening panes through the UI.
+Successive runs reuse this check's build cache under `target/named-layout-storage`;
+set `CARGO_TARGET_DIR` to use a different cache.
 
 The `purrminal-config-import` command preserves original Tabby's SSH host,
 username and port from the profile, then its exact group, then global SSH
