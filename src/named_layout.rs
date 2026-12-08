@@ -262,9 +262,20 @@ fn read_catalog(dir: &Path) -> Result<(Vec<Record>, usize), Error> {
     Ok((records.into_iter().map(|(_, r)| r).collect(), entries))
 }
 
+struct CatalogLock(File);
+
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        // Close-on-exec still lets a concurrent PTY fork briefly inherit
+        // the open file description. Release explicitly so such a child
+        // cannot hold the finished transaction's advisory lock.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Insert only; no layout, settings or session file is ever replaced. A
 /// stable advisory writer lock bounds the catalog even across simultaneous
-/// inserts with different names. A dying process releases the lock.
+/// inserts with different names.
 pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
     let text = encode(record)?;
     let key = name_key(&record.name)?;
@@ -289,6 +300,7 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
         std::fs::TryLockError::WouldBlock => Error::Busy,
         std::fs::TryLockError::Error(_) => Error::Io,
     })?;
+    let _lock = CatalogLock(lock);
     let (records, entries) = read_catalog(&dir)?;
     if records.iter().any(|r| name_key(&r.name).as_ref() == Ok(&key)) { return Err(Error::Exists); }
     // Some platforms publish by linking before removing the temporary name.
@@ -308,6 +320,22 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completed_write_releases_the_lock_even_if_its_descriptor_was_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".lock");
+        let primary = open_regular(&path, true).unwrap();
+        primary.try_lock().unwrap();
+        let inherited = primary.try_clone().unwrap();
+        let second = open_regular(&path, true).unwrap();
+        assert!(second.try_lock().is_err());
+        drop(CatalogLock(primary));
+        second.try_lock().unwrap();
+        second.unlock().unwrap();
+        drop(inherited);
+    }
 
     fn leaf(path: &Path) -> Node {
         Node::Leaf {

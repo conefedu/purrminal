@@ -97,11 +97,16 @@ pub(super) struct PaletteOverlay {
     pub presence: Presence,
     /// The pane focused when the palette opened; commands act on it.
     pub pane: u64,
+    /// Refresh may hide and restore Save, but cannot retarget it to another tab or name.
+    save_layout_target: Option<(u64, String)>,
     /// Mouse-down binds a visible position to its immutable catalog identity.
     pressed: Option<(usize, usize)>,
     /// XIM can unmark before GPUI receives the click that dismissed preedit.
     /// The first named command gesture following a mark cannot also launch.
     composition_accept_guard: bool,
+    /// A named selection disappeared. Enter must not inherit its ordinary
+    /// fallback until the user deliberately navigates or edits the query.
+    enter_after_layout_revocation: bool,
     /// Display-only byte offsets at whole graphemes in similar template names.
     /// Computed on catalog changes, never while typing or painting rows.
     layout_detail_offsets: HashMap<usize, usize>,
@@ -370,26 +375,46 @@ impl Workspace {
             .shortcut(Some("Ctrl+F2".to_owned()))
     }
 
-    /// Complete a background discovery without rebuilding unrelated commands
-    /// (including their original launch identity, theme preview and Recent age).
+    fn named_palette_rows(&self, save_target: Option<&(u64, String)>) -> Vec<PaletteItem> {
+        if !self.named_layouts_available() || self.named_layout_catalog_unavailable() {
+            return Vec::new();
+        }
+        let locale = self.locale();
+        let mut rows = Vec::new();
+        if let Some((tab_id, name)) = save_target
+            && self.tabs.active().is_some_and(|tab| tab.id == *tab_id && matches!(tab.panes, PaneTree::Split { .. })
+                && tab.name.as_deref().unwrap_or_default() == name.as_str())
+        {
+            let enabled = !name.trim().is_empty() && self.can_save_named_layout();
+            let detail = if name.trim().is_empty() { "Rename this tab first" }
+                else if !enabled { "Two or more local panes are required" }
+                else { "Save under this tab’s name" };
+            rows.push(PaletteItem::new(Source::Action, locale.text("Save named split layout"),
+                PaletteCommand::SaveNamedLayout { tab_id: *tab_id, name: name.clone() })
+                .detail(locale.text(detail))
+                .keywords("save-named-layout Save named split layout 保存命名分屏布局")
+                .shortcut(enabled.then(|| "Ctrl+F2".to_owned())).enabled(enabled));
+        }
+        rows.extend(self.named_layout_rows().into_iter().map(|name| Self::open_layout_item(locale, name)));
+        rows
+    }
+
+    /// A status change can move the whole list even when both snapshots have
+    /// zero layouts. Never transfer a held click across that change.
     pub(super) fn replace_named_palette_catalog(&mut self, cx: &mut Context<Self>) {
         if !self.ix.palette_open() { return; }
-        let locale = self.locale();
-        let names = self.named_layout_rows();
+        let rows = self.named_palette_rows(self.ix.palette.as_ref().and_then(|p| p.save_layout_target.as_ref()));
         let Some(p) = self.ix.palette.as_mut() else { return };
-        let rows: Vec<_> = names.into_iter().filter(|name| !p.model.items().iter().any(|it|
-            matches!(&it.command, PaletteCommand::OpenNamedLayout(old) if old == name)
-        )).map(|name| Self::open_layout_item(locale, name)).collect();
-        if rows.is_empty() { return; }
-        // A new catalog moves row coordinates, even if the selection survives.
+        p.enter_after_layout_revocation |= p.model.selected().is_some_and(|item|
+            item.command.is_named_layout() && !rows.iter().any(|fresh| fresh.command == item.command));
         p.pressed = None;
         self.ix.palette_generation = self.ix.palette_generation.wrapping_add(1);
-        p.model.insert_layout_rows(rows);
+        p.model.replace_layout_rows(rows);
         p.layout_detail_offsets = Self::compact_layout_offsets(p.model.items());
         cx.notify();
     }
 
-    fn palette_items(&self) -> (Vec<PaletteItem>, Vec<(usize, String)>) {
+    fn palette_items(&self, save_layout_target: Option<&(u64, String)>) -> (Vec<PaletteItem>, Vec<(usize, String)>) {
         use crate::i18n::Locale;
         use crate::recent::RelativeAge;
 
@@ -417,23 +442,7 @@ impl Workspace {
                     .enabled(enabled),
             );
         }
-        if self.named_layouts_available() {
-            // Named layouts are workspace actions, never unreviewed profiles or
-            // entries in connection history. Read only the cached catalog here.
-            if let Some(tab) = self.tabs.active().filter(|tab| matches!(tab.panes, PaneTree::Split { .. })) {
-                let name = tab.name.clone().unwrap_or_default();
-                let enabled = !name.trim().is_empty() && self.can_save_named_layout();
-                let detail = if name.trim().is_empty() { "Rename this tab first" }
-                    else if !enabled { "Two or more local panes are required" }
-                    else { "Save under this tab’s name" };
-                items.push(PaletteItem::new(Source::Action, locale.text("Save named split layout"),
-                    PaletteCommand::SaveNamedLayout { tab_id: tab.id, name })
-                    .detail(locale.text(detail))
-                    .keywords("save-named-layout Save named split layout 保存命名分屏布局")
-                    .shortcut(enabled.then(|| "Ctrl+F2".to_owned())).enabled(enabled));
-            }
-            items.extend(self.named_layout_rows().into_iter().map(|name| Self::open_layout_item(locale, name)));
-        }
+        items.extend(self.named_palette_rows(save_layout_target));
         for p in &self.config.profiles {
             if self.config.profile(&p.id).is_none() {
                 continue;
@@ -492,13 +501,16 @@ impl Workspace {
             self.close_palette(true, window, cx);
             return;
         }
-        let Some(pane) = self.tabs.active().map(|t| t.focused) else { return };
+        let Some(tab) = self.tabs.active() else { return };
+        let pane = tab.focused;
+        let save_layout_target = (self.named_layouts_available() && matches!(tab.panes, PaneTree::Split { .. }))
+            .then(|| (tab.id, tab.name.clone().unwrap_or_default()));
         #[cfg(feature = "settings-ui")]
         self.dismiss_settings();
         self.dismiss_profile_picker();
         self.ix.palette_generation = self.ix.palette_generation.wrapping_add(1);
         self.seed_named_layout_catalog();
-        let (items, recent_display) = self.palette_items();
+        let (items, recent_display) = self.palette_items(save_layout_target.as_ref());
         let mut model = Palette::new(items).with_recent_display(recent_display);
         model.page = 9;
         self.ix.palette = Some(PaletteOverlay {
@@ -507,8 +519,10 @@ impl Workspace {
             entry: Entry::default(),
             presence: Presence::enter(Instant::now()),
             pane,
+            save_layout_target,
             pressed: None,
             composition_accept_guard: false,
+            enter_after_layout_revocation: false,
             theme_before: None,
         });
         self.ix.menu = None;
@@ -566,6 +580,7 @@ impl Workspace {
     }
 
     pub(super) fn run_palette_command(&mut self, cmd: PaletteCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if cmd.is_named_layout() && self.named_layout_catalog_unavailable() { return; }
         match cmd {
             PaletteCommand::Action(id) => {
                 if let Some(action) = Action::from_id(&id) {
@@ -605,25 +620,27 @@ impl Workspace {
         if composing && !m.control && !m.alt && !m.platform {
             return;
         }
-        if let Some(p) = self.ix.palette.as_mut()
-            && p.model.selected().is_some_and(|item| item.command.is_named_layout())
-        {
-            // Enter belongs to text entry, never to a named layout. Keeping
-            // confirmation off Enter also leaves a freshly launched shell's
-            // first intentional Return usable on X11.
-            if key == "enter" {
-                p.pressed = None;
+        let Some(p) = self.ix.palette.as_mut() else { return };
+        let named = p.model.selected().is_some_and(|item| item.command.is_named_layout());
+        if key == "f2" && m.control && !m.platform && !m.shift && !m.alt {
+            // Claim the chord even on an empty/unavailable catalog: X11 can
+            // pass a repeat as fresh after a background read reveals a row.
+            self.named_layout_confirm_guard = true;
+            p.pressed = None;
+            if named {
                 cx.stop_propagation();
-                return;
-            }
-            if key == "f2" && m.control && !m.platform && !m.shift && !m.alt {
-                p.pressed = None;
-                cx.stop_propagation();
-                self.named_layout_confirm_guard = true;
-                if ev.is_held || std::mem::take(&mut p.composition_accept_guard) || composing { return; }
+                if ev.is_held || composing || std::mem::take(&mut p.composition_accept_guard) { return; }
                 self.palette_accept(window, cx);
                 return;
             }
+        }
+        if key == "enter" && (named || p.enter_after_layout_revocation) {
+            // Enter belongs to text entry, never to a named layout. Keeping
+            // confirmation off Enter also leaves a freshly launched shell's
+            // first intentional Return usable on X11.
+            p.pressed = None;
+            cx.stop_propagation();
+            return;
         }
         if !ev.is_held {
             match stroke.map(|stroke| self.matcher.push(stroke)) {
@@ -702,6 +719,9 @@ impl Workspace {
             moved = true;
         }
         if moved {
+            // A catalog update, pointer hover or an IME commit (possibly from
+            // Return itself) is not evidence of a different physical key.
+            if !ev.is_held && !composing { p.enter_after_layout_revocation = false; }
             self.palette_preview_selected(cx);
         }
         cx.notify();
@@ -743,6 +763,7 @@ impl Workspace {
             }
         }).absolute().top_0().left_0().size_full().into_any_element();
         let locale = Locale::for_config(&self.config);
+        let layouts_unavailable = self.named_layout_catalog_unavailable();
         let p = self.ix.palette.as_ref()?;
         let c = crate::design::tk().c;
         let input = if p.entry.text().is_empty() && !p.entry.composition.active() {
@@ -876,12 +897,14 @@ impl Workspace {
         let total = hits.len();
         let hint = |k: &str, label: &str| div().flex().flex_row().items_center().gap(px(5.))
             .child(dc::keys(k)).child(locale.text(label).to_string());
-        let accept_key = if p.model.selected().is_some_and(|item| item.command.is_named_layout()) { "Ctrl+F2" } else { "Enter" };
+        let accept_key = if p.model.selected().is_some_and(|item| item.command.is_named_layout()) { Some("Ctrl+F2") }
+            else if p.enter_after_layout_revocation { None } else { Some("Enter") };
         let footer = dc::text_style(div(), typ::SMALL).flex().flex_row().items_center().justify_between().px(px(12.)).h(px(30.))
             .border_t_1().border_color(rgb(c.line)).bg(rgb(c.sunken)).text_color(rgb(c.text_faint))
             .child(dc::text_style(div(), typ::MICRO).child(format!("{:03} / {:03}", if total == 0 { 0 } else { selected + 1 }, total)))
             .child(div().flex().flex_row().gap(px(12.))
-                .child(hint("↑+↓", "select")).child(hint(accept_key, "run")).child(hint("Tab", "source")).child(hint("Esc", "close")));
+                .child(hint("↑+↓", "select")).when_some(accept_key, |row, k| row.child(hint(k, "run")))
+                .child(hint("Tab", "source")).child(hint("Esc", "close")));
         let field = dc::input_frame("pal-input", locale.text("Run"), input, true, false).flex_1();
         // Panel drops 10px and fades; the scrim fades separately. The corner
         // backdrop tracks the scrim so the chamfer reads against the dimmed view.
@@ -892,6 +915,14 @@ impl Workspace {
             .child(div().flex().flex_row().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).bg(rgb(c.raised))
                 .child(field)
                 .child(chips))
+            .when(layouts_unavailable, |d| d.child(
+                div().w_full().min_w_0().flex_shrink_0().flex().flex_col().whitespace_normal()
+                    .border_l_2().border_color(rgb(c.warning)).bg(rgb(c.sunken)).px(px(10.)).py(px(4.))
+                    .child(dc::text_style(div(), typ::LABEL).text_color(rgb(c.warning))
+                        .child(locale.text("Saved split layouts unavailable")))
+                    .child(dc::text_style(div(), typ::SMALL).text_color(rgb(c.text_muted))
+                        .child(locale.text("Check the layout files or restore a backup, then reopen the palette.")))
+            ))
             .child(list)
             .child(footer);
         let panel = div()
