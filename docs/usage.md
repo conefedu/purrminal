@@ -337,6 +337,16 @@ and line endings before opening the connection.
 已有 Purrminal TOML 不会重写。旧版已导入的串口配置可以先离线重新转换并对照，
 核对命令行警告、设备、波特率和换行规则，再打开连接。
 
+Serial and Telnet support three more rules in either direction. In native
+TOML, `strip` removes CR and LF; `implicit-cr` inserts CR before every LF;
+`implicit-lf` inserts LF after every CR. The latter two do not normalize
+existing CRLF pairs. For example, `implicit-cr` turns CRLF into CRCRLF.
+The older native value `implicit` still passes bytes through unchanged.
+
+串口与 Telnet 的收发方向可分别选择：`strip` 去掉所有 CR 和 LF；
+`implicit-cr` 在每个 LF 前补 CR；`implicit-lf` 在每个 CR 后补 LF。
+后两种不会合并已有的 CRLF；旧值 `implicit` 仍保持原样。
+
 With serial Slow Send enabled, you can still open Settings or use another
 terminal while the device is receiving data. Purrminal sends queued input
 in order; a full queue refuses new input rather than silently dropping or

@@ -195,10 +195,17 @@ pub enum NewlineMode {
     Cr,
     Lf,
     CrLf,
+    /// Drop every CR and LF.
+    Strip,
+    /// Prefix each LF with CR, even if preceded by a CR.
+    ImplicitCr,
+    /// Suffix each CR with LF, even if followed by an LF.
+    ImplicitLf,
 }
 
-/// Stateful translator: any of `\r`, `\n`, `\r\n` becomes the target
-/// sequence (a `\r\n` split across two calls is handled).
+/// CR/LF/CRLF targets normalize an existing CRLF as a single newline,
+/// even across chunks. Tabby's implicit modes instead expand one literal
+/// byte; they do not normalize or coalesce its neighbors.
 #[derive(Default)]
 pub struct NewlineTranslator {
     mode: NewlineMode,
@@ -218,6 +225,21 @@ impl NewlineTranslator {
             NewlineMode::Cr => b"\r",
             NewlineMode::Lf => b"\n",
             NewlineMode::CrLf => b"\r\n",
+            NewlineMode::Strip => {
+                return data.iter().copied().filter(|b| !matches!(b, b'\r' | b'\n')).collect();
+            }
+            NewlineMode::ImplicitCr | NewlineMode::ImplicitLf => {
+                let trigger = if self.mode == NewlineMode::ImplicitCr { b'\n' } else { b'\r' };
+                let mut expanded = Vec::with_capacity(data.len());
+                for &byte in data {
+                    if byte == trigger {
+                        expanded.extend_from_slice(b"\r\n");
+                    } else {
+                        expanded.push(byte);
+                    }
+                }
+                return expanded;
+            }
         };
         let mut out = Vec::with_capacity(data.len() + 8);
         for &b in data {
@@ -276,5 +298,24 @@ mod tests {
         assert_eq!(t.translate(b"x\r\ny\r"), b"x\ny\n");
         let mut t = NewlineTranslator::new(NewlineMode::Keep);
         assert_eq!(t.translate(b"\r\n"), b"\r\n");
+    }
+
+    #[test]
+    fn literal_implicit_and_strip_rules_do_not_coalesce_or_drop_other_bytes() {
+        let data = b"\x00\rA\nB\r\n\r\n\xff";
+        for (mode, expected) in [
+            (NewlineMode::Strip, b"\x00AB\xff".as_slice()),
+            (NewlineMode::ImplicitCr, b"\x00\rA\r\nB\r\r\n\r\r\n\xff"),
+            (NewlineMode::ImplicitLf, b"\x00\r\nA\nB\r\n\n\r\n\n\xff"),
+        ] {
+            for first in 0..=data.len() {
+                for second in first..=data.len() {
+                    let mut t = NewlineTranslator::new(mode);
+                    let out = [&data[..first], &data[first..second], &data[second..]]
+                        .into_iter().flat_map(|chunk| t.translate(chunk)).collect::<Vec<_>>();
+                    assert_eq!(out, expected, "{mode:?} {first} {second}");
+                }
+            }
+        }
     }
 }

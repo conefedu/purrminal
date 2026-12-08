@@ -112,6 +112,42 @@ fn bidirectional_with_newline_translation() {
 }
 
 #[test]
+fn imported_strip_and_literal_implicit_rules_reach_the_serial_device_and_reader() {
+    use purrminal_config::{import::import_tabby_yaml, ProfileKind};
+    let Some(pair) = pty_pair() else { return };
+    let modes: [(&str, &[u8]); 3] = [
+        ("strip", b"ABC\x00\xff!"),
+        ("implicit_cr", b"A\rB\r\nC\r\r\n\x00\xff!"),
+        ("implicit_lf", b"A\r\nB\nC\r\n\n\x00\xff!"),
+    ];
+    let mut dev = device(&pair.b);
+    for i in 0..modes.len() {
+        let (send, wire) = modes[i];
+        let (recv, screen) = modes[(i + 1) % modes.len()];
+        let report = import_tabby_yaml(&format!(
+            "profiles: [{{id: s, type: serial, options: {{port: fixture, baudrate: 115200, inputNewlines: {send}, outputNewlines: {recv}}}}}]"
+        )).unwrap();
+        assert!(report.warnings.is_empty());
+        let ProfileKind::Serial(opts) = &report.config.profile("s").unwrap().kind else { panic!() };
+        let mut cfg = SerialConfig::from_profile(opts).unwrap();
+        cfg.port = pair.a.to_str().unwrap().into();
+        let mut session = SerialSession::open(cfg).unwrap();
+        let mut reader = session.take_reader().unwrap();
+        let mut writer = session.writer();
+        for part in [b"A\rB\nC\r".as_slice(), b"\n\x00\xff!"] {
+            writer.write_all(part).unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(read_exact_timeout(&mut dev, wire.len()), wire, "{send}");
+        dev.write_all(b"A\rB\nC\r").unwrap();
+        dev.write_all(b"\n\x00\xff!").unwrap();
+        assert_eq!(recv_n(&mut reader, screen.len()), screen, "{recv}");
+        session.control().close();
+        assert!(session.control().wait_closed(Duration::from_secs(5)));
+    }
+}
+
+#[test]
 fn slow_send_and_device_disappearing() {
     let Some(mut pair) = pty_pair() else { return };
     let mut cfg = SerialConfig::new(pair.a.to_str().unwrap(), 115_200);

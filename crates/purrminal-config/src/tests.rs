@@ -796,8 +796,8 @@ profiles:
         let ProfileKind::Serial(o) = &report.config.profile(id).unwrap().kind else { panic!() };
         (o.input_newlines, o.output_newlines)
     };
-    assert_eq!(two_way("one"), (Newlines::Keep, Newlines::Keep));
-    assert_eq!(two_way("two"), (Newlines::Keep, Newlines::Keep));
+    assert_eq!(two_way("one"), (Newlines::Keep, Newlines::ImplicitCr));
+    assert_eq!(two_way("two"), (Newlines::ImplicitLf, Newlines::Strip));
     assert_eq!(two_way("three"), (Newlines::Keep, Newlines::Cr));
     let ProfileKind::Serial(o) = &report.config.profile("one").unwrap().kind else { panic!() };
     assert_eq!(o.port.as_str(), "");
@@ -806,12 +806,12 @@ profiles:
         let prefix = format!("serial profile at source row {row}: options.{field} ");
         report.warnings.iter().any(|w| w.starts_with(&prefix))
     };
-    for (row, field) in [(1, "port"), (1, "baudrate"), (1, "xany"), (1, "inputNewlines"),
-        (2, "inputNewlines"), (2, "outputNewlines"), (2, "inputMode"), (2, "outputMode"), (2, "scripts"),
+    for (row, field) in [(1, "port"), (1, "baudrate"), (1, "xany"),
+        (2, "inputMode"), (2, "outputMode"), (2, "scripts"),
         (3, "outputNewlines")] {
         assert!(warning(row, field), "missing {row}:{field} in {:?}", report.warnings);
     }
-    assert_eq!(report.warnings.len(), 10);
+    assert_eq!(report.warnings.len(), 7);
     assert!(!report.warnings.join(" ").contains("PRIVATE_"));
     assert!(!report.config.to_toml_string().unwrap().contains("PRIVATE_"));
 }
@@ -897,8 +897,29 @@ profiles:
 }
 
 #[test]
+fn telnet_and_serial_preserve_extended_line_endings_through_native_toml() {
+    for (key, native, expected) in [
+        ("strip", "strip", Newlines::Strip),
+        ("implicit_cr", "implicit-cr", Newlines::ImplicitCr),
+        ("implicit_lf", "implicit-lf", Newlines::ImplicitLf),
+    ] {
+        let source = format!(
+            "profiles:\n  - {{id: t, type: telnet, options: {{inputNewlines: {key}, outputNewlines: {key}}}}}\n  - {{id: s, type: serial, options: {{port: tty-test, baudrate: 9600, inputNewlines: {key}, outputNewlines: {key}}}}}"
+        );
+        let report = import::import_tabby_yaml(&source).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let toml = report.config.to_toml_string().unwrap();
+        assert!(toml.contains(&format!("input_newlines = \"{native}\"")));
+        let config = Config::from_toml_str(&toml).unwrap();
+        let ProfileKind::Telnet(t) = &config.profile("t").unwrap().kind else { panic!() };
+        let ProfileKind::Serial(s) = &config.profile("s").unwrap().kind else { panic!() };
+        assert_eq!([t.input_newlines, t.output_newlines, s.input_newlines, s.output_newlines], [expected; 4]);
+    }
+}
+
+#[test]
 fn unsupported_telnet_receive_modes_warn_and_do_not_mangle_the_stream() {
-    for field in ["strip", "implicit_cr", "implicit_lf", "false", "{}", "[]"] {
+    for field in ["unknown", "implicit", "false", "{}", "[]"] {
         let report = import::import_tabby_yaml(&format!(
             "profileDefaults: {{ telnet: {{ options: {{ outputNewlines: crlf }} }} }}\n\
              profiles: [{{ id: one, type: telnet, options: {{ outputNewlines: {field} }} }}]"

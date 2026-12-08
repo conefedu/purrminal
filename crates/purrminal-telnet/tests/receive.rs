@@ -91,6 +91,49 @@ fn receive_preserves_octets_and_coalesces_crlf_across_wire_and_control_boundarie
 }
 
 #[test]
+fn literal_implicit_and_strip_rules_in_both_directions_preserve_telnet_framing() {
+    // Byte-local expansion, *not* normalizing existing CRLF. The 255 on the
+    // wire is doubled only by the Telnet framing layer, not the translator.
+    let modes: [(&str, &[u8]); 3] = [
+        ("strip", b"ABC\xff!"),
+        ("implicit_cr", b"A\rB\r\nC\r\r\n\xff!"),
+        ("implicit_lf", b"A\r\nB\nC\r\n\n\xff!"),
+    ];
+    for i in 0..modes.len() {
+        let (send, wire) = modes[i];
+        let (recv, screen) = modes[(i + 1) % modes.len()];
+        let report = import_tabby_yaml(&format!(
+            "profiles: [{{id: t, type: telnet, options: {{inputMode: null, inputNewlines: {send}, outputNewlines: {recv}}}}}]"
+        )).unwrap();
+        assert!(report.warnings.is_empty());
+        let ProfileKind::Telnet(options) = &report.config.profile("t").unwrap().kind else { panic!() };
+        let (mut client, mut peer) = open(options);
+        let mut view = client.take_reader().unwrap();
+        let mut writer = client.writer();
+        writer.write_all(b"A\rB\nC\r").unwrap();
+        writer.write_all(b"\n\xff!").unwrap();
+        let frame: Vec<_> = wire.iter().flat_map(|b| std::iter::repeat_n(*b, if *b == 255 { 2 } else { 1 })).collect();
+        let mut got = vec![0; frame.len()];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got, frame);
+
+        peer.write_all(b"A\rB\nC\r").unwrap();
+        // Control option 13 itself must not be translated. Its ack orders
+        // the two sends so the boundary in the peer's CRLF is genuine.
+        peer.write_all(&[255, 251, 13]).unwrap();
+        let mut ack = [0; 3];
+        peer.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [255, 254, 13]);
+        peer.write_all(b"\n\xff\xff!").unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(client.control().wait_closed(WAIT));
+        let mut received = vec![];
+        view.read_to_end(&mut received).unwrap();
+        assert_eq!(received, screen);
+    }
+}
+
+#[test]
 fn receive_rule_does_not_transform_local_echo() {
     let (mut client, mut peer) = open(&TelnetOptions {
         input_newlines: Newlines::Lf,

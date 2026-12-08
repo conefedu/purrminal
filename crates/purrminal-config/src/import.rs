@@ -9,6 +9,7 @@ use crate::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod legacy;
 mod local;
 mod split_layout;
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
@@ -114,12 +115,14 @@ pub struct ImportReport {
 }
 
 pub fn import_tabby_yaml(text: &str) -> Result<ImportReport, ConfigError> {
-    let root: Value = serde_yaml::from_str(text)?;
+    let mut root: Value = serde_yaml::from_str(text)?;
     if !root.is_mapping() {
         return Err(ConfigError::TabbyYamlMustBeMapping);
     }
+    let mut importer = Importer::default();
+    legacy::normalize(&mut root, &mut importer)?;
     let reserved_ids = reserve_profile_ids(&root)?;
-    Importer::default().run(&root, reserved_ids)
+    importer.run(&root, reserved_ids)
 }
 
 pub fn import_tabby_file(path: &std::path::Path) -> Result<ImportReport, ConfigError> {
@@ -270,7 +273,9 @@ fn option_newlines(v: &Value) -> Option<Newlines> {
         "cr" => Some(Newlines::Cr),
         "lf" => Some(Newlines::Lf),
         "crlf" => Some(Newlines::Crlf),
-        // Strip and the two distinct implicit transforms are not Keep.
+        "strip" => Some(Newlines::Strip),
+        "implicit_cr" => Some(Newlines::ImplicitCr),
+        "implicit_lf" => Some(Newlines::ImplicitLf),
         _ => None,
     }
 }

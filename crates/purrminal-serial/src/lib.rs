@@ -109,6 +109,9 @@ fn newline_mode(n: Newlines) -> NewlineMode {
         Newlines::Cr => NewlineMode::Cr,
         Newlines::Lf => NewlineMode::Lf,
         Newlines::Crlf => NewlineMode::CrLf,
+        Newlines::Strip => NewlineMode::Strip,
+        Newlines::ImplicitCr => NewlineMode::ImplicitCr,
+        Newlines::ImplicitLf => NewlineMode::ImplicitLf,
         Newlines::Keep | Newlines::Implicit => NewlineMode::Keep,
     }
 }
@@ -216,7 +219,8 @@ fn read_loop(
         match port.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if tx.send(nl.translate(&buf[..n])).is_err() {
+                let data = nl.translate(&buf[..n]);
+                if !data.is_empty() && tx.send(data).is_err() {
                     break;
                 }
             }

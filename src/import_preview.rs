@@ -263,13 +263,13 @@ profiles:
         let source = r#"version: 8
 profileDefaults:
   serial:
-    options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: strip}
+    options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: PRIVATE_SEND_RULE}
 profiles:
   - {type: unsupported, name: Hidden}
   - {type: serial, name: Same}
   - {type: serial, id: "serial:imported:1", name: Same, options: {inputNewlines: null, outputNewlines: PRIVATE_RULE}}
   - {type: serial, name: Frame, options: {stopbits: 1.5, parity: mark}}
-  - {type: serial, name: Healthy, options: {inputNewlines: lf}}
+  - {type: serial, name: Healthy, options: {inputNewlines: strip, outputNewlines: implicit_lf}}
   - {type: serial, name: Prompt, options: {inputNewlines: null, baudrate: null}}
 "#;
         fs::write(&path, source).unwrap();
@@ -303,7 +303,7 @@ profiles:
         for i in 0..MAX_ROWS {
             text.push_str(&format!("  - {{type: local, name: Row{i}}}\n"));
         }
-        text.push_str("  - {type: serial, options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: strip}}\n");
+        text.push_str("  - {type: serial, options: {port: PRIVATE_DEVICE, baudrate: 9600, inputNewlines: PRIVATE_RULE}}\n");
         fs::write(&path, text).unwrap();
         let p = read_preview(&path).unwrap();
         assert_eq!((p.total, p.rows.len(), p.warnings), (MAX_ROWS + 1, MAX_ROWS, 1));

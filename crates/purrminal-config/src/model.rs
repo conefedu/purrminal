@@ -554,6 +554,12 @@ pub enum Newlines {
     Cr,
     Lf,
     Crlf,
+    Strip,
+    #[serde(alias = "implicit_cr")]
+    ImplicitCr,
+    #[serde(alias = "implicit_lf")]
+    ImplicitLf,
+    /// Legacy native value without a direction. Retain its pass-through behavior.
     Implicit,
 }
 

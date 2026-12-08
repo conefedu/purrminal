@@ -63,6 +63,9 @@ impl TelnetConfig {
             Newlines::Cr => NewlineMode::Cr,
             Newlines::Lf => NewlineMode::Lf,
             Newlines::Crlf => NewlineMode::CrLf,
+            Newlines::Strip => NewlineMode::Strip,
+            Newlines::ImplicitCr => NewlineMode::ImplicitCr,
+            Newlines::ImplicitLf => NewlineMode::ImplicitLf,
             Newlines::Keep | Newlines::Implicit => NewlineMode::Keep,
         };
         c.input_newlines = newline_mode(o.input_newlines);
@@ -120,6 +123,7 @@ impl Shared {
         self.echo_on_at(self.echo_revision.load(Ordering::SeqCst))
     }
     fn display(&self, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
         if let Some(tx) = self.echo.lock().unwrap().as_ref() {
             let _ = tx.send(bytes.to_vec());
         }
