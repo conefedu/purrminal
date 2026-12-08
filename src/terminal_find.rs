@@ -1,4 +1,6 @@
 //! Literal find over one terminal grid, never over another tab or external state.
+use std::sync::Arc;
+
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Boundary, Column, Direction, Line, Point},
@@ -145,12 +147,14 @@ fn search_visible<T>(term: &Term<T>, re: &mut RegexSearch, origin: Point, dir: D
 }
 
 /// One prepared literal for the open, pane-bound find bar. No cell content
-/// is cached. Only a completed miss at the exact same origin can be reused.
+/// is cached. A miss is tied to its origin; the highlight census only contains
+/// absolute coordinates and can be shared across viewport/navigation changes.
 #[derive(Default)]
 pub(crate) struct Query {
     text: String,
     prepared: Prepared,
     last_miss: Option<MissKey>,
+    last_census: Option<StampedCensus>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +178,7 @@ impl Query {
     pub fn update(&mut self, text: &str) {
         if self.text == text { return; }
         self.last_miss = None;
+        self.last_census = None;
         self.text.clear();
         self.text.push_str(text);
         self.prepared = if text.is_empty() {
@@ -257,19 +262,21 @@ fn find_prepared<T: EventListener>(
 pub(crate) const CENSUS_KEEP: usize = 4096;
 const CENSUS_SCAN: usize = 20_000;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Census {
-    /// Up to [`CENSUS_KEEP`] matches in buffer order (absolute lines).
-    pub matches: Vec<Match>,
+    /// Up to [`CENSUS_KEEP`] matches in buffer order (absolute lines). A query
+    /// and its paint snapshot share this allocation, not the selected index.
+    matches: Arc<[Match]>,
     pub total: usize,
     /// The scan stopped early; `total` is a lower bound.
     pub capped: bool,
-    /// Position of the current hit inside `matches`.
+    /// Ordinal in the scanned visible matches, possibly beyond the retained prefix.
     pub index: Option<usize>,
 }
 
 /// Match coordinates belong to the exact grid contents scanned, not to a
 /// particular viewport or to the delivery of the next UI wakeup.
+#[derive(Clone)]
 pub(crate) struct StampedCensus {
     stamp: ContentStamp,
     census: Census,
@@ -284,6 +291,19 @@ impl StampedCensus {
 }
 
 impl Census {
+    /// Reuse the same forward census even when navigating backwards. Reverse
+    /// search can select an overlapping span not present in the forward scan.
+    fn retarget(&mut self, hit: &Match) -> bool {
+        let index = self.matches.binary_search_by(|m| m.start().cmp(hit.start()))
+            .ok().filter(|&i| self.matches[i] == *hit);
+        if index.is_none() && self.total > self.matches.len() {
+            // Some counted spans were not retained. Never guess their ordinal.
+            return false;
+        }
+        self.index = index;
+        true
+    }
+
     /// Matches overlapping the absolute line range, for painting.
     pub fn in_lines(&self, first: Line, last: Line) -> impl Iterator<Item = &Match> {
         let start = self.matches.partition_point(|m| m.end().line < first);
@@ -302,22 +322,25 @@ impl Census {
 pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>) -> Census {
     let top = Point::new(term.topmost_line(), Column(0));
     let end = Point::new(term.bottommost_line(), term.last_column());
-    let mut out = Census::default();
+    let mut matches = Vec::new();
+    let mut total = 0;
+    let mut index = None;
+    let mut capped = false;
     let mut scanned = 0;
     for hit in RegexIter::new(top, end, Direction::Right, term, re) {
         let last = *hit.end();
         if visible_match(term, &hit) {
             if current == Some(&hit) {
-                out.index = Some(out.total);
+                index = Some(total);
             }
-            if out.matches.len() < CENSUS_KEEP {
-                out.matches.push(hit);
+            if matches.len() < CENSUS_KEEP {
+                matches.push(hit);
             }
-            out.total += 1;
+            total += 1;
         }
         scanned += 1;
         if scanned >= CENSUS_SCAN {
-            out.capped = true;
+            capped = true;
             break;
         }
         // Same circular-step guard as `search_visible`.
@@ -325,7 +348,7 @@ pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&M
             break;
         }
     }
-    out
+    Census { matches: matches.into(), total, index, capped }
 }
 
 impl Query {
@@ -337,8 +360,15 @@ impl Query {
         &mut self, term: &mut Term<T>, previous: Option<&Hit>, direction: Direction, stamp: ContentStamp,
     ) -> (ResultState, Option<StampedCensus>) {
         let result = self.find_for_stamp(term, previous, direction, stamp);
-        let census = result.hit().and_then(|hit| self.census(term, Some(&hit.span)))
-            .map(|census| StampedCensus { stamp, census });
+        let census = result.hit().and_then(|hit| {
+            if let Some(mut cached) = self.last_census.take()
+                && cached.stamp == stamp && cached.census.retarget(&hit.span)
+            {
+                return Some(cached);
+            }
+            self.census(term, Some(&hit.span)).map(|census| StampedCensus { stamp, census })
+        });
+        self.last_census = census.clone();
         (result, census)
     }
 
@@ -420,6 +450,122 @@ mod census_tests {
         assert_eq!(counted.index, Some((first_index + 1) % 3));
         assert_eq!(counted.matches[counted.index.unwrap()], next.hit().unwrap().span);
         assert_eq!(next.hit().unwrap().validated_range(&term), Some(&counted.matches[counted.index.unwrap()]));
+    }
+
+    #[test]
+    fn navigation_shares_only_coordinates_and_agrees_with_a_fresh_forward_census() {
+        let mut term = term_with("aaa\r\naa\r\n\x1b[8maa\x1b[0m\r\nAA", 12, 3);
+        let mut q = Query::default();
+        q.update("aa");
+        let stamp = GridId::fresh().at(1);
+        term.scroll_display(Scroll::Top);
+        let (mut result, first) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
+        let first = first.unwrap().census;
+        assert_eq!(first.index, Some(0));
+        assert_eq!(first.total, 3);
+        for direction in [Direction::Right, Direction::Right, Direction::Left, Direction::Left] {
+            let (next, counted) = q.find_and_census_for_stamp(&mut term, result.hit(), direction, stamp);
+            let counted = counted.unwrap().census;
+            let fresh = q.census(&term, Some(&next.hit().unwrap().span)).unwrap();
+            assert!(Arc::ptr_eq(&counted.matches, &first.matches));
+            assert_eq!(counted.matches, fresh.matches);
+            assert_eq!(counted.label(), fresh.label());
+            result = next;
+        }
+        // A reverse search can select an overlapping span absent from the
+        // non-overlapping forward census, e.g. the later "aa" in "aaa".
+        let line = first.matches[0].start().line;
+        let mut copy = first.clone();
+        assert!(copy.retarget(&(Point::new(line, Column(1))..=Point::new(line, Column(2)))));
+        assert_eq!(copy.index, None);
+        assert_eq!(first.index, Some(0)); // the older paint snapshot did not move
+    }
+
+    #[test]
+    fn grid_revision_grid_identity_and_edited_query_never_reuse_stale_coordinates() {
+        let mut term = term_with("err err ok", 24, 3);
+        let mut q = Query::default();
+        q.update("err");
+        let grid = GridId::fresh();
+        let counted = |q: &mut Query, term: &mut Term<VoidListener>, stamp| {
+            q.find_and_census_for_stamp(term, None, Direction::Right, stamp).1.unwrap().census
+        };
+        let first = counted(&mut q, &mut term, grid.at(1));
+        assert_eq!(first.total, 2);
+        q.update("err");
+        assert!(Arc::ptr_eq(&first.matches, &counted(&mut q, &mut term, grid.at(1)).matches));
+
+        term.grid_mut()[Line(0)][Column(0)].flags.insert(Flags::HIDDEN);
+        let changed = counted(&mut q, &mut term, grid.at(2));
+        assert_eq!(changed.total, 1);
+        assert!(!Arc::ptr_eq(&first.matches, &changed.matches));
+        q.update("ok");
+        let edited = counted(&mut q, &mut term, grid.at(2));
+        assert_ne!(changed.matches, edited.matches);
+        let mut other = term_with("ok ok ok", 24, 3);
+        let replaced = counted(&mut q, &mut other, GridId::fresh().at(2));
+        assert_eq!(replaced.total, 3);
+        q.update("");
+        assert!(q.last_census.is_none());
+    }
+
+    #[test]
+    fn navigating_outside_the_retained_prefix_still_reports_the_actual_ordinal() {
+        let n = CENSUS_KEEP + 7;
+        let mut term = term_with(&"x ".repeat(n), 80, 4);
+        let mut q = Query::default();
+        q.update("x");
+        let stamp = GridId::fresh().at(1);
+        term.scroll_display(Scroll::Top);
+        let (_, first) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
+        let first = first.unwrap().census;
+        assert_eq!((first.total, first.matches.len()), (n, CENSUS_KEEP));
+        assert_eq!(first.index, Some(0));
+        term.scroll_display(Scroll::Bottom);
+        let (_, last) = q.find_and_census_for_stamp(&mut term, None, Direction::Left, stamp);
+        let last = last.unwrap().census;
+        assert_eq!(last.index, Some(n - 1));
+        assert_eq!(last.total, n);
+    }
+
+    // cargo test --release --locked --bin purrminal compare_census_navigation -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing experiment, not a correctness threshold"]
+    fn compare_census_navigation() {
+        use std::{hint::black_box, time::Instant};
+        let mut term = term_with("", 80, 24);
+        let mut parser: Processor = Processor::new();
+        for i in 0..2048 {
+            let row = if i % 4 == 0 { "request finished · OK" } else { "other synthetic output" };
+            parser.advance(&mut term, format!("{i:04} {row}\r\n").as_bytes());
+        }
+        let stamp = GridId::fresh().at(1);
+        let mut trial = |reuse: bool| {
+            term.scroll_display(Scroll::Top);
+            let mut q = Query::default();
+            q.update("OK");
+            let (mut result, counts) = q.find_and_census_for_stamp(&mut term, None, Direction::Right, stamp);
+            assert_eq!(counts.unwrap().census.total, 512);
+            let start = Instant::now();
+            for i in 1..=32 {
+                // Only the census differs: same compiled query, grid, scroll
+                // origin, selected spans and complete counter on both paths.
+                if !reuse { q.last_census = None; }
+                let (next, counts) = q.find_and_census_for_stamp(&mut term, result.hit(), Direction::Right, stamp);
+                assert_eq!(black_box(counts.unwrap().census.index), Some(i));
+                result = next;
+            }
+            start.elapsed().as_secs_f64() * 1e6 / 32.
+        };
+        let (mut fresh, mut reused) = (Vec::new(), Vec::new());
+        for n in 0..7 {
+            if n % 2 == 0 { fresh.push(trial(false)); reused.push(trial(true)); }
+            else { reused.push(trial(true)); fresh.push(trial(false)); }
+        }
+        fresh.sort_by(f64::total_cmp);
+        reused.sort_by(f64::total_cmp);
+        println!("search + counter, 2048 rows / 512 hits: fresh {:.3} µs/nav, reused {:.3} µs/nav",
+            fresh[3], reused[3]);
     }
 
     #[test]
