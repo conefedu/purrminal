@@ -5,6 +5,8 @@
 //! RTS/CTS or XON/XOFF flow control, input/output newline translation and
 //! "slow send" (one byte at a time, for devices without flow control).
 
+mod discovery;
+pub use discovery::{scan_devices, ScanError};
 mod output;
 pub use output::SERIAL_INPUT_BYTES;
 use output::Output;
@@ -111,11 +113,10 @@ fn newline_mode(n: Newlines) -> NewlineMode {
     }
 }
 
-/// Serial device paths found on this machine.
+/// Compatibility helper: unlike [`scan_devices`], this cannot distinguish an
+/// empty list from an unavailable OS enumerator.
 pub fn available_ports() -> Vec<String> {
-    serialport::available_ports()
-        .map(|v| v.into_iter().map(|p| p.port_name).collect())
-        .unwrap_or_default()
+    scan_devices().unwrap_or_default()
 }
 
 struct Shared {

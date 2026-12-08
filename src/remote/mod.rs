@@ -12,6 +12,7 @@ pub mod status;
 pub mod style;
 pub mod text_field;
 mod ime;
+mod serial_picker;
 mod view;
 
 use std::cell::RefCell;
@@ -33,6 +34,7 @@ use crate::config_file::{ConfigFile, SaveFailure};
 use crate::session::{RemoteStart, SharedVault};
 use connect::{AttemptHandle, Msg, Secrets};
 use ime::FieldInput;
+use serial_picker::{SerialPicker, SerialScanPhase};
 use text_field::TextField;
 
 /// A connected SSH session waiting to become a pane.
@@ -127,6 +129,10 @@ pub struct EditState {
     save_error: Option<SaveFailure>,
     /// Text fields mirror the draft while editing.
     buffer: FieldInput,
+    // Owned by this draft: replacing or closing the edit invalidates its scan.
+    serial_picker: Option<SerialPicker>,
+    // Stock X11 autorepeat can look like fresh key presses after a transition.
+    serial_escape_latched: bool,
 }
 
 impl EditState {
@@ -174,6 +180,7 @@ mod profile_write_tests {
             errors: vec![],
             save_error: None,
             buffer: FieldInput::draft(Field::Name, new_name),
+            serial_picker: None, serial_escape_latched: false,
         }
     }
 
@@ -300,6 +307,7 @@ pub struct RemoteHub {
     query: FieldInput,
     quick: FieldInput,
     ime_generation: u64,
+    serial_generation: u64,
     _ime_activation: Subscription,
     pub quick_error: Option<String>,
     pub rows: Vec<CatalogRow>,
@@ -507,6 +515,7 @@ impl RemoteHub {
             query: FieldInput::ime(""),
             quick: FieldInput::plain(""),
             ime_generation: 0,
+            serial_generation: 0,
             _ime_activation: ime_activation,
             quick_error: None,
             rows: vec![],
@@ -1109,15 +1118,17 @@ impl RemoteHub {
         let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
         let buffer = FieldInput::draft(Field::Name, draft.text(Field::Name).unwrap_or(""));
         self.delete_error = None;
-        self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer }));
+        self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer, serial_picker: None, serial_escape_latched: false }));
         self.short_edit_scroll = ScrollHandle::new();
         self.open = true;
         cx.notify();
     }
 
     pub fn focus_field(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.serial_picker().is_some() { return; }
         self.reset_ime_target();
         let Mode::Edit(edit) = &mut self.mode else { return };
+        edit.serial_escape_latched = false; // Explicit keyboard or pointer field focus.
         edit.sync_buffer();
         let n = edit.draft.fields().len();
         edit.field = index.min(n - 1);
@@ -1140,6 +1151,7 @@ impl RemoteHub {
         d.name = name;
         d.group = edit.draft.group.clone();
         d.tags = edit.draft.tags.clone();
+        edit.serial_picker = None;
         edit.draft = d;
         edit.field = 0;
         edit.buffer = FieldInput::draft(Field::Name, &edit.draft.name);
@@ -1150,6 +1162,7 @@ impl RemoteHub {
 
     /// Cycle choice fields without accepting, saving or opening the draft.
     pub fn cycle_field(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.serial_picker().is_some() { return; }
         let config = &self.config;
         let Mode::Edit(edit) = &mut self.mode else { return };
         let f = edit.draft.fields()[edit.field];
@@ -1197,6 +1210,7 @@ impl RemoteHub {
     }
 
     pub fn save_draft(&mut self, connect_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.serial_picker().is_some() { return; }
         // Some backends cancel preedit on click before dispatch (X11),
         // but never save or connect while a mark is still live here.
         if self.ime_entry_mut().is_some_and(|entry| entry.composition.active()) {

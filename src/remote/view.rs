@@ -14,9 +14,36 @@ use crate::terminal_ime::defer_key_to_platform;
 
 use super::style::*;
 use super::ime::FieldInput;
-use super::{ConnectCard, EditState, Mode, Pane, QuickOpen, RemoteHub};
+use super::{ConnectCard, EditState, Mode, Pane, QuickOpen, RemoteHub, SerialPicker, SerialScanPhase};
 
 const ROW_H: f32 = 34.;
+const DEVICE_ROW_H: f32 = 28.;
+
+/// All other keys are swallowed by the picker, not sent to the editor/PTY.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeviceKey { Step(i32), Page(i32), Edge(bool), Pan(i32), Accept, Manual, Refresh }
+
+fn device_key(k: &str, m: Modifiers, held: bool) -> Option<DeviceKey> {
+    if m.alt || m.shift || m.function { return None; }
+    if m.control || m.platform {
+        return (k == "r" && !held).then_some(DeviceKey::Refresh);
+    }
+    Some(match k {
+        "up" => DeviceKey::Step(-1), "down" => DeviceKey::Step(1),
+        "pageup" => DeviceKey::Page(-1), "pagedown" => DeviceKey::Page(1),
+        "home" => DeviceKey::Edge(false), "end" => DeviceKey::Edge(true),
+        "left" => DeviceKey::Pan(-1), "right" => DeviceKey::Pan(1),
+        "enter" if !held => DeviceKey::Accept,
+        "escape" if !held => DeviceKey::Manual,
+        _ => return None,
+    })
+}
+
+// Distinct namespaces for the literal row and its Use button; a pointer
+// press must never finish over a different device or a replacement scan.
+fn device_id(role: &'static str, generation: u64, path: &str) -> ElementId {
+    ElementId::NamedChild(Box::new(ElementId::NamedInteger(role.into(), generation)), path.to_owned().into())
+}
 
 fn short_browse_layout(size: Size<Pixels>) -> bool {
     size.width <= px(520.) && size.height < px(340.)
@@ -78,6 +105,15 @@ impl RemoteHub {
         let m = ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
         let typed = ev.keystroke.key_char.clone().filter(|_| !ctrl && !m.alt);
+        let serial_edit = matches!(&self.mode, Mode::Edit(edit) if edit.draft.kind == DraftKind::Serial);
+        if let Mode::Edit(edit) = &mut self.mode
+            && edit.serial_escape_latched {
+            if edit.blocks_repeated_serial_escape(k) {
+                cx.stop_propagation();
+                return;
+            }
+            if !edit.serial_escape_latched { cx.notify(); }
+        }
         if let Some(entry) = self.ime_entry_mut() {
             if entry.composition.active() {
                 // The platform gets first refusal on ordinary composition
@@ -86,11 +122,44 @@ impl RemoteHub {
                     entry.composition.clear();
                     cx.stop_propagation();
                     cx.notify();
-                } else if ctrl || m.alt {
+                } else if ctrl || m.alt || (serial_edit && k == "f2") {
                     cx.stop_propagation();
                 }
                 return;
             }
+        }
+        if let Some(picker) = self.serial_picker() {
+            cx.stop_propagation();
+            match device_key(k, m, ev.is_held) {
+                Some(DeviceKey::Step(n)) => self.step_serial_device(n, cx),
+                Some(DeviceKey::Page(n)) => {
+                    let height = picker.scroll.0.borrow().base_handle.bounds().size.height;
+                    let rows = (f32::from(height) / DEVICE_ROW_H).floor().max(1.) as i32;
+                    self.step_serial_device(n * rows, cx);
+                }
+                Some(DeviceKey::Edge(end)) => self.edge_serial_device(end, cx),
+                Some(DeviceKey::Pan(n)) => {
+                    let scroll = &picker.path_scroll;
+                    let mut offset = scroll.offset();
+                    let by = (scroll.bounds().size.width - px(32.)).max(px(24.)) * n as f32;
+                    offset.x = (offset.x - by).clamp(-scroll.max_offset().width, px(0.));
+                    scroll.set_offset(offset);
+                    cx.notify();
+                }
+                Some(DeviceKey::Accept) => self.accept_serial_device(cx),
+                Some(DeviceKey::Manual) => self.close_serial_picker(true, cx),
+                Some(DeviceKey::Refresh) => self.refresh_serial_devices(cx),
+                None => {}
+            }
+            return;
+        }
+        // Auto-repeat from accepting/cancelling must not advance or discard
+        // the Serial draft underneath the now-closed picker.
+        if serial_edit && !m.alt && !m.shift && !ctrl
+            && (k == "f2" || (ev.is_held && matches!(k, "enter" | "escape"))) {
+            cx.stop_propagation();
+            if k == "f2" && !ev.is_held { self.browse_serial_devices(cx); }
+            return;
         }
         if k == "enter" && m.shift && !ctrl && !m.alt && !m.function
             && matches!(self.mode, Mode::Browse) && self.pane == Pane::Quick {
@@ -308,6 +377,10 @@ impl RemoteHub {
             ("left", _) => return self.cycle_field(-1, cx),
             ("right", _) => return self.cycle_field(1, cx),
             ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode) => return self.cycle_field(1, cx),
+            // A held Enter in the picker can be delivered as fresh keydowns
+            // on X11. Stay on Device after applying it; only a separate Tab
+            // or explicit Save/Connect action may leave this draft state.
+            ("enter", false) if field == Field::SerialPort => return,
             ("enter", false) if multiline => {
                 edit.buffer.insert("\n", true);
             }
@@ -1439,13 +1512,146 @@ impl RemoteHub {
             .on_click(cx.listener(move |this, _, _, cx| this.focus_field(index, cx)))
     }
 
+    fn serial_device_field(&self, edit: &EditState, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let l10n = self.translator();
+        let tc = tk();
+        let focused = edit.field == index;
+        let value = if focused { edit.buffer.text() } else { &edit.draft.serial_port };
+        let err = edit.errors.iter().find(|e| e.field == Field::SerialPort);
+        let composing = edit.buffer.entry().is_some_and(|entry| entry.composition.active());
+        // X11 can unmark before pointer-down dispatch. Don't transfer a
+        // pending click on the composing frame to the now-enabled action.
+        let browse = button(if composing { "serial-device-browse-inactive" } else { "serial-device-browse" },
+            l10n.t("Browse"), ButtonKind::Secondary, tc.surface)
+            .size(dc::ButtonSize::Small).shortcut("F2").disabled(composing).build()
+            .tooltip(dc::tooltip(l10n.t("Browse serial devices"), Some("F2")))
+            .when(!composing, |b| b.on_click(cx.listener(|this, _, _, cx| this.browse_serial_devices(cx))));
+        let field = div().id("serial-device-input").flex().items_center().gap(px(2.)).min_w_0()
+            .h(px(24.)).px(px(5.)).border_1().border_color(hx(if focused { tc.accent } else { tc.line_strong }))
+            .bg(hx(tc.sunken)).cursor_text().overflow_hidden()
+            .font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
+            .when(value.is_empty() && !focused, |d| d.child(div().truncate().text_color(hx(tc.text_faint)).child("/dev/ttyUSB0 · COM3")))
+            .when(!value.is_empty(), |d| d.child(div().min_w_0().truncate().child(value.to_owned()))
+                .tooltip(dc::tooltip(value.to_owned(), None)))
+            .when(focused, |d| d.child(caret()))
+            .on_click(cx.listener(move |this, _, _, cx| this.focus_field(index, cx)));
+        let label = l10n.label("Device");
+        let control = if compact {
+            div().flex().flex_col().min_w_0().gap(px(2.))
+                .child(div().flex().items_center().justify_between().child(label).child(browse))
+                .child(field.w_full())
+        } else {
+            div().flex().items_center().min_w_0().gap(px(12.))
+                .child(div().w(px(110.)).flex_shrink_0().child(label)).child(field.flex_1()).child(browse)
+        };
+        div().id(("field", index)).relative().flex().flex_col().flex_shrink_0().min_w_0()
+            .px(px(14.)).py(px(if short { 4. } else { 7. })).gap(px(2.))
+            .when(focused, |d| d.bg(hx(tc.raised)).child(div().absolute().left_0().top_0().bottom_0()
+                .w(px(2.)).bg(hx(if err.is_some() { tc.danger } else { tc.accent }))))
+            .child(control)
+            .when_some(err, |d, e| d.child(div().text_size(px(11.)).text_color(hx(tc.danger)).child(l10n.td(&e.message))))
+    }
+
+    fn render_serial_picker(&self, picker: &SerialPicker, short: bool, cx: &Context<Self>) -> Div {
+        let l10n = self.translator();
+        let tc = tk();
+        let generation = picker.generation;
+        let ready = picker.phase == SerialScanPhase::Ready;
+        let loading = picker.phase == SerialScanPhase::Loading;
+        let chosen = picker.selected.and_then(|i| picker.devices.get(i)).filter(|_| ready);
+        let refresh_id = ElementId::NamedInteger(if loading { "serial-refresh-loading" } else { "serial-refresh" }.into(), generation);
+        let refresh = button(refresh_id, l10n.t("Refresh"),
+            ButtonKind::Secondary, tc.surface).size(dc::ButtonSize::Small).shortcut("Ctrl+R")
+            .disabled(loading).build()
+            .when(!loading, |b| b.on_click(cx.listener(move |this, _, _, cx| {
+                if this.serial_picker().is_some_and(|p| p.generation == generation) { this.refresh_serial_devices(cx); }
+            })));
+        let header = div().flex().flex_col().flex_shrink_0().gap(px(3.)).pl(px(cut::XL + 6.))
+            .pr(px(14.)).py(px(if short { 5. } else { 12. })).border_b_1().border_color(hx(tc.line))
+            .child(div().flex().min_w_0().items_center().justify_between().gap(px(5.))
+                .child(div().font_family(UI).text_size(px(16.)).text_color(hx(tc.text)).child(l10n.t("Serial devices")))
+                .child(refresh))
+            .child(div().text_size(px(11.)).text_color(hx(tc.text_muted)).child(l10n.t("Choosing a device only fills the draft.")));
+        let notice = match picker.phase {
+            SerialScanPhase::Loading => Some((l10n.t("Looking for serial devices…"), tc.text_muted)),
+            SerialScanPhase::Busy => Some((l10n.t("The scan was busy. Refresh to try again."), tc.signal)),
+            SerialScanPhase::Failed => Some((l10n.t("Could not list serial devices. Try Refresh or Manual entry."), tc.danger)),
+            SerialScanPhase::Ready if picker.devices.is_empty() => Some((l10n.t("No devices found. You can still enter a path manually."), tc.text)),
+            SerialScanPhase::Ready => None,
+        };
+        let body = if let Some((text, tone)) = notice {
+            div().flex().flex_col().flex_1().min_h_0().justify_center().px(px(18.))
+                .child(div().min_w_0().whitespace_normal().text_size(px(13.)).text_color(hx(tone)).child(text))
+                .into_any_element()
+        } else {
+            // Render just the visible paths; don't clone the inventory on every
+            // hover/scroll. Discard requests for a list replaced since render.
+            uniform_list("serial-device-list", picker.devices.len(), cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                if let Some(p) = this.serial_picker().filter(|p| p.generation == generation && p.phase == SerialScanPhase::Ready) {
+                    for i in range {
+                        let Some(path) = p.devices.get(i) else { break };
+                        let active = p.selected == Some(i);
+                        let exact = path.clone();
+                        rows.push(div().id(device_id("serial-device-row", generation, path))
+                            .w_full().h(px(DEVICE_ROW_H)).min_w_0().flex().items_center().px(px(12.)).gap(px(8.))
+                            .border_l_2().border_color(hx(if active { tc.accent } else { tc.surface }))
+                            .when(active, |d| d.bg(hx(tc.accent_wash)))
+                            .when(!active, |d| d.hover(|s| s.bg(hx(tc.hover))))
+                            .cursor_pointer().font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
+                            .child(div().w(px(10.)).flex_shrink_0().text_color(hx(tc.accent)).child(if active { "›" } else { "" }))
+                            .child(div().min_w_0().flex_1().truncate().child(path.clone()))
+                            .tooltip(dc::tooltip(path.clone(), None))
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_serial_device(generation, &exact, cx))));
+                    }
+                }
+                rows
+            })).track_scroll(picker.scroll.clone()).flex_1().min_h_0().w_full().into_any_element()
+        };
+        let mut use_device = button(chosen.map_or_else(|| ElementId::from("serial-use-inactive"), |path| device_id("serial-use", generation, path)),
+            l10n.t("Use device"), ButtonKind::Primary, tc.chrome)
+            .size(dc::ButtonSize::Small).shortcut("↵").disabled(chosen.is_none()).build();
+        if let Some(path) = chosen {
+            let path = path.clone();
+            use_device = use_device.on_click(cx.listener(move |this, _, _, cx| this.choose_serial_device(generation, &path, cx)));
+        }
+        let manual = button(ElementId::NamedInteger("serial-manual".into(), generation), l10n.t("Manual entry"), ButtonKind::Secondary, tc.chrome)
+            .size(dc::ButtonSize::Small).shortcut("Esc").build()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.serial_picker().is_some_and(|p| p.generation == generation) { this.close_serial_picker(false, cx); }
+            }));
+        div().size_full().flex().flex_col().min_w_0().min_h_0().child(header).child(body)
+            .when(ready && !picker.devices.is_empty(), |d| {
+                d.child(div().flex().items_center().flex_shrink_0().min_w_0().h(px(27.))
+                    .px(px(12.)).gap(px(7.)).border_t_1().border_color(hx(tc.line)).bg(hx(tc.sunken))
+                    .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_muted))
+                        .child(if chosen.is_some() { "←→" } else { "↑↓" }))
+                    .child(if let Some(path) = chosen {
+                        div().id(device_id("serial-path", generation, path)).flex().flex_1().min_w_0()
+                            .overflow_x_scroll().track_scroll(&picker.path_scroll).whitespace_nowrap()
+                            .tooltip(dc::tooltip_detail(l10n.t("Device path"), Some("← →"), path.clone()))
+                            .child(div().flex_shrink_0().font_family(MONO).text_size(px(12.)).text_color(hx(tc.text)).child(path.clone()))
+                            .into_any_element()
+                    } else {
+                        div().text_size(px(11.5)).text_color(hx(tc.text_muted)).child(l10n.t("Select a device")).into_any_element()
+                    }))
+            })
+            .child(div().flex().flex_wrap().items_center().justify_between().flex_shrink_0()
+                .pl(px(12.)).pr(px(cut::XL + 5.)).py(px(if short { 5. } else { 9. })).gap(px(5.))
+                .bg(hx(tc.chrome)).border_t_1().border_color(hx(tc.line)).child(manual).child(use_device))
+    }
+
     fn render_edit(&self, edit: &EditState, compact_footer: bool, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
         let fields = edit.draft.fields();
+        let discard_key = if edit.serial_escape_latched { "Tab → Esc" } else { "Esc" };
         let new = edit.draft.id.is_none();
         let kinds = [(DraftKind::Ssh, "SSH", "Ctrl+1"), (DraftKind::Serial, l10n.t("Serial"), "Ctrl+2"), (DraftKind::Telnet, l10n.t("Telnet"), "Ctrl+3")];
         let rows = fields.iter().enumerate().map(|(i, f)| {
+            if *f == Field::SerialPort {
+                return self.serial_device_field(edit, i, compact_footer, short, cx);
+            }
             if *f == Field::TelnetInputMode {
                 return self.telnet_input_field(edit, i, compact_footer, short, cx);
             }
@@ -1459,7 +1665,6 @@ impl RemoteHub {
                 Field::Tags => "prod, db",
                 Field::Keys => "~/.ssh/id_ed25519 (one per line; empty = defaults)",
                 Field::Forwards => "L 8080:localhost:80   R 9000:localhost:3000   D 1080",
-                Field::SerialPort => "/dev/ttyUSB0 or COM3",
                 _ => "",
             };
             let ime = edit.buffer.entry().filter(|_| focused).map(|entry| {
@@ -1592,7 +1797,7 @@ impl RemoteHub {
                 div().flex().flex_1().min_h_0()
                     .child(div().id("form").flex().flex_col().w(relative(0.6)).py(px(if short { 4. } else { 8. }))
                         .overflow_y_scroll().border_r_1().border_color(hx(tc.line))
-                        .when(short || edit.draft.kind == DraftKind::Telnet, |d| d.track_scroll(&self.short_edit_scroll)).children(rows))
+                        .when(short || matches!(edit.draft.kind, DraftKind::Telnet | DraftKind::Serial), |d| d.track_scroll(&self.short_edit_scroll)).children(rows))
                     .child({
                         let preview_panel = div()
                             .flex()
@@ -1653,11 +1858,18 @@ impl RemoteHub {
                     .px(px(18.)).py(px(if short { 3. } else { 6. })).gap(px(4.)).border_t_1().border_color(hx(tc.line))
                     .child(actions()).when_some(write_error(), |d, warning| d.child(warning)).when_some(errors(), |d, warning| d.child(warning)))
             })
-            .child(if short {
+            .child(if short && edit.draft.kind == DraftKind::Serial {
+                // Short arrays let the strip wrap at narrow widths without
+                // pushing the form below the fold. Save is already labelled.
+                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("F2", l10n.t("devices")), (discard_key, l10n.t("discard"))])
+            } else if short {
                 // Keep the draft rows visible; Save already shows its key.
-                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("Esc", l10n.t("discard"))])
+                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), (discard_key, l10n.t("discard"))])
             } else {
-                self.render_footer(compact_footer, &[("Tab", l10n.t("next field")), ("←→", l10n.t("change option")), ("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), ("Esc", l10n.t("discard"))])
+                let mut hints = vec![("Tab", l10n.t("next field")), ("←→", l10n.t("change option"))];
+                if edit.draft.kind == DraftKind::Serial { hints.push(("F2", l10n.t("devices"))); }
+                hints.extend([("Ctrl+F", l10n.t("pin")), ("Ctrl+S", l10n.t("save")), (discard_key, l10n.t("discard"))]);
+                self.render_footer(compact_footer, &hints)
             })
     }
 
@@ -1745,7 +1957,10 @@ impl Render for RemoteHub {
         }
         let content: AnyElement = match &self.mode {
             Mode::Browse => self.render_browse(compact_footer, short_browse, cx).into_any_element(),
-            Mode::Edit(e) => self.render_edit(e, compact_footer, short_edit, cx).into_any_element(),
+            Mode::Edit(e) => match self.serial_picker() {
+                Some(p) => self.render_serial_picker(p, short_edit, cx).into_any_element(),
+                None => self.render_edit(e, compact_footer, short_edit, cx).into_any_element(),
+            },
             Mode::Connect(_) => {
                 let Mode::Connect(card) = std::mem::replace(&mut self.mode, Mode::Browse) else { unreachable!() };
                 let el = self.render_connect(&card, cx).into_any_element();
@@ -1780,5 +1995,36 @@ impl Render for RemoteHub {
             })
             .when_some(self.render_alerts(cx), |d, a| d.child(a))
             .into_any_element()
+    }
+}
+
+
+#[cfg(test)]
+mod serial_picker_keys {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn editor_shortcuts_and_modified_accept_are_inert() {
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        for key in ["s", "enter", "escape", "n", "e", "1", "2", "3", "v", "f2"] {
+            assert_eq!(device_key(key, ctrl, false), None, "{key}");
+        }
+        assert_eq!(device_key("r", ctrl, false), Some(DeviceKey::Refresh));
+        assert_eq!(device_key("r", ctrl, true), None);
+        for key in ["enter", "escape"] {
+            assert_eq!(device_key(key, Modifiers::default(), true), None);
+            assert_eq!(device_key(key, Modifiers { shift: true, ..Modifiers::default() }, false), None);
+        }
+        assert_eq!(device_key("down", Modifiers::default(), true), Some(DeviceKey::Step(1)));
+        assert_eq!(device_key("enter", Modifiers::default(), false), Some(DeviceKey::Accept));
+        assert_eq!(device_key("escape", Modifiers::default(), false), Some(DeviceKey::Manual));
+    }
+
+    #[::core::prelude::v1::test]
+    fn pointer_targets_do_not_survive_a_path_or_snapshot_change() {
+        let row = device_id("row", 1, "/dev/é @ 4");
+        assert_ne!(row, device_id("row", 2, "/dev/é @ 4"));
+        assert_ne!(row, device_id("row", 1, "/dev/é @ 4"));
+        assert_ne!(row, device_id("use", 1, "/dev/é @ 4"));
     }
 }

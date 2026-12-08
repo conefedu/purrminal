@@ -326,7 +326,8 @@ impl Draft {
                     Some(ProfileKind::Serial(o)) => o.clone(),
                     _ => SerialOptions::default(),
                 };
-                o.port = self.serial_port.trim().into();
+                // Device names are literal paths. A trailing space can be part of a Unix name.
+                o.port.clone_from(&self.serial_port);
                 o.baudrate = self.baud.trim().parse().unwrap_or(115_200);
                 o.databits = self.databits.trim().parse().unwrap_or(8);
                 o.parity = self.parity;
@@ -519,6 +520,36 @@ mod tests {
         assert!(!s.fields().contains(&Field::TelnetInputMode));
         assert!(!Draft::new(DraftKind::Ssh).fields().contains(&Field::TelnetInputMode));
         assert!(Draft::from_profile(&Profile::default_local()).is_none());
+    }
+
+    #[test]
+    fn serial_device_paths_survive_saved_and_edited_profiles_literally() {
+        use purrminal_config::Newlines;
+        let mut c = cfg();
+        let manual = "/dev/serial/by-id/purrminal-fixture-if00-port0";
+        let chosen = "/dev/rfcomm-A 中文 @bench ";
+        let profile = Profile::new("serial:exact", "Fixture", ProfileKind::Serial(SerialOptions {
+            port: manual.into(), baudrate: 9_600, input_newlines: Newlines::Lf,
+            output_newlines: Newlines::Cr, ..Default::default()
+        }));
+        let mut draft = Draft::from_profile(&profile).unwrap();
+        draft.baud = "19200".into();
+        let mut expected = profile;
+        let ProfileKind::Serial(o) = &mut expected.kind else { unreachable!() };
+        o.baudrate = 19_200;
+        assert_eq!(draft.to_profile(&c), expected);
+
+        *draft.text_mut(Field::SerialPort).unwrap() = chosen.into();
+        assert!(draft.validate(&c).is_empty());
+        let ProfileKind::Serial(o) = &mut expected.kind else { unreachable!() };
+        o.port = chosen.into();
+        let saved = draft.to_profile(&c);
+        assert_eq!(saved, expected);
+        c.profiles.push(saved);
+        let reopened = Config::from_toml_str(&c.to_toml_string().unwrap()).unwrap();
+        let reread = reopened.profile("serial:exact").unwrap();
+        assert_eq!(Draft::from_profile(reread).unwrap().serial_port, chosen);
+        assert_eq!(reread, &expected);
     }
 
     #[test]

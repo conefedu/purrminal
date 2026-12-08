@@ -8,6 +8,8 @@
 //! * `telnet://host[:port]`, `telnet host [port]`
 //! * `serial:/dev/ttyUSB0[@115200]`, `COM3@9600`, `/dev/ttyS0`
 
+use std::borrow::Cow;
+
 use purrminal_config::{Profile, ProfileKind, SerialOptions, SshOptions, TelnetOptions};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,16 +151,22 @@ pub fn parse_quick(input: &str) -> Result<QuickTarget, QuickError> {
     Ok(QuickTarget::Ssh { user, host, port: explicit_port.unwrap_or(p) })
 }
 
+// The parser stores hosts without brackets. Keep the literal spelling (including
+// a zone suffix) but delimit colon-bearing hosts when showing an endpoint.
+fn display_host(host: &str) -> Cow<'_, str> {
+    if host.contains(':') { Cow::Owned(format!("[{host}]")) } else { Cow::Borrowed(host) }
+}
+
 impl QuickTarget {
-    /// Short label (`user@host:port`), also used as the profile name.
+    /// Short Quick Connect preview, with brackets delimiting IPv6 hosts.
     pub fn label(&self) -> String {
         match self {
             Self::Ssh { user, host, port } => {
-                let h = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+                let h = display_host(host);
                 let u = user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
                 if *port == 22 { format!("{u}{h}") } else { format!("{u}{h}:{port}") }
             }
-            Self::Telnet { host, port } => format!("telnet://{host}:{port}"),
+            Self::Telnet { host, port } => format!("telnet://{}:{port}", display_host(host)),
             Self::Serial { port, baud } => match baud {
                 Some(b) => format!("{port}@{b}"),
                 None => port.clone(),
@@ -168,7 +176,13 @@ impl QuickTarget {
 
     /// An ad-hoc (unsaved) profile. `default_user` fills a missing SSH user.
     pub fn to_profile(&self, default_user: &str) -> Profile {
-        let id = format!("quick:{}", self.label());
+        // Telnet profile IDs and titles predate bracketed IPv6 previews.
+        // Retain that spelling so existing Recents still refer to the same ID.
+        let name = match self {
+            Self::Telnet { host, port } => format!("telnet://{host}:{port}"),
+            _ => self.label(),
+        };
+        let id = format!("quick:{name}");
         let kind = match self {
             Self::Ssh { user, host, port } => ProfileKind::Ssh(SshOptions {
                 host: host.clone(),
@@ -185,7 +199,7 @@ impl QuickTarget {
                 ProfileKind::Serial(o)
             }
         };
-        Profile::new(&id, &self.label(), kind)
+        Profile::new(&id, &name, kind)
     }
 }
 
@@ -229,6 +243,45 @@ mod tests {
         assert_eq!(parse_quick("[::1]:0"), Err(QuickError::BadPort("0".into())));
         assert!(parse_quick("[::1").is_err());
         assert_eq!(ssh(Some("u"), "::1", 2222).label(), "u@[::1]:2222");
+    }
+
+    #[test]
+    fn ipv6_preview_round_trips_without_reinterpreting_the_endpoint() {
+        for (input, preview, previous_name) in [
+            ("telnet://[::1]:2323", "telnet://[::1]:2323", "telnet://::1:2323"),
+            ("telnet ::1", "telnet://[::1]:23", "telnet://::1:23"),
+            ("telnet://::1:2323", "telnet://[::1:2323]:23", "telnet://::1:2323:23"),
+            ("telnet fe80::A%eth0 24", "telnet://[fe80::A%eth0]:24", "telnet://fe80::A%eth0:24"),
+            ("telnet://[::ffff:192.0.2.1]:65535", "telnet://[::ffff:192.0.2.1]:65535", "telnet://::ffff:192.0.2.1:65535"),
+            ("2001:db8::1", "[2001:db8::1]", "[2001:db8::1]"),
+            ("ssh://u@[fe80::A%eth0]:2222", "u@[fe80::A%eth0]:2222", "u@[fe80::A%eth0]:2222"),
+        ] {
+            let target = parse_quick(input).unwrap();
+            assert_eq!(target.label(), preview, "{input}");
+            assert_eq!(parse_quick(preview).unwrap(), target, "{input}");
+            let profile = target.to_profile("local");
+            assert_eq!(profile.name, previous_name, "{input}");
+            assert_eq!(profile.id, format!("quick:{previous_name}"), "{input}");
+        }
+    }
+
+    #[test]
+    fn ordinary_quick_labels_and_profile_ids_do_not_change() {
+        for (input, label) in [
+            ("telnet://router.invalid", "telnet://router.invalid:23"),
+            ("telnet 192.0.2.1 2323", "telnet://192.0.2.1:2323"),
+            ("deploy@router.invalid:2222", "deploy@router.invalid:2222"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("serial:/dev/example", "/dev/example"),
+            ("COM99@9600", "COM99@9600"),
+        ] {
+            let target = parse_quick(input).unwrap();
+            assert_eq!(target.label(), label);
+            assert_eq!(parse_quick(label).unwrap(), target);
+            let profile = target.to_profile("local");
+            assert_eq!(profile.name, label);
+            assert_eq!(profile.id, format!("quick:{label}"));
+        }
     }
 
     #[test]

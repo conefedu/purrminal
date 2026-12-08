@@ -33,6 +33,24 @@ successful Save. Restart Purrminal to load the new file. This also covers an
 editor creating the file during first run. Tabby writers share a sibling lock
 file; external editors are checked before saving but do not take that lock.
 
+### Selecting a serial device / 选择串口设备
+
+When adding or editing a **Serial** connection, use **Device → Browse** or press
+F2 in the editor. Purrminal scans on request; scanning does not open a device.
+Use the arrow keys and Enter or the picker’s controls to fill the **Device**
+field. Press Tab to continue editing, then save the profile separately.
+Escape returns to the draft. To discard it from there, press Tab and then Escape.
+A listed device is not necessarily available to open.
+
+If a scan is empty or fails, or a stable path such as `/dev/serial/by-id/…`
+isn't listed, return to the editor and type or keep the exact path. Scanning,
+refreshing, and canceling never substitute another device.
+
+新建或编辑**串口**连接时，选择**设备 → 浏览**或按 F2。扫描不会打开设备；
+用方向键、回车或鼠标选择只会填写**设备**字段；按 Tab 继续编辑，仍需另行保存配置。按 Esc 返回草稿；如要放弃草稿，先按 Tab，再按 Esc。列出设备不代表一定可以打开。
+如果列表为空、扫描失败，或找不到 `/dev/serial/by-id/…` 等固定路径，可以返回手填或保留原路径。
+扫描、刷新或取消都不会自动替换设备。
+
 ### Telnet input modes / Telnet 输入模式
 
 In **Connections**, add or edit a Telnet profile and choose **Input mode**.
@@ -45,7 +63,8 @@ profile’s receive or transmit newline rules.
 For a one-off session, type `telnet://host:port` in **Quick connect**, then
 choose **Connect · Send on Enter** or press Shift+Enter. The ordinary
 **Connect** action and Enter keep the standard immediate-send behavior.
-The one-off action does not create a saved profile or change the default.
+The one-off action does not create a saved profile or change the default. For
+IPv6 with a port, keep the address in brackets, as in `telnet://[::1]:2323`.
 
 在**连接**中心新建或编辑 Telnet 配置，在**输入模式**用左右箭头或空格切换，
 再保存配置。**逐键发送**不在本地回显；**本地回显**也逐键发送，但在对端接管前
@@ -53,7 +72,7 @@ The one-off action does not create a saved profile or change the default.
 
 临时连接时，在**快速连接**输入 `telnet://host:port`，选择**连接 · 回车发送**
 或按 Shift+Enter。普通的**连接**按钮和 Enter 仍保持逐键发送；临时连接不会
-创建已保存的配置或改变默认模式。
+创建已保存的配置或改变默认模式。IPv6 地址带端口时使用方括号，例如 `telnet://[::1]:2323`。
 
 ### Roll back with separate app state / 回退时隔离应用状态
 

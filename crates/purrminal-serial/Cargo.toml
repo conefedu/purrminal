@@ -8,8 +8,8 @@ description = "Serial port sessions for purrminal"
 [dependencies]
 purrminal-config = { path = "../purrminal-config" }
 purrminal-session = { path = "../purrminal-session" }
-# No libudev: port enumeration falls back to /dev scanning, and nothing needs
-# a system library to build.
+# Keep libudev off: this Linux enumerator reads sysfs metadata and checks
+# /dev paths. The libudev backend may open serial8250 ports to probe them.
 serialport = { version = "4.10", default-features = false }
 thiserror = "2"
 
