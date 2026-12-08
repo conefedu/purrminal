@@ -48,15 +48,16 @@ pub(super) fn assess(options: &Value) -> SplitLayoutReason {
     }
     let mut panes = 0;
     match visit(token, 0, &mut panes) {
-        Ok(()) if panes >= 2 => ValidLocalLayout,
-        Ok(()) => InvalidLayout,
+        Ok(height) if height > MAX_DEPTH => ReviewLimit,
+        Ok(_) if panes >= 2 => ValidLocalLayout,
+        Ok(_) => InvalidLayout,
         Err(reason) => reason,
     }
 }
 
 // Report one structural reason. Empty slots are possible when a Tabby pane
 // provider cannot supply a recovery token. Never prune them into a valid tree.
-fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<(), SplitLayoutReason> {
+fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<usize, SplitLayoutReason> {
     use SplitLayoutReason::*;
     if depth > MAX_DEPTH {
         return Err(ReviewLimit);
@@ -83,15 +84,13 @@ fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<(), SplitLayou
                 let Value::Number(n) = ratio else { return Err(InvalidLayout) };
                 *weight = n.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or(InvalidLayout)?;
             }
-            for child in children {
-                visit(child, depth + 1, panes)?;
+            let mut heights = [0; MAX_PANES];
+            let heights = &mut heights[..children.len()];
+            for (height, child) in heights.iter_mut().zip(children) {
+                *height = visit(child, depth + 1, panes)?;
             }
-            // A singleton wrapper around a perpendicular split can survive
-            // Tabby's normalize(); it has no divider of its own.
-            if weights.len() > 1 && !representable(weights) {
-                return Err(UnrepresentableGeometry);
-            }
-            Ok(())
+            // A singleton wrapper adds no divider to the binary layout.
+            minimum_binary_depth(weights, heights).ok_or(UnrepresentableGeometry)
         }
         Some("app:local-tab") => {
             let profile = field(node, "profile").ok_or(InvalidLayout)?;
@@ -107,7 +106,7 @@ fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<(), SplitLayou
                 }
             }
             *panes += 1;
-            if *panes > MAX_PANES { Err(ReviewLimit) } else { Ok(()) }
+            if *panes > MAX_PANES { Err(ReviewLimit) } else { Ok(0) }
         }
         Some("") => Err(InvalidLayout),
         Some(_) => Err(UnsupportedPane),
@@ -117,36 +116,40 @@ fn visit(node: &Value, depth: usize, panes: &mut usize) -> Result<(), SplitLayou
 }
 
 // Can the original order and proportions be represented by adjacent binary
-// splits? Test every interval/cut, not just a right fold. Limit comparisons
+// splits? Find the shallowest tree by trying every interval/cut. Limit comparisons
 // use f32, the actual pane-divider storage precision (src/panes.rs).
-fn representable(weights: &[f64]) -> bool {
+fn minimum_binary_depth(weights: &[f64], heights: &[usize]) -> Option<usize> {
     let n = weights.len();
     let scale = weights.iter().copied().fold(0.0, f64::max);
     let mut sums = [[0.0; MAX_PANES + 1]; MAX_PANES];
-    let mut ok = [[false; MAX_PANES + 1]; MAX_PANES];
+    let mut depths: [[Option<usize>; MAX_PANES + 1]; MAX_PANES] = [[None; MAX_PANES + 1]; MAX_PANES];
     for i in (0..n).rev() {
-        ok[i][i + 1] = true;
+        depths[i][i + 1] = Some(heights[i]);
         for j in (i + 1)..=n {
             // Scale to avoid overflow, and sum each interval independently:
             // subtracting prefix sums can erase a narrow trailing group.
             sums[i][j] = sums[i][j - 1] + weights[j - 1] / scale;
+            let mut best: Option<usize> = None;
             for k in (i + 1)..j {
-                if ok[i][k] && ok[k][j] {
+                if let (Some(left), Some(right)) = (depths[i][k], depths[k][j]) {
                     let cut = (sums[i][k] / sums[i][j]) as f32;
                     if (0.05..=0.95).contains(&cut) {
-                        ok[i][j] = true;
-                        break;
+                        let height = 1 + left.max(right);
+                        best = Some(best.map_or(height, |current| current.min(height)));
                     }
                 }
             }
+            if j > i + 1 {
+                depths[i][j] = best;
+            }
         }
     }
-    ok[0][n]
+    depths[0][n]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{assess, representable, SplitLayoutReason::*, MAX_DEPTH, MAX_PANES};
+    use super::{assess, minimum_binary_depth, SplitLayoutReason::*, MAX_DEPTH, MAX_PANES};
     use serde_yaml::{Mapping, Value};
 
     fn map(fields: &[(&str, Value)]) -> Value {
@@ -227,7 +230,21 @@ mod tests {
     }
 
     #[test]
+    fn review_accounts_for_extra_dividers_when_binarizing_siblings() {
+        let mut tree = split(vec![local(); 4], &[1.; 4], "h");
+        for _ in 0..MAX_DEPTH - 2 {
+            tree = split(vec![tree, local()], &[1., 1.], "v");
+        }
+        assert_eq!(review(tree.clone()), ValidLocalLayout);
+        assert_eq!(review(split(vec![tree, local()], &[1., 1.], "v")), ReviewLimit);
+        assert_eq!(minimum_binary_depth(&[1.; 4], &[0; 4]), Some(2));
+    }
+
+    #[test]
     fn sibling_groups_preserve_order_without_clamping() {
+        let representable = |weights: &[f64]| {
+            minimum_binary_depth(weights, &[0; MAX_PANES][..weights.len()]).is_some()
+        };
         assert!(representable(&[1., 19.]));
         assert!(representable(&[19., 1.]));
         assert!(!representable(&[1., 20.]));
