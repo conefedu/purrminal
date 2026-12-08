@@ -317,6 +317,40 @@ mod tests {
     }
 
     #[test]
+    fn nested_layout_preserves_each_occurrence_of_the_same_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let witness = fingerprint(&LocalOptions::default());
+        let pane = |directory: &str| {
+            let cwd = tmp.path().join(directory);
+            fs::create_dir(&cwd).unwrap();
+            Box::new(Node::Leaf {
+                profile: Some("local:shared".into()),
+                fingerprint: Some(witness.clone()),
+                cwd: cwd.to_str().unwrap().to_owned(),
+            })
+        };
+        let layout = Record {
+            name: "Nested layout".into(),
+            root: Node::Split {
+                vertical: true,
+                ratio: 0.3,
+                first: pane("工作 tree"),
+                second: Box::new(Node::Split {
+                    vertical: false,
+                    ratio: 0.65,
+                    first: pane("logs & reports"),
+                    second: pane("build"),
+                }),
+            },
+            focus: 2,
+        };
+
+        save_new(&config, &layout).unwrap();
+        assert_eq!(load(&config).unwrap(), [layout]);
+    }
+
+    #[test]
     fn witnesses_cover_full_launch_options_without_serializing_them() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = LocalOptions {
