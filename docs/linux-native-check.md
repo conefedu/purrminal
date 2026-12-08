@@ -114,3 +114,50 @@ SSH-agent scenarios could not create their Unix sockets. These existing tests
 were not weakened or marked ignored; rerun them on a host with working SSH
 PTY allocation and private Unix sockets. Compiling the workspace or passing
 the selected tests above does not close those gates or certify GUI behavior.
+
+## Child-observed PTY resizing and feature configurations
+
+At [2eda0a9](https://github.com/conefedu/purrminal/commit/2eda0a9514a4a19305dbf8c91d1468bc4f381087),
+the real local Unix PTY test started a shell at 80×16, grew it to 103×27,
+then shrank it to 43×9. The child ran `stty size` on its terminal at each
+step. After each resize, the parent sent a short label, **not** the expected
+dimensions; the child's labelled reply appeared in the Alacritty grid. This
+checks PTY propagation, grid dimensions and bidirectional input after a resize,
+not window layout, Windows ConPTY, or a macOS test result. To repeat just this
+case, confirm the named test actually ran (a filter matching zero tests can
+otherwise exit successfully):
+
+```sh
+cargo test --locked --offline -p purrminal --bin purrminal \
+  session::tests::local_pty_geometry_reaches_the_child_after_grow_and_shrink \
+  -- --exact --show-output
+# Expected: 1 passed; 0 failed; 0 ignored.
+```
+
+On Debian 13 x86_64 the complete native workspace and its test executables
+compiled. The following **selected**, default-feature checks passed on the
+same source: application 383 (380 unit, three CLI), config 72, keymap 14,
+serial 14, session 3, SFTP unit 2, Telnet 29, themes 5, remote models 59,
+SSH library and in-process server 19, and real OpenSSH staged SFTP 2:
+**602 passed**, four app entries ignored (one child fixture and three timing
+experiments). This total excludes the nested child run of an SSH unit test.
+Both virtual-serial scenarios, the SSH startup-output scenario, and both
+staged transfer cases were confirmed in the test output, with no optional
+dependency skip messages. The default binary also printed its expected help.
+
+```sh
+cargo test --workspace --locked --offline --no-run
+cargo test --locked --offline -p purrminal -p purrminal-config \
+  -p purrminal-keymap -p purrminal-serial -p purrminal-session \
+  -p purrminal-sftp -p purrminal-telnet -p purrminal-themes -- --show-output
+cargo test --locked --offline -p purrminal-remote --lib
+cargo test --locked --offline -p purrminal-ssh --lib --test russh_server
+cargo test --locked --offline -p purrminal-remote --test live_sshd staged_sftp -- --show-output
+cargo test --locked --offline -p purrminal --no-default-features
+```
+
+The last command independently linked and ran the application without the
+optional settings UI: **357 passed**, four intentionally ignored. It is a
+second configuration, not 357 additional distinct checks. Neither result
+resolves the previously recorded full-workspace SSH PTY/agent failures or
+establishes real-window, installation, or release readiness.
