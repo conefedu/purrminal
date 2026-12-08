@@ -531,6 +531,8 @@ impl Locale {
             "Split layout could not be saved" => "未能保存分屏布局",
             "Split layout could not be opened" => "未能打开分屏布局",
             "A layout with this name already exists" => "同名分屏布局已存在",
+            "The saved split layout catalog is full. No layout was saved." => "已达到分屏布局存储上限，未保存新布局。",
+            "A split layout exceeds the supported file size. No layout was saved." => "有分屏布局超过文件大小限制，未保存新布局。",
             "This layout needs a named tab with two or more local panes" => "请先命名标签页，并保留至少两个本地窗格。",
             "A local profile is missing or changed. No panes were opened." => "本地配置已删除或更改，未打开任何窗格。",
             "A saved working directory is unavailable. No panes were opened." => "保存的工作目录不可用，未打开任何窗格。",

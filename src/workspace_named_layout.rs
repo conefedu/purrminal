@@ -264,10 +264,7 @@ impl Workspace {
             leaves(&record.root, |_, _, cwd| {
                 Path::new(cwd).is_dir().then_some(()).ok_or(CWD_MISSING)
             })?;
-            saved::save_new(&path, &record).map_err(|e| match e {
-                saved::Error::Exists => "A layout with this name already exists",
-                _ => "Split layout could not be saved",
-            })
+            saved::save_new(&path, &record).map_err(saved::Error::save_message)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = save.await;

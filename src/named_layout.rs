@@ -36,8 +36,20 @@ pub(crate) enum Error {
     Invalid,
     UnsupportedVersion,
     Exists,
-    Full,
+    CatalogFull,
+    RecordTooLarge,
     Io,
+}
+
+impl Error {
+    pub(crate) fn save_message(self) -> &'static str {
+        match self {
+            Self::Exists => "A layout with this name already exists",
+            Self::CatalogFull => "The saved split layout catalog is full. No layout was saved.",
+            Self::RecordTooLarge => "A split layout exceeds the supported file size. No layout was saved.",
+            Self::Invalid | Self::UnsupportedVersion | Self::Io => "Split layout could not be saved",
+        }
+    }
 }
 
 /// Length-framed and ordered, including the difference between None and
@@ -156,7 +168,7 @@ fn encode(record: &Record) -> Result<String, Error> {
     flatten(&record.root, &mut nodes);
     let disk = DiskRecord { version: VERSION, name: record.name.clone(), focus: record.focus, nodes };
     let text = toml::to_string(&disk).map_err(|_| Error::Invalid)?;
-    if text.len() as u64 > MAX_BYTES { return Err(Error::Full); }
+    if text.len() as u64 > MAX_BYTES { return Err(Error::RecordTooLarge); }
     Ok(text)
 }
 
@@ -231,14 +243,14 @@ fn read_catalog(dir: &Path) -> Result<(Vec<Record>, usize), Error> {
         if entry.file_name() == ".lock" { continue; }
         entries += 1;
         // Bound reads even if stale staging or unrelated files accumulate.
-        if entries > MAX_CATALOG_ENTRIES { return Err(Error::Full); }
+        if entries > MAX_CATALOG_ENTRIES { return Err(Error::CatalogFull); }
         let path = entry.path();
         if path.extension() != Some(std::ffi::OsStr::new("toml")) { continue; }
-        if records.len() >= MAX_RECORDS { return Err(Error::Full); }
+        if records.len() >= MAX_RECORDS { return Err(Error::CatalogFull); }
         let file = open_regular(&path, false)?;
         let mut buf = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut buf).map_err(|_| Error::Io)?;
-        if buf.len() as u64 > MAX_BYTES { return Err(Error::Full); }
+        if buf.len() as u64 > MAX_BYTES { return Err(Error::RecordTooLarge); }
         let record = decode(std::str::from_utf8(&buf).map_err(|_| Error::Invalid)?)?;
         let key = name_key(&record.name)?;
         if path.file_name() != Some(std::ffi::OsStr::new(&filename(&key))) { return Err(Error::Invalid); }
@@ -277,7 +289,7 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
     // Some platforms publish by linking before removing the temporary name.
     // Leave room for both names so this write cannot exceed the reader's budget.
     if records.len() >= MAX_RECORDS || entries > MAX_CATALOG_ENTRIES - 2 {
-        return Err(Error::Full);
+        return Err(Error::CatalogFull);
     }
     let mut staged = tempfile::Builder::new().prefix(".stage-").tempfile_in(&dir).map_err(|_| Error::Io)?;
     staged.write_all(text.as_bytes()).map_err(|_| Error::Io)?;
@@ -417,7 +429,7 @@ mod tests {
             (format!("unknown = true\n{original}"), Error::Invalid),
             (original.replace("Original", "Mismatched"), Error::Invalid),
             (format!("{original}\n[[nodes]]\nkind = 'leaf'\ncwd = '/'\n"), Error::Invalid),
-            (format!("{}\n", "x".repeat(MAX_BYTES as usize)), Error::Full),
+            (format!("{}\n", "x".repeat(MAX_BYTES as usize)), Error::RecordTooLarge),
         ] {
             fs::write(&dest, &bad).unwrap();
             assert_eq!(load(&config), Err(err));
@@ -513,6 +525,19 @@ mod tests {
     }
 
     #[test]
+    fn save_messages_distinguish_size_limits_from_duplicate_names() {
+        let messages = [
+            Error::Exists.save_message(),
+            Error::CatalogFull.save_message(),
+            Error::RecordTooLarge.save_message(),
+            Error::Io.save_message(),
+        ];
+        assert_eq!(messages.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+        assert!(Error::CatalogFull.save_message().contains("catalog is full"));
+        assert!(Error::RecordTooLarge.save_message().contains("file size"));
+    }
+
+    #[test]
     fn crowded_directory_rejects_new_layout_without_hiding_existing_layouts() {
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("config.toml");
@@ -526,7 +551,7 @@ mod tests {
         let last = record("Last accepted", tmp.path());
         save_new(&config, &last).unwrap();
         let rejected = record("Rejected", tmp.path());
-        assert_eq!(save_new(&config, &rejected), Err(Error::Full));
+        assert_eq!(save_new(&config, &rejected), Err(Error::CatalogFull));
         assert_eq!(load(&config).unwrap(), [last, original]);
         assert!(!dir.join(filename("rejected")).exists());
     }
@@ -536,7 +561,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cfg.toml");
         for i in 0..MAX_RECORDS { save_new(&path, &record(&format!("r{i}"), tmp.path())).unwrap(); }
-        assert_eq!(save_new(&path, &record("excess", tmp.path())), Err(Error::Full));
+        assert_eq!(save_new(&path, &record("excess", tmp.path())), Err(Error::CatalogFull));
         assert_eq!(load(&path).unwrap().len(), MAX_RECORDS);
     }
 
