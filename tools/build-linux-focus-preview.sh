@@ -68,12 +68,41 @@ cargo build --locked --target "$host" -p purrminal --jobs "${PURRMINAL_PREVIEW_J
 stage="$(mktemp -d "$out/.purrminal-preview.XXXXXX")"
 trap 'rm -rf -- "$tmp" "$stage"' EXIT
 install -m 755 "$CARGO_TARGET_DIR/$host/debug/purrminal" "$stage/purrminal"
+# Exercise the copied distribution file, not an executable left in Cargo's
+# target directory. A missing runtime library or unusable artifact must not
+# leave a recipient with a checksummed but non-starting preview. These two
+# CLI routes take no display and create no real user profile or terminal.
+smoke="$tmp/smoke"
+mkdir -m 700 -p "$smoke"/{home,config,data,cache,runtime}
+if [[ "$(od -An -tx1 -N4 "$stage/purrminal" | tr -d ' \n')" != 7f454c46 ]]; then
+    echo 'Staged Linux preview is not an ELF executable.' >&2
+    exit 1
+fi
+smoke_env=(env -i PATH=/usr/bin:/bin HOME="$smoke/home" SHELL=/bin/sh LANG=C
+    XDG_CONFIG_HOME="$smoke/config" XDG_DATA_HOME="$smoke/data"
+    XDG_CACHE_HOME="$smoke/cache" XDG_RUNTIME_DIR="$smoke/runtime"
+    PURRMINAL_CONFIG="$smoke/config/fixture.toml")
+# Also supports legitimate development-only builds with private runtime libs.
+if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then smoke_env+=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH"); fi
+(
+    cd "$smoke"
+    "${smoke_env[@]}" timeout -k 1s 10s "$stage/purrminal" --help >help.txt
+    grep -Fq 'usage: purrminal' help.txt
+    grep -Fq -- '--import-tabby-layout' help.txt
+    status=0
+    "${smoke_env[@]}" timeout -k 1s 10s "$stage/purrminal" --profile preview:absent >out.txt 2>err.txt || status=$?
+    if [[ "$status" != 2 ]] || ! grep -Fq 'Unknown profile' err.txt; then
+        echo 'Staged CLI did not reject the isolated missing profile (expected exit 2).' >&2
+        exit 1
+    fi
+)
 {
     printf 'Artifact: Linux X11 focus preview (development build, not a release)\n'
     printf 'Source: https://github.com/conefedu/purrminal/tree/%s\nCommit: %s\n' "$commit" "$commit"
     printf 'Target: %s\nSource Cargo.lock SHA-256: %s\n' "$host" "$source_lock_sha"
     printf 'Patched Cargo.lock SHA-256: '; sha256sum Cargo.lock | cut -d' ' -f1
     printf 'GPUI crate SHA-256: %s\n' "$expected"
+    printf 'Staged ELF CLI smoke: --help; unknown profile rejected with exit 2 (no display)\n'
     cargo -V
     printf '%s\n' "$rust"
 } > "$stage/build-info.txt"
