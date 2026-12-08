@@ -69,3 +69,48 @@ socket on this host. A Mesa software Vulkan device alone is not a rendered
 window. Run the X11 interaction scripts on a host that permits a private test
 display; check Wayland and the other supported OSes separately. This check
 does not certify a release build, installation, upgrade or V1.0.0 readiness.
+
+## Workspace and transfer evidence
+
+At [5266172](https://github.com/conefedu/purrminal/commit/52661724a169ef1297bb047b35ec13c520d320be)
+on Debian 13 x86_64, the complete default-feature workspace and its test
+binaries compiled from the lockfile. The following **selected** targets ran
+with a temporary home, config/data directories and no display or personal SSH
+agent. Install the normal build dependencies and `socat`, OpenSSH server and
+client tools first. For this check, private test keys and an ephemeral
+loopback port were used, not an external host.
+
+```sh
+cargo test --workspace --locked --offline --no-run
+cargo test --locked --offline -p purrminal -p purrminal-config \
+  -p purrminal-serial -p purrminal-telnet -p purrminal-sftp -- --show-output
+cargo test --locked --offline -p purrminal-remote --test live_sshd staged_sftp -- --show-output
+```
+
+491 passed in these commands: 375 application (373 unit and two CLI process
+tests), 69 config, 14 serial (including virtual ports), 29 Telnet, two SFTP
+unit and two SFTP/OpenSSH transfer tests. The application also reported three
+intentionally ignored entries: a PTY child fixture and two opt-in timing
+experiments. Its linked executable printed the expected help. Check captured
+output for conditional skips: the serial and SSH fixtures can return early
+if optional tools are missing. The two transfer tests exercised a real server
+without requesting a terminal; they did not exercise the SFTP GUI.
+
+Before the transfer fix, cancelling an upload to an existing file removed
+that file, and cancelling a download could remove a different transfer's
+`.name.part`. Both tests failed against the old code, then passed with the
+fix. The new cases also check completed transfers and a publication failure
+with an existing directory. These are per-file guarantees with a connected
+server. A disconnected server can retain a staging file; directory trees
+are not transactional and resumable transfers are not certified here.
+
+**Full workspace execution is not green on this host.** A separate run of
+`cargo test --workspace --locked --offline --no-fail-fast -- --show-output`
+at [d325c16](https://github.com/conefedu/purrminal/commit/d325c168d8d2b7fb6ef6cf04755bd3be7ad97ce8)
+with the optional `socat` fixture present returned 587 passed, 12 failed and
+five ignored. Ten OpenSSH scenarios failed because the fixture server could
+not set the group of its allocated PTY in this environment. Two private
+SSH-agent scenarios could not create their Unix sockets. These existing tests
+were not weakened or marked ignored; rerun them on a host with working SSH
+PTY allocation and private Unix sockets. Compiling the workspace or passing
+the selected tests above does not close those gates or certify GUI behavior.
