@@ -11,6 +11,25 @@ enum GroupFilter {
     Group(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RowMove {
+    Previous, Next, PageUp, PageDown, First, Last,
+}
+
+impl RowMove {
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "up" => Self::Previous,
+            "down" => Self::Next,
+            "pageup" => Self::PageUp,
+            "pagedown" => Self::PageDown,
+            "home" => Self::First,
+            "end" => Self::Last,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) struct ProfilePicker {
     pub profiles: Vec<Profile>,
     selected: usize,
@@ -190,6 +209,21 @@ impl ProfilePicker {
             self.selected = (self.selected + 1) % len;
         } else {
             self.selected = (self.selected + len - 1) % len;
+        }
+    }
+
+    /// Move within the filtered list, never the underlying catalog. Single-row
+    /// arrows wrap; a page or endpoint key stops at the first/last result.
+    pub fn navigate(&mut self, movement: RowMove, page_rows: usize) {
+        let Some(last) = self.visible.len().checked_sub(1) else { return; };
+        let page = page_rows.max(1);
+        match movement {
+            RowMove::Previous => self.step(false),
+            RowMove::Next => self.step(true),
+            RowMove::PageUp => self.selected = self.selected.saturating_sub(page),
+            RowMove::PageDown => self.selected = self.selected.saturating_add(page).min(last),
+            RowMove::First => self.selected = 0,
+            RowMove::Last => self.selected = last,
         }
     }
 
@@ -405,6 +439,38 @@ mod tests {
         }).collect();
         config.default_profile = Some("local:primary".into());
         config
+    }
+
+    #[test]
+    fn keyboard_jumps_stay_within_filtered_results_and_do_not_change_default() {
+        let mut config = Config::default();
+        config.profiles = (0..18).map(|i| {
+            let mut p = Profile::new(&format!("shell-{i}"), "Shell", ProfileKind::Local(LocalOptions::default()));
+            p.group = Some(if i % 2 == 0 { "blue" } else { "red" }.into());
+            p
+        }).collect();
+        config.default_profile = Some("shell-0".into());
+        let mut picker = ProfilePicker::new(&config);
+        picker.change_filter(Some(true));
+        assert!(picker.append_query("shell-"));
+        for (key, page, row) in [
+            ("pagedown", 3, 6), ("pagedown", 3, 12), ("pagedown", 3, 16),
+            ("pagedown", usize::MAX, 16), ("pageup", 3, 10), ("home", 3, 0),
+            ("pageup", 3, 0), ("end", 3, 16), ("down", 3, 0), ("up", 3, 16),
+            ("pageup", 0, 14), ("pagedown", 0, 16),
+        ] {
+            picker.navigate(RowMove::from_key(key).unwrap(), page);
+            assert_eq!(picker.selected_row(), Some(row), "{key}");
+        }
+        assert_eq!(picker.filter_id(), Some("blue"));
+        assert_eq!(picker.query(), "shell-");
+        assert_eq!(config.default_profile().id, "shell-0");
+        assert!(RowMove::from_key("enter").is_none());
+        assert!(picker.append_query("missing"));
+        for key in ["pagedown", "end", "pageup", "home"] {
+            picker.navigate(RowMove::from_key(key).unwrap(), 4);
+            assert_eq!(picker.selected_row(), None);
+        }
     }
 
     #[test]

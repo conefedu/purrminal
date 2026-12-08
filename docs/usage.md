@@ -145,7 +145,9 @@ Use `tools/check-tab-strip.sh [OUT_DIR]` for native Linux/X11 verification.
 The Open profile chooser shows group names beside profile IDs. Type to find
 saved profiles by name, group, or ID. Backspace removes the last character;
 **Clear** or Ctrl+Backspace clears the search. The left/right arrows filter
-by group independently; **Show all** clears only the group filter. Selecting a row
+by group independently; **Show all** clears only the group filter. Use Page Up
+and Page Down to move by a page of matching rows, or Home and End to select the
+first and last match. These keys only change the selection. Selecting a row
 (even by double-click) does not connect. Use **Open selected** or a fresh Enter
 to open a valid selection. Enter does nothing when there are no matches.
 Use F2 to review an offline connection plan; returning from preview restores the

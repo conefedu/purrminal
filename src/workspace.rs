@@ -21,7 +21,7 @@ use crate::input::{Chord, needs_paste_confirmation, normalize_key};
 use crate::line_edit::{Entry, entry_run_at};
 use crate::session::SharedVault;
 use crate::panes::{Axis, Direction, PaneTree, divider_ratio};
-use crate::profile_picker::ProfilePicker;
+use crate::profile_picker::{ProfilePicker, RowMove};
 use crate::remote::{DirectRecent, RemoteEvent, RemoteHub, LinkSlot};
 use crate::remote::sftp_panel::{SftpEvent, SftpPanel};
 use crate::tabs::TabModel;
@@ -74,6 +74,7 @@ const DIVIDER_PX: f32 = 8.0;
 // The scroll handle counts direct children; child zero owns the controls
 // in the ultra-short layout and is an empty zero-height item otherwise.
 const PICKER_FIRST_PROFILE_ITEM: usize = 1;
+const PICKER_MIN_ROW_HEIGHT: f32 = 52.;
 
 #[derive(Clone, Copy)]
 struct DividerDrag {
@@ -1571,19 +1572,20 @@ impl Workspace {
                 cx.stop_propagation();
                 return;
             }
-            let rearmed = !ev.is_held && !m.alt && !m.control && !m.platform && !m.shift
-                && matches!(key.as_str(), "left" | "right" | "up" | "down" | "backspace" | "tab" | "f2")
-                && (self.picker_back_escape_guard || self.picker_back_enter_guard);
-            if rearmed {
-                self.picker_back_escape_guard = false;
-                self.picker_back_enter_guard = false;
-                cx.notify();
-            }
             // The terminal isn't rendered here. Let platform text input handle
             // a live composition, rather than opening a row on IME confirmation.
             let composing = self.profile_picker.as_ref().is_some_and(|p| p.composition.active());
             if composing && !m.control && !m.alt && !m.platform {
                 return;
+            }
+            let movement = RowMove::from_key(&key);
+            let rearmed = !ev.is_held && !m.alt && !m.control && !m.platform && !m.shift
+                && (movement.is_some() || matches!(key.as_str(), "left" | "right" | "backspace" | "tab" | "f2"))
+                && (self.picker_back_escape_guard || self.picker_back_enter_guard);
+            if rearmed {
+                self.picker_back_escape_guard = false;
+                self.picker_back_enter_guard = false;
+                cx.notify();
             }
             if !ev.is_held {
                 match stroke.map(|stroke| self.matcher.push(stroke)) {
@@ -1661,15 +1663,20 @@ impl Workspace {
                 return;
             }
             let picker = self.profile_picker.as_mut().expect("open profile picker");
-            match key.as_str() {
-                "left" | "right" if picker.can_filter() => {
+            match (key.as_str(), movement) {
+                ("left" | "right", _) if picker.can_filter() => {
                     self.change_picker_filter(Some(key == "right"), cx);
                 }
-                "up" | "down" => {
+                (_, Some(movement)) => {
                     self.picker_launch_failed = false;
                     let reanchor = rearmed || self.picker_rearm_scroll_generation == Some(self.picker_generation);
                     let previous = picker.selected_row();
-                    picker.step(key == "down");
+                    let page_rows = if matches!(movement, RowMove::PageUp | RowMove::PageDown) {
+                        let row = self.picker_scroll.bounds_for_item(PICKER_FIRST_PROFILE_ITEM + picker.selected_position());
+                        let height = row.map_or(PICKER_MIN_ROW_HEIGHT, |r| f32::from(r.size.height).max(PICKER_MIN_ROW_HEIGHT));
+                        (f32::from(self.picker_scroll.bounds().size.height) / height) as usize
+                    } else { 1 };
+                    picker.navigate(movement, page_rows);
                     if picker.selected_row() != previous {
                         self.picker_generation = self.picker_generation.wrapping_add(1);
                     }
@@ -1681,12 +1688,12 @@ impl Workspace {
                     }
                     cx.notify();
                 }
-                "enter" if !ev.is_held && picker.selected_row().is_some_and(|row| picker.profile(row).is_some()) => {
+                ("enter", _) if !ev.is_held && picker.selected_row().is_some_and(|row| picker.profile(row).is_some()) => {
                     let selected = picker.selected_row().expect("selected row checked");
                     self.overlay_transition_keys.insert(key);
                     self.open_picker_row(selected, self.picker_generation, window, cx);
                 }
-                "escape" if !ev.is_held => {
+                ("escape", _) if !ev.is_held => {
                     self.overlay_transition_keys.insert(key);
                     self.toggle_profile_picker(window, cx);
                 }
@@ -2481,7 +2488,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .min_h(px(52.))
+                    .min_h(px(PICKER_MIN_ROW_HEIGHT))
                     .flex_shrink_0()
                     .px_3()
                     .rounded_md()
