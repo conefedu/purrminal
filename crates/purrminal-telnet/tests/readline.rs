@@ -197,3 +197,70 @@ fn echo_and_eof_invalidate_without_stream_bytes_or_revealing_old_input() {
     server.read_to_end(&mut tail).unwrap();
     assert!(tail.is_empty());
 }
+
+#[test]
+fn history_recalls_a_visible_line_restores_the_draft_and_only_enter_sends() {
+    let (mut session, mut peer) = connected(TelnetInputMode::Readline, NewlineMode::CrLf);
+    let (ctl, mut keys, mut reader) = (session.control(), session.writer(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    keys.write_all("第一次\r\nsecond\r".as_bytes()).unwrap();
+    expect(&mut peer, "第一次\r\nsecond\r\n".as_bytes());
+    expect_terminal(&mut reader, "第一次\r\nsecond\r\n".as_bytes());
+
+    keys.write_all(b"unfinished").unwrap();
+    for byte in b"\x1b[A" { keys.write_all(&[*byte]).unwrap(); }
+    assert_eq!(ctl.readline_draft().as_deref(), Some("second"));
+    keys.write_all(b"\x10\x10").unwrap(); // Ctrl-P at oldest entry stays there
+    assert_eq!(ctl.readline_draft().as_deref(), Some("第一次"));
+    keys.write_all(b"\x0e\x1bOB").unwrap(); // Ctrl-N, then application Down
+    assert_eq!(ctl.readline_draft().as_deref(), Some("unfinished"));
+    keys.write_all(b"\x1bOA").unwrap();
+    ctl.write_readline_paste("!").unwrap().unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("second!"));
+    // Neither the keyboard sequences nor any recalled text should reach the
+    // peer until Enter. The emulator's reply bypasses the editor as usual.
+    ctl.write_protocol_reply(b"<reply>").unwrap().unwrap();
+    expect(&mut peer, b"<reply>");
+    keys.write_all(b"\r").unwrap();
+    expect(&mut peer, b"second!\r\n");
+    expect_terminal(&mut reader, b"second!\r\n");
+    ctl.close();
+}
+
+#[test]
+fn history_never_recalls_hidden_input_or_lines_from_a_previous_echo_generation() {
+    let (mut session, mut peer) = connected(TelnetInputMode::Readline, NewlineMode::Keep);
+    let (ctl, mut keys, mut reader) = (session.control(), session.writer(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    keys.write_all(b"first\r").unwrap();
+    expect(&mut peer, b"first\n");
+    expect_terminal(&mut reader, b"first\r\n");
+
+    peer.write_all(&[IAC, WILL, 1]).unwrap();
+    expect(&mut peer, &[IAC, DO, 1]);
+    keys.write_all(b"HIDDEN\x1b[A\rprefix").unwrap();
+    expect(&mut peer, b"HIDDEN\n");
+    assert_eq!(ctl.readline_draft(), None);
+
+    peer.write_all(&[IAC, WONT, 1]).unwrap();
+    expect(&mut peer, &[IAC, DONT, 1]);
+    // A navigation key cannot replace the hidden part of the current draft.
+    keys.write_all(b"suffix\x10\r\x1b[A").unwrap();
+    expect(&mut peer, b"prefixsuffix\n");
+    expect_terminal(&mut reader, b"suffix\r\n");
+    assert_eq!(ctl.readline_draft(), None);
+    keys.write_all(b"last\r").unwrap();
+    expect(&mut peer, b"last\n");
+    expect_terminal(&mut reader, b"last\r\n");
+    // Even two complete ECHO transitions between keyboard writes purge history.
+    peer.write_all(&[IAC, WILL, 1, IAC, WONT, 1]).unwrap();
+    expect(&mut peer, &[IAC, DO, 1, IAC, DONT, 1]);
+    keys.write_all(b"draft\x10").unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("draft"));
+    ctl.write_protocol_reply(b"*").unwrap().unwrap();
+    expect(&mut peer, b"*");
+    ctl.close();
+    let mut tail = vec![];
+    peer.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty());
+}

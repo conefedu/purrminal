@@ -424,12 +424,12 @@ pub struct TelnetWriter {
 impl Write for TelnetWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if let Some(result) = self.shared.with_editor(|edit, rev| {
-            edit.input(buf, self.shared.echo_on_at(rev), |out| match out {
-                readline::Output::Local(bytes) => { self.shared.display(bytes); Ok(()) }
-                readline::Output::Committed(bytes) => {
-                    // The socket write may have spanned an ECHO transition.
-                    // Only echo a line in the same visible negotiation window.
-                    if self.shared.echo_revision.load(Ordering::SeqCst) == rev {
+            let current = || self.shared.echo_revision.load(Ordering::SeqCst) == rev;
+            edit.input_guarded(buf, self.shared.echo_on_at(rev), current, |out| match out {
+                readline::Output::Local(bytes) | readline::Output::Committed(bytes) => {
+                    // A write may span an ECHO transition. Do not display an
+                    // old negotiation window's edits, recall or committed text.
+                    if current() {
                         self.shared.display(bytes);
                     }
                     Ok(())
@@ -497,7 +497,9 @@ impl SessionControl for TelnetControl {
 
     fn write_readline_paste(&self, text: &str) -> Option<io::Result<()>> {
         self.shared.with_editor(|edit, rev| {
-            if edit.paste(text, self.shared.echo_on_at(rev))? { self.shared.display(text.as_bytes()); }
+            if edit.paste(text, self.shared.echo_on_at(rev))? && self.shared.echo_revision.load(Ordering::SeqCst) == rev {
+                self.shared.display(text.as_bytes());
+            }
             Ok(())
         })
     }
