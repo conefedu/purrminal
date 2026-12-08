@@ -428,6 +428,9 @@ transition or leaks those repeats into the shell. The normal build still
 uses the stock X11 autorepeat path. The tool requires Git, Bash, Python 3, curl, GNU tar, patch and the normal Rust/Linux
 build dependencies. It builds the checked-out commit in a temporary directory
 and leaves its checksum-verified binary in `OUT_DIR`.
+For a non-root Linux x86-64 preview install, see [private-prefix install,
+upgrade, rollback and removal](linux-native-check.md#private-prefix-lifecycle-for-linux-x86-64-previews).
+Linux x86-64 用户也可按该指南在独立目录中升级或回退预览版，不改动真实用户设置。
 To require focus-switch cancellation in the native input test:
 ```sh
 PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=1 BIN=OUT_DIR/purrminal \

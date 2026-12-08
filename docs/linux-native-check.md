@@ -271,3 +271,26 @@ The fixture also rejected wrong commits/hashes, a changed package, a foreign
 directory, a busy prefix, and a locally modified version without replacing
 the active installation. Rollback switches the program, not user data; this
 test is not a general promise of compatibility with future config formats.
+
+## Integrated Linux workspace run and refused-port fixture
+
+At [64831a5](https://github.com/conefedu/purrminal/commit/64831a5975adac04dbc52822e0ff7f11bccbd4a2)
+the entire stock workspace compiled and ran on Debian 13 x86-64 with
+`cargo test --locked --offline --workspace --no-fail-fast -- --show-output`:
+**650 passed, 13 failed and nine ignored** (excluding nested libtest
+receipts). Four hundred passes were application checks, including three
+process tests. The separate no-default-features application suite passed
+365 with six ignored; these results overlap, not add. Real serial tests
+used socat; the staged transfer tests used a private OpenSSH server.
+The ten existing OpenSSH PTY and two local SSH-agent restrictions still
+prevent full-workspace acceptance here.
+
+The additional failing test expected a refused TCP connection, but got a
+protocol disconnect. Its temporary listener had already released the port.
+In [abaf5d3](https://github.com/conefedu/purrminal/commit/abaf5d351738189acffc835c4dc8576a058d345a),
+both refusal fixtures instead hold a bound, **non-listening** loopback socket
+for the entire assertion, and explicitly verify an operating-system refusal.
+Without changing the expected classifications, both cases then passed
+**24/24** in a four-worker repeat (12 per target). This is a targeted retest,
+not a successful rerun of the entire workspace after the fixture change.
+Native GUI, Windows and macOS acceptance are still separate.
