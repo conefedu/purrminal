@@ -45,44 +45,7 @@ pub enum TerminalEvent {
     LinkOpened { target: String, ok: bool },
 }
 
-/// One hovered link: viewport row and grid columns `[start, end)`.
-#[derive(Clone, Debug, PartialEq)]
-struct HoverLink {
-    row: usize,
-    start: usize,
-    end: usize,
-    target: String,
-}
-
-/// Map a viewport row to text plus, for each char, its grid column.
-fn viewport_row_text<T>(term: &alacritty_terminal::term::Term<T>, row: usize) -> (String, Vec<usize>) {
-    let grid = term.grid();
-    let offset = grid.display_offset() as i32;
-    let mut text = String::new();
-    let mut cols = Vec::new();
-    if row >= grid.screen_lines() {
-        return (text, cols);
-    }
-    let line = &grid[Line(row as i32 - offset)];
-    for col in 0..grid.columns() {
-        let cell = &line[Column(col)];
-        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        text.push(if cell.c == '\0' { ' ' } else { cell.c });
-        cols.push(col);
-    }
-    (text, cols)
-}
-
-fn link_at<T>(term: &alacritty_terminal::term::Term<T>, row: usize, col: usize) -> Option<HoverLink> {
-    let (text, cols) = viewport_row_text(term, row);
-    crate::links::detect(&text).into_iter().find_map(|l| {
-        let start = *cols.get(l.start)?;
-        let end = cols.get(l.end).copied().unwrap_or_else(|| cols.last().map_or(0, |c| c + 1));
-        (start..end).contains(&col).then(|| HoverLink { row, start, end, target: l.target })
-    })
-}
+mod hover_links;
 
 /// Open a URL or path with the desktop handler; paths resolve against $HOME.
 pub(crate) fn open_link(target: &str) -> bool {
@@ -288,7 +251,8 @@ pub struct TerminalView {
     visual_bell_since: Option<Instant>,
     /// Mirror typed input to sibling panes (tab broadcast mode).
     pub broadcast: bool,
-    hover_link: Option<HoverLink>,
+    link_row: hover_links::RowCache,
+    hover_link: Option<hover_links::Mark>,
     link_modifier: bool,
     blink_epoch: Instant,
     blink_task: Option<Task<()>>,
@@ -406,6 +370,7 @@ impl TerminalView {
             input_failed: false,
             visual_bell_since: (config.terminal.bell == Bell::Visual).then(Instant::now),
             broadcast: false,
+            link_row: Default::default(),
             hover_link: None,
             link_modifier: false,
             blink_epoch: Instant::now(),
@@ -802,7 +767,7 @@ impl TerminalView {
             // click. Verify the actual handle in the workspace effect.
             cx.emit(TerminalEvent::Focused);
             if ev.button == MouseButton::Right {
-                let link = self.link_under(ev.position).map(|l| l.target);
+                let link = self.link_under(ev.position).map(|l| l.target.to_owned());
                 let has_selection = self.has_selection();
                 cx.emit(TerminalEvent::ContextMenu { position: ev.position, link, has_selection });
                 cx.stop_propagation();
@@ -811,12 +776,12 @@ impl TerminalView {
         }
         if ev.button == MouseButton::Left && report.is_none() && ev.click_count == 1
             && (ev.modifiers.control || ev.modifiers.platform) && !ev.modifiers.shift && !ev.modifiers.alt
-            && let Some(link) = self.link_under(ev.position)
+            && let Some(target) = self.link_under(ev.position).map(|l| l.target.to_owned())
         {
             window.focus(&self.focus_handle);
             cx.emit(TerminalEvent::Focused);
-            let ok = open_link(&link.target);
-            cx.emit(TerminalEvent::LinkOpened { target: link.target, ok });
+            let ok = open_link(&target);
+            cx.emit(TerminalEvent::LinkOpened { target, ok });
             cx.stop_propagation();
             return;
         }
@@ -864,14 +829,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn link_under(&self, pos: Point<Pixels>) -> Option<HoverLink> {
+    fn link_under(&mut self, pos: Point<Pixels>) -> Option<hover_links::Hit<'_>> {
         let cell = self.metrics.get().glided_cell(pos, self.session.size(), self.smooth.shift())?;
-        let term = self.session.term.lock().unwrap();
-        link_at(&term, cell.1.checked_sub(1)?, cell.0.checked_sub(1)?)
+        let lookup = {
+            let term = self.session.term.lock().unwrap();
+            self.link_row.sample(&term, term.find_stamp(), cell.1 - 1, cell.0 - 1)
+        };
+        self.link_row.resolve(lookup)
     }
 
     fn update_hover_link(&mut self, pos: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let next = if self.mouse_report_enabled(true) && !modifiers.shift { None } else { self.link_under(pos) };
+        let next = if self.mouse_report_enabled(true) && !modifiers.shift { None } else { self.link_under(pos).map(|hit| hit.mark) };
         let modifier = modifiers.control || modifiers.platform;
         if next != self.hover_link || modifier != self.link_modifier {
             self.hover_link = next;
@@ -1472,7 +1440,7 @@ impl Render for TerminalView {
         let has_notice = notice.is_some();
         let notice = notice.filter(|_| !compact_notice_bounds(metrics.get().bounds));
         let cursor_paint = self.cursor_paint(focused, window, cx);
-        let hover = self.hover_link.clone().map(|l| (l, self.link_modifier));
+        let hover = self.hover_link.map(|mark| (mark, self.link_modifier));
         let link_color = palette.cursor;
         let scroll_shift = self.smooth_frame(window);
 
@@ -1496,8 +1464,9 @@ impl Render for TerminalView {
                 }
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                if !*hovered && view.hover_link.take().is_some() {
-                    cx.notify();
+                if !*hovered {
+                    view.link_row = Default::default();
+                    if view.hover_link.take().is_some() { cx.notify(); }
                 }
             }))
             .child(
@@ -1540,18 +1509,18 @@ impl Render for TerminalView {
                                 });
                             }
                         });
-                        let cursor = paint_grid(
+                        let (cursor, content_stamp, display_offset) = paint_grid(
                             &term, &palette, &font, font_size, cell_w, line_h, focused, bounds,
                             find_hit.as_ref(), find_census.as_deref(), cursor_paint, scroll_shift, window, cx,
                         );
-                        if let Some((link, armed)) = &hover {
+                        if let Some((link, armed)) = hover.filter(|(mark, _)| mark.current(content_stamp, display_offset)) {
                             let o = point(bounds.origin.x + px(link.start as f32 * cell_w),
-                                bounds.origin.y + px((link.row as f32 + 1.0 + scroll_shift) * line_h - 2.));
+                                bounds.origin.y + px((link.row() as f32 + 1.0 + scroll_shift) * line_h - 2.));
                             let w = px((link.end - link.start) as f32 * cell_w);
                             let mut c = hsla(link_color);
-                            c.a = if *armed { 0.95 } else { 0.45 };
+                            c.a = if armed { 0.95 } else { 0.45 };
                             window.paint_quad(fill(Bounds::new(o, size(w, px(1.))), c));
-                            if *armed {
+                            if armed {
                                 window.set_window_cursor_style(CursorStyle::PointingHand);
                             }
                         }
@@ -1787,9 +1756,7 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
             if flags.contains(Flags::DIM) {
                 fg = blend(fg, bg, 0.4);
             }
-            if flags.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
+
             if selection.is_some_and(|s| s.contains(point)) {
                 bg = sel_bg;
             }
@@ -1819,7 +1786,10 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
                 }
             }
 
-            if flags.contains(Flags::WIDE_CHAR_SPACER) || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            // Conceal the glyph itself, including combining marks and
+            // decorations; selection or block-cursor colors can change the
+            // background after foreground colors have been resolved.
+            if flags.intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
             let ch = cell.c;
@@ -1888,21 +1858,25 @@ fn paint_grid(
     scroll_shift: f32,
     window: &mut Window,
     cx: &mut App,
-) -> Bounds<Pixels> {
+) -> (Bounds<Pixels>, crate::terminal_stamp::ContentStamp, usize) {
     // A fading or gliding block is drawn as a translucent quad instead of inverted cells.
     let soft = focused && (cursor_paint.alpha < 1.0 || cursor_paint.glide.is_some());
     let spill = {
         let n = scroll_shift.abs().ceil() as usize;
         if scroll_shift > 0.0 { (n, 0) } else if scroll_shift < 0.0 { (0, n) } else { (0, 0) }
     };
-    let PaintSnapshot { bgs, batches, rows, top, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } =
-        snapshot_locked_grid(&term.lock().unwrap(), palette, focused && !soft, find_hit, census, spill);
+    let (snapshot, stamp, display_offset) = {
+        let grid = term.lock().unwrap();
+        (snapshot_locked_grid(&grid, palette, focused && !soft, find_hit, census, spill),
+            grid.find_stamp(), grid.grid().display_offset())
+    };
+    let PaintSnapshot { bgs, batches, rows, top, cols, cursor_row, cursor_col, cursor_cols, cursor_shape, show_cursor } = snapshot;
     // Smooth scroll: shift the whole grid; spill rows fill the exposed band.
     let mut origin = bounds.origin;
     origin.y += px((scroll_shift - top as f32) * line_h);
     let painted_rows = rows + top + spill.1;
     // Spill rows overhang the pane; clip them to it.
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+    let cursor = window.with_content_mask(Some(ContentMask { bounds }), |window| {
     let cell_origin = |col: usize, row: usize| point(origin.x + px(col as f32 * cell_w), origin.y + px(row as f32 * line_h));
 
     for bg in &bgs {
@@ -1959,7 +1933,8 @@ fn paint_grid(
         cell_origin(cursor_col.min(cols.saturating_sub(1)), cursor_row.clamp(top as i32, (top + rows).saturating_sub(1) as i32) as usize),
         size(px(cell_w), px(line_h)),
     )
-    })
+    });
+    (cursor, stamp, display_offset)
 }
 
 fn marked_bounds(width: Pixels, cursor: Bounds<Pixels>, pane: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -2238,6 +2213,49 @@ mod paint_snapshot_tests {
 
         write(b"\x1b[2;1Hok!");
         assert!(painted(&term).is_empty(), "the primary still validates its own text");
+    }
+
+    #[test]
+    fn concealed_glyphs_and_marks_do_not_enter_paint_even_when_selected_or_under_cursor() {
+        use alacritty_terminal::{
+            index::{Column, Line, Point, Side}, selection::{Selection, SelectionType},
+        };
+        let mut term = alacritty_terminal::term::Term::new(
+            Default::default(), &TermSize::new(32, 3), VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, "ok \x1b[8;4m中e\u{301}xy\x1b[0m tail\x1b[1;4H".as_bytes());
+        let mut selection = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
+        selection.update(Point::new(Line(0), Column(12)), Side::Right);
+        term.selection = Some(selection);
+        let palette = Palette { foreground: 0xf0f0f0, background: 0x101010, cursor: 0xff00aa, ansi: [0; 16] };
+        for focused in [true, false] {
+            let snapshot = snapshot_grid(&term, &palette, focused, None);
+            assert!(!snapshot.bgs.is_empty(), "selection/cursor background is still painted");
+            let visible: String = snapshot.batches.iter().map(|(_, batch)| batch.text.as_str()).collect();
+            assert_eq!(visible, "oktail", "concealed glyphs and accents must not reach the shaper");
+        }
+    }
+
+    #[test]
+    fn hover_and_paint_validate_output_that_has_not_delivered_its_wakeup() {
+        use super::hover_links::RowCache;
+        use crate::session::{GridSize, SessionEvent, test_output_grid};
+        let (term, mut write, events) = test_output_grid(GridSize { cols: 24, rows: 2 });
+        write(b"./visible");
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Wakeup)));
+        let mut cache = RowCache::default();
+        let sample = |cache: &RowCache| {
+            let live = term.lock().unwrap();
+            cache.sample(&live, live.find_stamp(), 0, 1)
+        };
+        let mark = cache.resolve(sample(&cache)).unwrap().mark;
+        write(b"\r\x1b[2K\x1b[8m./concealed\x1b[0m");
+        assert!(events.len() != 0, "no Wakeup has been consumed for the changed cells");
+        let live = term.lock().unwrap();
+        assert!(!mark.current(live.find_stamp(), live.grid().display_offset()));
+        drop(live);
+        assert!(cache.resolve(sample(&cache)).is_none());
     }
 
     #[test]
