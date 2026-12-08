@@ -47,6 +47,12 @@ pub enum ConfigError {
         first: usize,
         second: usize,
     },
+    #[error("local profile at source row {row}: options.{field} must be {expected}; fix the source YAML before importing")]
+    InvalidLocalOption {
+        row: usize,
+        field: &'static str,
+        expected: &'static str,
+    },
     #[error("Tabby configuration YAML must contain a mapping at the top level")]
     TabbyYamlMustBeMapping,
     #[error("parsing Tabby YAML: {0}")]

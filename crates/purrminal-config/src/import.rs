@@ -1,13 +1,15 @@
 //! Import of a Tabby `config.yaml` (Electron app, config versions 1..=8+).
 //!
-//! Except for ambiguous profile identities, anything we cannot map is listed in
-//! [`ImportReport::warnings`] instead of failing. Secrets are never copied:
+//! Ambiguous identities and malformed local launch options fail conversion
+//! rather than selecting a different program or silently changing its invocation.
+//! Other limitations are reported in [`ImportReport::warnings`]. SSH secrets are never copied:
 //! Tabby keeps passwords in the OS keychain or its encrypted vault, and an
 //! inline `options.password` is dropped with a warning.
 use crate::*;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod local;
 mod split_layout;
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
 
@@ -117,7 +119,7 @@ pub fn import_tabby_yaml(text: &str) -> Result<ImportReport, ConfigError> {
         return Err(ConfigError::TabbyYamlMustBeMapping);
     }
     let reserved_ids = reserve_profile_ids(&root)?;
-    Ok(Importer::default().run(&root, reserved_ids))
+    Importer::default().run(&root, reserved_ids)
 }
 
 pub fn import_tabby_file(path: &std::path::Path) -> Result<ImportReport, ConfigError> {
@@ -337,7 +339,7 @@ impl Importer {
         self.warnings.push(msg.into());
     }
 
-    fn run(mut self, root: &Value, mut reserved: BTreeSet<String>) -> ImportReport {
+    fn run(mut self, root: &Value, mut reserved: BTreeSet<String>) -> Result<ImportReport, ConfigError> {
         let mut cfg = Config {
             profiles: vec![],
             ..Config::default()
@@ -351,7 +353,7 @@ impl Importer {
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);
         let source_default = s(root, "terminal.profile");
-        self.profiles(root, &mut cfg, &mut reserved, source_default.as_deref());
+        self.profiles(root, &mut cfg, &mut reserved, source_default.as_deref())?;
 
         let skipped_default_row = self.split_layout_reviews.iter()
             .find(|layout| layout.was_default)
@@ -391,14 +393,14 @@ impl Importer {
                 cfg.default_profile = Some(fallback_id);
             }
         }
-        ImportReport {
+        Ok(ImportReport {
             config: cfg,
             warnings: self.warnings,
             serial_reviews: self.serial_reviews,
             split_layout_reviews: self.split_layout_reviews,
             fallback_added,
             skipped_profiles: self.skipped,
-        }
+        })
     }
 
     fn scheme(&mut self, cfg: &mut Config, v: &Value, what: &str) -> Option<String> {
@@ -680,9 +682,9 @@ impl Importer {
         cfg: &mut Config,
         reserved: &mut BTreeSet<String>,
         source_default: Option<&str>,
-    ) {
+    ) -> Result<(), ConfigError> {
         let Some(seq) = get(root, "profiles").and_then(Value::as_sequence) else {
-            return;
+            return Ok(());
         };
         let declared_count = cfg.groups.len();
         // Do not let an allocated ID satisfy a different profile's literal
@@ -711,7 +713,14 @@ impl Importer {
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
             let mut serial_review = None;
             let kind = match ty.as_str() {
-                "local" => ProfileKind::Local(self.local(p)),
+                "local" => {
+                    let group = defaults("local", p.get("group").and_then(Value::as_str));
+                    let layers = [Some(p), group, global.and_then(|g| g.get("local"))]
+                        .map(|layer| layer.and_then(|l| l.get("options")));
+                    ProfileKind::Local(ProfileOptionFields {
+                        layers, provider: "local", row: i + 1,
+                    }.local(self)?)
+                }
                 "ssh" => {
                     let group = defaults("ssh", s(p, "group").as_deref()).filter(|v| !v.is_null());
                     let global = global.and_then(|g| get(g, "ssh"));
@@ -784,26 +793,7 @@ impl Importer {
             }
             cfg.profiles.push(prof);
         }
-    }
-
-    fn local(&mut self, p: &Value) -> LocalOptions {
-        let mut env = BTreeMap::new();
-        if let Some(m) = get(p, "options.env").and_then(Value::as_mapping) {
-            for (k, v) in m {
-                if let (Some(k), Some(v)) = (k.as_str(), v.as_str()) {
-                    if k != "__nonStructural" {
-                        env.insert(k.to_string(), v.to_string());
-                    }
-                }
-            }
-        }
-        LocalOptions {
-            command: s(p, "options.command").unwrap_or_default(),
-            args: strs(p, "options.args"),
-            cwd: s(p, "options.cwd").filter(|c| !c.is_empty()),
-            env,
-            pause_after_exit: b(p, "options.pauseAfterExit").unwrap_or(false),
-        }
+        Ok(())
     }
 
     fn ssh(
