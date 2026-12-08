@@ -8,6 +8,7 @@ pub enum SplitLayoutReason {
     InvalidLayout,
     UnsupportedPane,
     UnrepresentableGeometry,
+    UnrepresentableDepth,
     ReviewLimit,
     LiveState,
     /// Recognized local pane shapes only, not validated commands, paths or targets.
@@ -48,7 +49,7 @@ pub(super) fn assess(options: &Value) -> SplitLayoutReason {
     }
     let mut panes = 0;
     match visit(token, 0, &mut panes) {
-        Ok(height) if height > MAX_DEPTH => ReviewLimit,
+        Ok(height) if height > MAX_DEPTH => UnrepresentableDepth,
         Ok(_) if panes >= 2 => ValidLocalLayout,
         Ok(_) => InvalidLayout,
         Err(reason) => reason,
@@ -236,7 +237,7 @@ mod tests {
             tree = split(vec![tree, local()], &[1., 1.], "v");
         }
         assert_eq!(review(tree.clone()), ValidLocalLayout);
-        assert_eq!(review(split(vec![tree, local()], &[1., 1.], "v")), ReviewLimit);
+        assert_eq!(review(split(vec![tree, local()], &[1., 1.], "v")), UnrepresentableDepth);
         assert_eq!(minimum_binary_depth(&[1.; 4], &[0; 4]), Some(2));
     }
 

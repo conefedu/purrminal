@@ -339,6 +339,7 @@ impl Locale {
             "The original pane proportions cannot be preserved." => "无法保留原有的分屏比例。",
             "Local panes only. Named layout import is not supported yet." => "仅含本地分屏；暂不支持导入命名布局。",
             "This layout exceeds the inspection limit." => "布局超出检查上限。",
+            "This layout needs more than eight split levels in Purrminal." => "此布局在 Purrminal 中需要超过八级分屏。",
             "This layout includes saved session state." => "布局中包含已保存的会话状态。",
             "Tabby default. Import would use a fresh local shell profile instead." => "这是 Tabby 的默认布局；导入时会改用新的本地 shell 配置。",
             "Name" => "名称",

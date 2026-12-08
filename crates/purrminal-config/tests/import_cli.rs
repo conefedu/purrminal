@@ -203,3 +203,39 @@ profiles:
     assert_eq!(fs::read(&source).unwrap(), yaml);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn split_layout_needing_extra_dividers_reports_depth_and_stays_unimported() {
+    use purrminal_config::Config;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let leaf = "{type: 'app:local-tab', profile: {type: local, options: {command: FIXTURE_LAYOUT_ONLY}}}";
+    let mut tree = format!(
+        "{{type: 'app:split-tab', orientation: h, ratios: [1, 1, 1, 1], children: [{leaf}, {leaf}, {leaf}, {leaf}]}}"
+    );
+    for _ in 0..7 {
+        tree = format!(
+            "{{type: 'app:split-tab', orientation: v, ratios: [1, 1], children: [{tree}, {leaf}]}}"
+        );
+    }
+    let yaml = format!(
+        "profiles:\n  - id: deep-layout\n    type: split-layout\n    options: {{recoveryToken: {tree}}}\n"
+    );
+    fs::write(&source, &yaml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path())
+        .args(["source.yaml", "-"])
+        .output()
+        .unwrap();
+
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("needs more than eight split levels in Purrminal"));
+    assert!(!stdout.contains("FIXTURE_LAYOUT_ONLY"));
+    assert!(!stderr.contains("FIXTURE_LAYOUT_ONLY"));
+    assert!(Config::from_toml_str(stdout).unwrap().profile("deep-layout").is_none());
+    assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

@@ -26,6 +26,7 @@ fn split_layout_skip_reason(reason: SplitLayoutReason) -> &'static str {
         SplitLayoutReason::InvalidLayout => "invalid saved layout structure",
         SplitLayoutReason::UnsupportedPane => "contains a non-local or unrecognized pane",
         SplitLayoutReason::UnrepresentableGeometry => "split ratios cannot be represented",
+        SplitLayoutReason::UnrepresentableDepth => "needs more than eight split levels in Purrminal",
         SplitLayoutReason::ValidLocalLayout => "named local layouts cannot be imported yet",
         SplitLayoutReason::ReviewLimit => "exceeds the offline inspection limit",
         SplitLayoutReason::LiveState => "contains session recovery state",

@@ -55,6 +55,7 @@ impl SplitPreviewRow {
             SplitLayoutReason::InvalidLayout => "The saved layout structure is invalid.",
             SplitLayoutReason::UnsupportedPane => "This layout includes an unsupported pane type.",
             SplitLayoutReason::UnrepresentableGeometry => "The original pane proportions cannot be preserved.",
+            SplitLayoutReason::UnrepresentableDepth => "This layout needs more than eight split levels in Purrminal.",
             SplitLayoutReason::ValidLocalLayout => "Local panes only. Named layout import is not supported yet.",
             SplitLayoutReason::ReviewLimit => "This layout exceeds the inspection limit.",
             SplitLayoutReason::LiveState => "This layout includes saved session state.",
@@ -242,6 +243,7 @@ profiles:
             (UnrepresentableGeometry, "无法保留原有的分屏比例。"),
             (ValidLocalLayout, "仅含本地分屏；暂不支持导入命名布局。"),
             (ReviewLimit, "布局超出检查上限。"),
+            (UnrepresentableDepth, "此布局在 Purrminal 中需要超过八级分屏。"),
             (LiveState, "布局中包含已保存的会话状态。"),
         ] {
             let records = [SplitLayoutReview { source_row: 1, name: "终".repeat(64), reason, was_default: false }];
