@@ -14,10 +14,10 @@ pub use protocol::{Event, Parser};
 
 use protocol::*;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use purrminal_session::{
     ChunkReader, NewlineMode, NewlineTranslator, SessionControl, SessionParts, SessionState,
 };
@@ -34,6 +34,7 @@ pub struct TelnetConfig {
     pub readline: bool,
     pub input_newlines: NewlineMode,
     pub output_newlines: NewlineMode,
+    /// Total time budget for TCP connection attempts after hostname resolution.
     pub connect_timeout: Duration,
 }
 
@@ -151,13 +152,37 @@ pub struct TelnetSession {
     control: TelnetControl,
 }
 
+fn connect_resolved(
+    mut addresses: impl ExactSizeIterator<Item = SocketAddr>,
+    timeout: Duration,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero connect timeout"));
+    }
+    let started = Instant::now();
+    let mut last_error = None;
+    while let Some(address) = addresses.next() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Keep resolver order but leave time for the remaining addresses. A
+        // refused first address costs almost nothing; its budget is reusable.
+        let count = u32::try_from(addresses.len().saturating_add(1)).unwrap_or(u32::MAX);
+        let share = (remaining / count).max(Duration::from_nanos(1));
+        match dial(&address, share) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+}
+
 impl TelnetSession {
     pub fn connect(cfg: TelnetConfig) -> io::Result<Self> {
-        let addr = (cfg.host.as_str(), cfg.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
-        let sock = TcpStream::connect_timeout(&addr, cfg.connect_timeout)?;
+        let addresses = (cfg.host.as_str(), cfg.port).to_socket_addrs()?;
+        let sock = connect_resolved(addresses, cfg.connect_timeout, TcpStream::connect_timeout)?;
         let _ = sock.set_nodelay(true);
         let read_sock = sock.try_clone()?;
         let shared = Arc::new(Shared {
@@ -203,6 +228,30 @@ impl TelnetSession {
             writer: Box::new(self.writer),
             control: Arc::new(self.control),
         }
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_attempts_share_a_deadline_and_keep_the_last_error() {
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 1)), SocketAddr::from(([127, 0, 0, 1], 2))];
+        let total = Duration::from_secs(60);
+        let mut attempts = Vec::new();
+        let error = connect_resolved(addresses.into_iter(), total, |address, share| {
+            attempts.push((*address, share));
+            Err(if attempts.len() == 1 { io::ErrorKind::TimedOut } else { io::ErrorKind::ConnectionRefused }.into())
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(attempts.iter().map(|(addr, _)| *addr).collect::<Vec<_>>(), addresses);
+        assert!(attempts[0].1 > Duration::ZERO && attempts[0].1 <= total / 2);
+        assert!(attempts[1].1 > total / 2 && attempts[1].1 <= total);
+
+        let no_dial = |_: &SocketAddr, _: Duration| -> io::Result<TcpStream> { panic!("unexpected dial") };
+        assert_eq!(connect_resolved([].into_iter(), total, no_dial).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(connect_resolved(addresses.into_iter(), Duration::ZERO, no_dial).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }
 

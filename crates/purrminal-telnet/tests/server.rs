@@ -1,6 +1,6 @@
 //! Against a tiny in-process telnet server that negotiates like a real one.
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::Duration;
 use purrminal_session::SessionControl;
@@ -173,4 +173,19 @@ fn from_profile() {
     assert_eq!((c.host.as_str(), c.port, c.local_echo), ("h", 2323, true));
     assert_eq!(c.output_newlines, purrminal_session::NewlineMode::CrLf);
     let _ = (DONT, WONT);
+}
+
+#[test]
+fn localhost_connects_to_a_single_stack_server() {
+    let addresses: Vec<_> = ("localhost", 0).to_socket_addrs().unwrap().collect();
+    assert!(addresses.iter().all(|a| a.ip().is_loopback()));
+    // Where localhost has both IPv4 and IPv6 records, listen on the later
+    // address only. Still exercise the public entry point on single-stack hosts.
+    let listener = addresses.iter().rev().find_map(|a| TcpListener::bind(a).ok()).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut session = TelnetSession::connect(TelnetConfig::new("localhost", port)).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.write_all(b"ready").unwrap();
+    assert_eq!(read_until(&mut session.take_reader().unwrap(), b"ready"), b"ready");
+    session.control().close();
 }
