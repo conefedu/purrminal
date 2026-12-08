@@ -237,3 +237,95 @@ fn sftp_file_operations_for_the_panel() {
     { let sf = sftp.clone(); block_on(async move { sf.delete(&dd).await }).unwrap(); }
     assert!(!std::path::Path::new(&d).exists());
 }
+
+// SFTP opens its own subsystem channel. Cover hosts used for file operations
+// without asking for a terminal; the earlier PTY-based panel tests stay intact.
+fn file_transfer_session(s: &TestSshd) -> (purrminal_ssh::SshSession, purrminal_sftp::Sftp) {
+    let mut cfg = base(s, UnknownHostAction::AcceptNew);
+    cfg.pty = false;
+    let session = connect_blocking(cfg).expect("non-PTY SSH session");
+    let control = session.control();
+    let sftp = block_on(async move { purrminal_sftp::Sftp::open(&control).await }).unwrap();
+    (session, sftp)
+}
+
+#[test]
+fn staged_sftp_upload_keeps_the_old_file_until_completion() {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let source = server.path("source");
+    let payload = vec![0xa7; 104_397];
+    std::fs::write(&source, &payload).unwrap();
+    let dir = server.path("uploads");
+    std::fs::create_dir(&dir).unwrap();
+    let dest = dir.join("report");
+    std::fs::write(&dest, b"original").unwrap();
+    for cancel in [true, false] {
+        let (sf, src, path) = (sftp.clone(), source.clone(), dest.clone());
+        let (result, observed_old, reached_chunk) = block_on(async move {
+            let mut old = true;
+            let mut chunk = false;
+            let result = sf.upload(&src, path.to_str().unwrap(), |progress| {
+                old &= std::fs::read(&path).ok().as_deref() == Some(b"original");
+                chunk |= progress.transferred > 0;
+                !cancel || !chunk
+            }).await;
+            (result, old, chunk)
+        });
+        assert!(reached_chunk, "the transfer should exercise a real write");
+        if cancel {
+            assert!(matches!(result, Err(purrminal_sftp::SftpError::Cancelled)));
+            assert_eq!(std::fs::read(&dest).ok().as_deref(), Some(b"original".as_slice()));
+        } else {
+            assert_eq!(result.unwrap(), payload.len() as u64);
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        }
+        assert!(observed_old, "partial bytes became visible at the destination");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "upload staging file leaked");
+    }
+    // A failed publication never removes a directory or its contents.
+    let blocked = dir.join("folder");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"keep").unwrap();
+    let (sf, src, p) = (sftp, source, blocked.clone());
+    assert!(block_on(async move { sf.upload(&src, p.to_str().unwrap(), |_| true).await }).is_err());
+    assert_eq!(std::fs::read(blocked.join("keep")).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[test]
+fn staged_sftp_download_does_not_use_someone_elses_partial_file() {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let src = server.path("source");
+    let payload = vec![0x5a; 106_019];
+    std::fs::write(&src, &payload).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("report");
+    let unrelated = dir.path().join(".report.part");
+    std::fs::write(&dest, b"original").unwrap();
+    std::fs::write(&unrelated, b"owned by another transfer").unwrap();
+    for cancel in [true, false] {
+        let (sf, path, to) = (sftp.clone(), src.clone(), dest.clone());
+        let result = block_on(async move {
+            sf.download(path.to_str().unwrap(), &to, |p| !cancel || p.transferred == 0).await
+        });
+        if cancel {
+            assert!(matches!(result, Err(purrminal_sftp::SftpError::Cancelled)));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        } else {
+            assert_eq!(result.unwrap(), payload.len() as u64);
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        }
+        assert_eq!(std::fs::read(&unrelated).ok().as_deref(), Some(b"owned by another transfer".as_slice()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+    let blocked = dir.path().join("folder");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"keep").unwrap();
+    assert!(block_on(async move { sftp.download(src.to_str().unwrap(), &blocked, |_| true).await }).is_err());
+    assert_eq!(std::fs::read(dir.path().join("folder/keep")).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}

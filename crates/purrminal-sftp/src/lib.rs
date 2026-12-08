@@ -5,11 +5,13 @@
 //! Async API; from synchronous code wrap calls in [`purrminal_ssh::block_on`]
 //! (`Sftp` is cheap to clone, so move a clone into the future).
 //! Transfers report [`Progress`] through a callback that can cancel them by
-//! returning `false`; a cancelled or failed download leaves no partial file,
-//! a cancelled upload removes the partial remote file.
+//! returning `false`. Each file is staged in its destination directory before
+//! publication. Cancellation does not remove or truncate an existing target.
+//! Remote cleanup is best effort if the server disconnects. A recursive
+//! transfer commits individual files, not the entire directory atomically.
 
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -98,6 +100,13 @@ pub fn parent(path: &str) -> String {
         Some(0) | None => "/".into(),
         Some(i) => t[..i].into(),
     }
+}
+
+// Preserve relative destinations: parent("name") means "/" in the browser,
+// but an SFTP upload of "name" is relative to the remote working directory.
+fn staging_name(remote: &str, nonce: u128) -> String {
+    let dir = remote.rfind('/').map_or("", |i| &remote[..=i]);
+    format!("{dir}.purrminal-upload-{nonce:032x}.part")
 }
 
 /// Transfer progress for one file.
@@ -250,9 +259,18 @@ impl Sftp {
         }
         let mut f = tokio::fs::File::open(local).await.map_err(lerr)?;
         let total = meta.len();
-        let (s, r) = (self.s.clone(), remote.to_string());
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| SftpError::Other(format!("upload staging name: {e}")))?;
+        let stage = staging_name(remote, u128::from_be_bytes(nonce));
+        if stage == remote {
+            return Err(SftpError::Other("upload staging name collides with the destination".into()));
+        }
+        let (s, r) = (self.s.clone(), stage.clone());
         let mut out = run(async move {
-            s.open_with_flags(r, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE).await
+            let attrs = FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() };
+            s.open_with_flags_and_attributes(
+                r, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, attrs,
+            ).await
         })
         .await?;
         let mut p = Progress { path: remote.into(), transferred: 0, total, files_done: *done };
@@ -276,19 +294,52 @@ impl Sftp {
             Ok(())
         }
         .await;
-        let _ = out.shutdown().await;
-        drop(out);
-        if let Err(e) = res {
-            let _ = self.delete(remote).await;
+        // Even after a successful write/flush the server can reject CLOSE.
+        let closed = out.close().await.map_err(|e| SftpError::Other(format!("{remote}: {e}")));
+        let result = match res.and(closed) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = self.chmod(&stage, meta.permissions().mode()).await;
+                }
+                self.publish_upload(&stage, remote).await
+            }
+        };
+        if let Err(e) = result {
+            // Never recursively delete a user destination, even if publication failed.
+            let (s, path) = (self.s.clone(), stage);
+            let _ = run(async move { s.remove_file(path).await }).await;
             return Err(e);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = self.chmod(remote, meta.permissions().mode()).await;
         }
         *done += 1;
         Ok(p.transferred)
+    }
+
+    // Standard SFTP v3 RENAME does not replace an existing file. Use the
+    // negotiated atomic replacement extension when available. Never emulate
+    // replacement by deleting the old destination before the rename.
+    async fn publish_upload(&self, stage: &str, remote: &str) -> Result<()> {
+        let (s, from, to) = (self.s.clone(), stage.to_owned(), remote.to_owned());
+        let existing = {
+            let (s, to) = (s.clone(), to.clone());
+            run(async move { s.symlink_metadata(to).await }).await
+        };
+        match existing {
+            Ok(a) if kind(&a) != EntryKind::File => {
+                return Err(SftpError::Other(format!("{remote}: will not replace a non-regular file")));
+            }
+            Err(russh_sftp::client::error::Error::Status(st)) if st.status_code == StatusCode::NoSuchFile => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        run(async move {
+            if !s.posix_rename(from.clone(), to.clone()).await? {
+                s.rename(from, to).await?;
+            }
+            Ok(())
+        }).await.map_err(|e| SftpError::Other(format!("{remote}: could not publish completed upload: {e}")))
     }
 
     /// Downloads a remote file or directory (recursively) to `local`.
@@ -322,11 +373,11 @@ impl Sftp {
         }
         let (s, r) = (self.s.clone(), remote.to_string());
         let mut inp = run(async move { s.open(r).await }).await?;
-        let tmp = local.with_file_name(format!(
-            ".{}.part",
-            local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        ));
-        let mut out = tokio::fs::File::create(&tmp).await.map_err(lerr)?;
+        // Reuse neither another transfer's working file nor a user's .name.part.
+        // TempPath owns just our unique file and removes it on every error path.
+        let dir = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let (file, tmp) = tempfile::NamedTempFile::new_in(dir).map_err(lerr)?.into_parts();
+        let mut out = tokio::fs::File::from_std(file);
         let mut p = Progress { path: remote.into(), transferred: 0, total: st.size, files_done: *done };
         let mut buf = vec![0u8; CHUNK];
         let res: Result<()> = async {
@@ -349,16 +400,13 @@ impl Sftp {
         }
         .await;
         drop(out);
-        if let Err(e) = res {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-        tokio::fs::rename(&tmp, local).await.map_err(lerr)?;
+        res?;
         #[cfg(unix)]
         if st.mode != 0 {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(local, std::fs::Permissions::from_mode(st.mode & 0o7777));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(st.mode & 0o7777));
         }
+        tmp.persist(local).map_err(|e| lerr(e.error))?;
         *done += 1;
         Ok(p.transferred)
     }
@@ -378,6 +426,15 @@ async fn run<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upload_staging_preserves_the_destination_directory() {
+        for (dest, prefix) in [("a.txt", ""), ("./a", "./"), ("文件/a", "文件/"), ("/a", "/"), ("/dir/a", "/dir/")] {
+            let stage = staging_name(dest, 42);
+            assert_eq!(stage, format!("{prefix}.purrminal-upload-{:032x}.part", 42u128));
+            assert_ne!(stage, dest);
+        }
+    }
+
     #[test]
     fn paths() {
         assert_eq!(join("/a", "b"), "/a/b");
