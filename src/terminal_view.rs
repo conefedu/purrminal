@@ -46,6 +46,8 @@ pub enum TerminalEvent {
 }
 
 mod hover_links;
+#[cfg(test)]
+mod paint_scan_tests;
 
 /// Open a URL or path with the desktop handler; paths resolve against $HOME.
 pub(crate) fn open_link(target: &str) -> bool {
@@ -1217,6 +1219,7 @@ mod bounded_paste_tests {
 }
 
 /// One horizontally contiguous run of identically styled text.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct TextBatch {
     col: usize,
     text: String,
@@ -1229,6 +1232,7 @@ struct TextBatch {
     strike: bool,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct BgRect {
     col: usize,
     row: usize,
@@ -1642,6 +1646,7 @@ impl Focusable for TerminalView {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PaintSnapshot {
     bgs: Vec<BgRect>,
     batches: Vec<(usize, TextBatch)>,
@@ -1677,6 +1682,14 @@ fn snapshot_locked_grid(
 
 /// `invert_block`: draw a focused block cursor by inverting its cells.
 fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
+    term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+    census: Option<&Census>, spill: (usize, usize),
+) -> PaintSnapshot {
+    snapshot_cells::<_, true>(term, palette, focused, find_hit, census, spill)
+}
+
+// The full-scan variant is only instantiated by tests as a reference.
+fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>(
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
     census: Option<&Census>, spill: (usize, usize),
 ) -> PaintSnapshot {
@@ -1732,10 +1745,16 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
     let block_cursor = show_cursor && focused
         && matches!(cursor_shape, CursorShape::Block | CursorShape::HollowBlock);
     let colors = content.colors;
+    let default_fg = resolve(&AnsiColor::Named(NamedColor::Foreground), palette, colors, false);
+    let default_bg = resolve(&AnsiColor::Named(NamedColor::Background), palette, colors, false);
     let sel_bg = blend(0x3d6fb5, palette.background, 0.35);
 
     let mut bgs: Vec<BgRect> = Vec::new();
     let mut batches: Vec<(usize, TextBatch)> = Vec::new();
+    // The pane already paints the theme background. OSC 11 can override the
+    // terminal default independently; even empty cells then need a quad.
+    let trim_blanks = FAST && find_span.is_none() && census.is_none()
+        && colors[NamedColor::Background].is_none();
 
     for row in 0..total {
         let line = Line(row as i32 - offset);
@@ -1743,13 +1762,31 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
         let block_cursor_row = block_cursor && row as i32 == cursor_row;
         let mut cur: Option<TextBatch> = None;
         let mut bg_run: Option<BgRect> = None;
-        for col in 0..cols {
+        let mut run_rgb = 0;
+        let selected_row = selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line));
+        let end = if trim_blanks && !selected_row {
+            // Skip only undecorated spaces on the native background. A
+            // focused block cursor on an otherwise blank tail must remain.
+            let marked = if block_cursor_row { cursor_col + cursor_cols } else { 0 }.min(cols);
+            let tail = &r[..][marked..];
+            marked + tail.iter().rposition(|cell| {
+                cell.c != ' ' || !cell.flags.is_empty() || cell.bg != AnsiColor::Named(NamedColor::Background)
+            }).map_or(0, |last| last + 1)
+        } else { cols };
+        for col in 0..end {
             let cell = &r[Column(col)];
             let point = GridPoint::new(line, Column(col));
             let flags = cell.flags;
             let bold = flags.contains(Flags::BOLD);
-            let mut fg = resolve(&cell.fg, palette, colors, bold);
-            let mut bg = resolve(&cell.bg, palette, colors, false);
+            // Default foreground is unaffected by bold; dynamic OSC colors
+            // were resolved for this snapshot, not cached across output.
+            let (mut fg, mut bg) = if FAST && cell.fg == AnsiColor::Named(NamedColor::Foreground)
+                && cell.bg == AnsiColor::Named(NamedColor::Background)
+            {
+                (default_fg, default_bg)
+            } else {
+                (resolve(&cell.fg, palette, colors, bold), resolve(&cell.bg, palette, colors, false))
+            };
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -1777,12 +1814,16 @@ fn snapshot_grid_with<T: alacritty_terminal::event::EventListener>(
             // Background runs.
             let want_bg = (bg != palette.background).then_some(bg);
             match (&mut bg_run, want_bg) {
-                (Some(run), Some(c)) if run.color == hsla(c) && run.col + run.cols == col => run.cols += 1,
+                // One RGB→HSLA conversion per colored run instead of per cell.
+                (Some(run), Some(c)) if (FAST && c == run_rgb) || (!FAST && run.color == hsla(c)) => run.cols += 1,
                 (_, w) => {
                     if let Some(run) = bg_run.take() {
                         bgs.push(run);
                     }
-                    bg_run = w.map(|c| BgRect { col, row, cols: 1, color: hsla(c) });
+                    bg_run = w.map(|c| {
+                        run_rgb = c;
+                        BgRect { col, row, cols: 1, color: hsla(c) }
+                    });
                 }
             }
 
