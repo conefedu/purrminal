@@ -64,6 +64,18 @@ pub struct Tab {
     named_template: bool,
 }
 
+impl Tab {
+    /// Returning to a different pane from zoom restores its layout first.
+    /// An absent target (or reselecting the same pane) must not disturb zoom.
+    fn select_numbered_pane(&mut self, i: usize) -> Option<u64> {
+        let pane = self.panes.leaf_at(i)?;
+        if self.focused == pane { return None; }
+        self.focused = pane;
+        self.maximized = false;
+        Some(pane)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerDestination {
     NewTab,
@@ -591,7 +603,7 @@ impl Workspace {
                     None => {
                         let recent = recent.borrow_mut().take();
                         let ok = match split.filter(|t| self.has_active_pane(*t)) {
-                            Some(target) => self.split_profile(profile, Axis::Horizontal, target, recent, window, cx),
+                            Some(target) => self.split_profile(profile, Direction::Right, target, recent, window, cx),
                             None => self.create_tab(profile, recent, window, cx),
                         };
                         self.workspace_launch_failed = !ok;
@@ -680,10 +692,10 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+    fn split(&mut self, side: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.config.default_profile();
         let Some(focused) = self.tabs.active().map(|t| t.focused) else { return };
-        self.workspace_launch_failed = !self.split_profile(&profile, axis, focused, None, window, cx);
+        self.workspace_launch_failed = !self.split_profile(&profile, side, focused, None, window, cx);
         self.focus_active(window, cx);
     }
 
@@ -694,7 +706,7 @@ impl Workspace {
     fn split_profile(
         &mut self,
         profile: &Profile,
-        axis: Axis,
+        side: Direction,
         target: u64,
         recent: Option<DirectRecent>,
         window: &mut Window,
@@ -707,7 +719,7 @@ impl Workspace {
         // Spawn is synchronous with workspace state. The preflight checked
         // this exact pane before allowing any connection to start.
         let tab = self.tabs.active_mut().expect("active tab checked before spawn");
-        if !tab.panes.split(target, axis, id) {
+        if !tab.panes.split_on(target, side, id) {
             self.terminals.remove(&id);
             self.schemes.remove(&id);
             return false;
@@ -1274,7 +1286,7 @@ impl Workspace {
             PickerDestination::NewTab => self.create_tab(&profile, None, window, cx),
             PickerDestination::SplitRight => {
                 let Some(target) = intent.split_target else { return };
-                self.split_profile(&profile, Axis::Horizontal, target, None, window, cx)
+                self.split_profile(&profile, Direction::Right, target, None, window, cx)
             }
         };
         if started {
@@ -1295,7 +1307,7 @@ impl Workspace {
         }
         // The review is inspection only, including top-bar session actions.
         if self.picker_preview.is_some()
-            && matches!(action, Action::NewTab | Action::SplitRight | Action::SplitBottom)
+            && matches!(action, Action::NewTab | Action::SplitRight | Action::SplitBottom | Action::SplitLeft | Action::SplitTop)
         {
             return;
         }
@@ -1389,8 +1401,17 @@ impl Workspace {
                     t.update(cx, |t, cx| t.scroll(s, cx));
                 }
             }
-            Action::SplitRight => self.split(Axis::Horizontal, window, cx),
-            Action::SplitBottom => self.split(Axis::Vertical, window, cx),
+            Action::SplitRight => self.split(Direction::Right, window, cx),
+            Action::SplitBottom => self.split(Direction::Down, window, cx),
+            Action::SplitLeft => self.split(Direction::Left, window, cx),
+            Action::SplitTop => self.split(Direction::Up, window, cx),
+            Action::SelectPane(i) => {
+                if let Some(pane) = self.tabs.active_mut().and_then(|tab| tab.select_numbered_pane(i)) {
+                    self.ix.zoom_since = None;
+                    self.flash_focus(pane);
+                    self.focus_active(window, cx);
+                }
+            }
             Action::PaneNavLeft => self.nav(Some(Direction::Left), true, window, cx),
             Action::PaneNavRight => self.nav(Some(Direction::Right), true, window, cx),
             Action::PaneNavUp => self.nav(Some(Direction::Up), true, window, cx),
@@ -3155,6 +3176,36 @@ mod keymap_tests {
 
     fn chord(keys: &[&str]) -> Vec<Hotkey> {
         vec![Hotkey::Sequence(keys.iter().map(|key| (*key).into()).collect())]
+    }
+
+    #[test]
+    fn directional_and_numbered_shortcuts_reach_the_workspace_without_default_bindings() {
+        let mut config = Config::default();
+        for (id, key) in [("split-left", "F7"), ("split-top", "F8"), ("pane-nav-9", "F9"), ("pane-nav-10", "F10")] {
+            config.hotkeys.insert(id.into(), chord(&[key]));
+        }
+        let mut matcher = Matcher::new(Workspace::keymap_for(&config));
+        for (key, id) in [("F7", "split-left"), ("F8", "split-top"), ("F9", "pane-nav-9")] {
+            assert_eq!(press(&mut matcher, key), MatchResult::Action(id.into()));
+        }
+        assert_eq!(press(&mut matcher, "F10"), MatchResult::NoMatch);
+    }
+
+    #[test]
+    fn numbered_focus_only_restores_zoom_for_a_different_existing_pane() {
+        use super::{Tab, Direction, PaneTree};
+        let mut panes = PaneTree::Leaf(10);
+        panes.split_on(10, Direction::Left, 20);
+        panes.split_on(20, Direction::Up, 30);
+        let mut tab = Tab { id: 10, focused: 30, panes, maximized: true, name: None, named_template: false };
+        assert_eq!(tab.select_numbered_pane(0), None);
+        assert_eq!(tab.select_numbered_pane(8), None);
+        assert!(tab.maximized);
+        assert_eq!(tab.focused, 30);
+        assert_eq!(tab.select_numbered_pane(2), Some(10));
+        assert_eq!(tab.focused, 10);
+        assert!(!tab.maximized);
+        assert_eq!(tab.panes.leaves(), [30, 20, 10]);
     }
 
     #[test]

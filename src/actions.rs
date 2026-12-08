@@ -28,6 +28,10 @@ pub enum Action {
     ScrollToBottom,
     SplitRight,
     SplitBottom,
+    SplitLeft,
+    SplitTop,
+    /// 0-based position in the current tab’s pane tree.
+    SelectPane(usize),
     PaneNavLeft,
     PaneNavRight,
     PaneNavUp,
@@ -87,6 +91,9 @@ impl Action {
             Action::ScrollToBottom => "scroll-to-bottom".into(),
             Action::SplitRight => "split-right".into(),
             Action::SplitBottom => "split-bottom".into(),
+            Action::SplitLeft => "split-left".into(),
+            Action::SplitTop => "split-top".into(),
+            Action::SelectPane(i) => format!("pane-nav-{}", i + 1),
             Action::PaneNavLeft => "pane-nav-left".into(),
             Action::PaneNavRight => "pane-nav-right".into(),
             Action::PaneNavUp => "pane-nav-up".into(),
@@ -116,6 +123,9 @@ impl Action {
             let n: usize = n.parse().ok()?;
             return (1..=20).contains(&n).then(|| Action::SelectTab(n - 1));
         }
+        if let Some([n @ b'1'..=b'9']) = id.strip_prefix("pane-nav-").map(str::as_bytes) {
+            return Some(Action::SelectPane(usize::from(*n - b'1')));
+        }
         ALL.iter().copied().find(|a| a.id() == id)
     }
 }
@@ -123,7 +133,7 @@ impl Action {
 /// Purrminal's own action id for the connection manager (Tabby has none).
 pub const CONNECTIONS_ID: &str = "purrminal-connections";
 
-/// All actions except `SelectTab(n)`.
+/// All actions except the numbered tab and pane targets.
 pub const ALL: &[Action] = &[
     Action::NewTab,
     Action::ProfileSelector,
@@ -148,6 +158,8 @@ pub const ALL: &[Action] = &[
     Action::ScrollToBottom,
     Action::SplitRight,
     Action::SplitBottom,
+    Action::SplitLeft,
+    Action::SplitTop,
     Action::PaneNavLeft,
     Action::PaneNavRight,
     Action::PaneNavUp,
@@ -257,6 +269,9 @@ impl Action {
             Action::ScrollToBottom => ("Scroll to bottom", "View", "live end 底部"),
             Action::SplitRight => ("Split right", "Panes", "vertical side by side 左右 分屏"),
             Action::SplitBottom => ("Split down", "Panes", "horizontal below 上下 分屏"),
+            Action::SplitLeft => ("Split left", "Panes", "side by side left 左侧 向左 分屏"),
+            Action::SplitTop => ("Split above", "Panes", "top up 上方 向上 分屏"),
+            Action::SelectPane(_) => ("Focus pane", "Panes", "number position 窗格 编号 聚焦"),
             Action::PaneNavLeft => ("Focus pane left", "Panes", "navigate 左侧 窗格"),
             Action::PaneNavRight => ("Focus pane right", "Panes", "navigate 右侧 窗格"),
             Action::PaneNavUp => ("Focus pane above", "Panes", "navigate 上方 窗格"),
@@ -290,6 +305,13 @@ mod tests {
         }
         assert_eq!(Action::from_id("tab-1"), Some(Action::SelectTab(0)));
         assert_eq!(Action::from_id("tab-21"), None);
+        for index in 0..9 {
+            let action = Action::SelectPane(index);
+            assert_eq!(Action::from_id(&action.id()), Some(action));
+        }
+        for id in ["pane-nav-0", "pane-nav-10", "pane-nav-01"] {
+            assert_eq!(Action::from_id(id), None);
+        }
         assert_eq!(Action::from_id("bogus"), None);
     }
 

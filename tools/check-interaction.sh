@@ -101,6 +101,36 @@ expect "palette finds New tab" 'p["palette"]["selected"] == "New tab"'
 key Return
 expect "running New tab opens a second tab" 'len(p["tabs"]) == 2 and p["active_tab"] == 1 and "palette" not in p'
 
+# Four-direction split and numbered focus via the actual key/palette dispatch.
+# Distinct OSC titles come from the three running shells, not the layout model.
+pane_command() {
+    key F1; type_ "$1"
+    expect "palette selects $1" "p['palette']['selected'] == '$1'"
+    key Return
+    expect "palette dismisses after $1" '"palette" not in p'
+}
+stamp_pane() { type_ "printf '\033]2;$1\007'"; key Return; }
+stamp_pane UX-source
+expect "source PTY receives typing" 'p["tabs"][1]["title"] == "UX-source"'
+pane_command 'Split left'
+expect "left split creates a second pane" 'p["tabs"][1]["panes"] == 2'
+stamp_pane UX-left
+expect "left split focuses the new PTY" 'p["tabs"][1]["title"] == "UX-left"'
+pane_command 'Split above'
+expect "top split creates a third pane" 'p["tabs"][1]["panes"] == 3'
+stamp_pane UX-top
+expect "top split focuses the new PTY" 'p["tabs"][1]["title"] == "UX-top"'
+pane_command 'Focus pane 3'
+expect "pane 3 resolves to original right PTY" 'p["tabs"][1]["title"] == "UX-source"'
+pane_command 'Focus pane 2'
+expect "pane 2 resolves to lower-left PTY" 'p["tabs"][1]["title"] == "UX-left"'
+pane_command 'Focus pane 1'
+expect "pane 1 resolves to upper-left PTY" 'p["tabs"][1]["title"] == "UX-top"'
+pane_command 'Close pane'
+expect "closing the new top PTY retains the left one" 'p["tabs"][1]["panes"] == 2 and p["tabs"][1]["title"] == "UX-left"'
+pane_command 'Close pane'
+expect "the original PTY is still alive" 'p["tabs"][1]["panes"] == 1 and p["tabs"][1]["title"] == "UX-source"'
+
 # Tabs: split, rename, pin, switch, close.
 key ctrl+shift+s
 expect "split adds a pane to the active tab" 'p["tabs"][1]["panes"] == 2'

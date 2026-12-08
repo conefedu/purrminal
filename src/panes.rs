@@ -110,24 +110,51 @@ impl PaneTree {
         true
     }
 
-    /// Split leaf `target`, placing `new` after it along `axis`. Returns false if not found.
+    /// Split after a leaf, as used by connection/restore callers.
     pub fn split(&mut self, target: u64, axis: Axis, new: u64) -> bool {
+        let side = match axis { Axis::Horizontal => Direction::Right, Axis::Vertical => Direction::Down };
+        self.split_on(target, side, new)
+    }
+
+    /// Place a fresh leaf on the requested side of this exact target. Divider
+    /// identity belongs to the new split, not to whichever leaf comes second.
+    pub fn split_on(&mut self, target: u64, side: Direction, new: u64) -> bool {
         match self {
             PaneTree::Leaf(id) if *id == target => {
+                let (axis, first, second) = match side {
+                    Direction::Left  => (Axis::Horizontal, new, target),
+                    Direction::Right => (Axis::Horizontal, target, new),
+                    Direction::Up    => (Axis::Vertical, new, target),
+                    Direction::Down  => (Axis::Vertical, target, new),
+                };
                 *self = PaneTree::Split {
                     id: new,
                     axis,
                     ratio: 0.5,
-                    first: Box::new(PaneTree::Leaf(target)),
-                    second: Box::new(PaneTree::Leaf(new)),
+                    first: Box::new(PaneTree::Leaf(first)),
+                    second: Box::new(PaneTree::Leaf(second)),
                 };
                 true
             }
             PaneTree::Leaf(_) => false,
             PaneTree::Split { first, second, .. } => {
-                first.split(target, axis, new) || second.split(target, axis, new)
+                first.split_on(target, side, new) || second.split_on(target, side, new)
             }
         }
+    }
+
+    /// Linear navigation order: left before right, top before bottom. Stop at
+    /// the requested leaf rather than collecting or sorting a whole layout.
+    pub fn leaf_at(&self, index: usize) -> Option<u64> {
+        fn nth(tree: &PaneTree, remaining: &mut usize) -> Option<u64> {
+            match tree {
+                PaneTree::Leaf(id) if *remaining == 0 => Some(*id),
+                PaneTree::Leaf(_) => { *remaining -= 1; None }
+                PaneTree::Split { first, second, .. } => nth(first, remaining).or_else(|| nth(second, remaining)),
+            }
+        }
+        let mut remaining = index;
+        nth(self, &mut remaining)
     }
 
     /// Change the size of one exact split without changing focus or topology.
@@ -254,6 +281,41 @@ mod tests {
         let t = t.remove(1).unwrap();
         assert_eq!(t, PaneTree::Leaf(3));
         assert_eq!(t.remove(3), None);
+    }
+
+    #[test]
+    fn splitting_before_a_nested_leaf_preserves_positions_and_divider_ids() {
+        let mut tree = PaneTree::Leaf(10);
+        assert!(tree.split_on(10, Direction::Right, 20));
+        assert!(tree.set_ratio(20, 0.65));
+        assert!(tree.split_on(20, Direction::Left, 30));
+        assert!(tree.split_on(30, Direction::Up, 40));
+        assert_eq!(tree.leaves(), [10, 40, 30, 20]);
+        let area = Rect { x: 0., y: 0., w: 100., h: 200. };
+        assert_eq!(tree.layout(area)[0].1.w, 65.);
+        assert_eq!(tree.neighbor(40, Direction::Down), Some(30));
+        assert_eq!(tree.neighbor(30, Direction::Right), Some(20));
+        assert!(tree.set_ratio(40, 0.25));
+        assert_eq!(tree.layout(area)[1].1.h, 50.);
+        let old = tree.clone();
+        assert!(!tree.split_on(99, Direction::Left, 50));
+        assert_eq!(tree, old);
+        assert_eq!(tree.remove(40).unwrap().leaves(), [10, 30, 20]);
+    }
+
+    #[test]
+    fn numbered_panes_follow_tree_order_not_creation_order() {
+        let mut tree = PaneTree::Leaf(100);
+        assert_eq!(tree.leaf_at(0), Some(100));
+        assert_eq!(tree.leaf_at(1), None);
+        assert!(tree.split_on(100, Direction::Left, 200));
+        assert!(tree.split_on(200, Direction::Down, 300));
+        assert!(tree.swap_leaves(300, 100));
+        for (i, id) in [200, 100, 300].into_iter().enumerate() {
+            assert_eq!(tree.leaf_at(i), Some(id));
+        }
+        assert_eq!(tree.leaf_at(3), None);
+        assert_eq!(tree.leaf_at(usize::MAX), None);
     }
 
     #[test]

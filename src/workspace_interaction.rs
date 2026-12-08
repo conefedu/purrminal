@@ -442,6 +442,25 @@ impl Workspace {
                     .enabled(enabled),
             );
         }
+        // Numbered targets have no default chord. Offer only positions present
+        // in this split, numbered in the same order as the hotkeys.
+        if let Some(tab) = self.tabs.active() {
+            let count = tab.panes.leaves().len().min(9);
+            if count > 1 {
+                for i in 0..count {
+                    let action = Action::SelectPane(i);
+                    let (title, group, keywords) = action.palette_entry();
+                    let number = i + 1;
+                    items.push(
+                        PaletteItem::new(Source::Action, format!("{} {number}", locale.text(title)),
+                            PaletteCommand::Action(action.id()))
+                            .detail(locale.text(group))
+                            .keywords(format!("{title} {number} {keywords} {}", action.id()))
+                            .shortcut(self.shortcut_label(&action.id())),
+                    );
+                }
+            }
+        }
         items.extend(self.named_palette_rows(save_layout_target));
         for p in &self.config.profiles {
             if self.config.profile(&p.id).is_none() {
