@@ -1,5 +1,14 @@
 //! Split-pane tree (Tabby `SplitTabComponent`): a binary tree of leaves identified by ids.
 
+// Session recovery and native divider drags must agree on the representable range.
+const MIN_SPLIT_RATIO: f32 = 0.05;
+const MAX_SPLIT_RATIO: f32 = 1.0 - MIN_SPLIT_RATIO;
+
+/// A broken saved ratio must not feed non-finite dimensions into pane layout.
+pub(crate) fn restored_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() { ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO) } else { 0.5 }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
     /// Children side by side (split right/left).
@@ -127,7 +136,7 @@ impl PaneTree {
             PaneTree::Leaf(_) => false,
             PaneTree::Split { id, ratio, first, second, .. } => {
                 if *id == target {
-                    if !value.is_finite() || !(0.05..=0.95).contains(&value) || (*ratio - value).abs() < 1e-5 {
+                    if !(MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO).contains(&value) || (*ratio - value).abs() < 1e-5 {
                         return false;
                     }
                     *ratio = value;
@@ -225,7 +234,7 @@ pub fn divider_ratio(start: f32, delta: f32, available: f32) -> Option<f32> {
     if !start.is_finite() || !delta.is_finite() || !available.is_finite() || available <= 0.0 {
         return None;
     }
-    let min = (80.0 / available).clamp(0.05, 0.4);
+    let min = (80.0 / available).clamp(MIN_SPLIT_RATIO, 0.4);
     Some((start + delta / available).clamp(min, 1.0 - min))
 }
 

@@ -63,6 +63,63 @@ pub enum Pane {
     Quick,
 }
 
+/// Quick launches are one-shot: the URI, history and saved profiles keep their
+/// usual meaning. A pointer activation must still match the target it offered.
+#[derive(Clone, Copy)]
+enum QuickOpen<'a> {
+    Default,
+    ShiftEnter,
+    LineButton(&'a purrminal_remote::QuickTarget),
+}
+
+impl QuickOpen<'_> {
+    fn profile(self, target: &purrminal_remote::QuickTarget, user: &str) -> Option<Profile> {
+        if let Self::LineButton(shown) = self
+            && (!matches!(target, purrminal_remote::QuickTarget::Telnet { .. }) || target != shown)
+        {
+            return None;
+        }
+        let mut profile = target.to_profile(user);
+        if !matches!(self, Self::Default) && let ProfileKind::Telnet(options) = &mut profile.kind {
+            options.input_mode = purrminal_config::TelnetInputMode::Readline;
+        }
+        Some(profile)
+    }
+}
+
+#[cfg(test)]
+mod quick_open_tests {
+    use super::*;
+    use purrminal_config::TelnetInputMode;
+    use purrminal_remote::parse_quick;
+
+    #[::core::prelude::v1::test]
+    fn line_open_changes_only_this_telnet_profiles_input_mode() {
+        let target = parse_quick("telnet://[::1]:2323").unwrap();
+        let ordinary = target.to_profile("test");
+        let mut line = ordinary.clone();
+        let ProfileKind::Telnet(options) = &mut line.kind else { panic!("Telnet fixture") };
+        assert_eq!(options.input_mode, TelnetInputMode::LocalEcho);
+        options.input_mode = TelnetInputMode::Readline;
+        for action in [QuickOpen::ShiftEnter, QuickOpen::LineButton(&target)] {
+            assert_eq!(action.profile(&target, "test"), Some(line.clone()));
+        }
+        assert_eq!(QuickOpen::Default.profile(&target, "test"), Some(ordinary));
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_line_button_never_opens_another_target() {
+        let shown = parse_quick("telnet://127.0.0.1:2323").unwrap();
+        for input in ["telnet://127.0.0.1:2324", "user@fixture:22", "COM3@9600"] {
+            let current = parse_quick(input).unwrap();
+            assert!(QuickOpen::LineButton(&shown).profile(&current, "test").is_none());
+            if !matches!(current, purrminal_remote::QuickTarget::Telnet { .. }) {
+                assert_eq!(QuickOpen::ShiftEnter.profile(&current, "test"), Some(current.to_profile("test")));
+            }
+        }
+    }
+}
+
 pub struct EditState {
     pub draft: Draft,
     pub field: usize,
@@ -706,14 +763,20 @@ impl RemoteHub {
         }
     }
 
-    pub fn quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn quick_connect(&mut self, action: QuickOpen<'_>, window: &mut Window, cx: &mut Context<Self>) {
+        // The full-size Quick bar can also be clicked while Filter owns an IME mark.
+        if !self.open || !matches!(self.mode, Mode::Browse)
+            || self.ime_entry_mut().is_some_and(|e| e.composition.active()) {
+            return;
+        }
         match purrminal_remote::parse_quick(self.quick.text()) {
             Ok(target) => {
+                let Some(profile) = action.profile(&target, &purrminal_remote::quick::local_user()) else { return };
                 self.quick_error = None;
                 self.history.edit(false, |recent| recent.record_quick(self.quick.text()));
-                let profile = target.to_profile(&purrminal_remote::quick::local_user());
                 self.connect(profile, window, cx);
             }
+            Err(_) if matches!(action, QuickOpen::LineButton(_)) => {}
             Err(e) => {
                 self.quick_error = Some(self.translator().quick_error(&e));
                 cx.notify();
@@ -1060,7 +1123,7 @@ impl RemoteHub {
         edit.field = index.min(n - 1);
         let f = edit.draft.fields()[edit.field];
         edit.buffer = FieldInput::draft(f, edit.draft.text(f).unwrap_or(""));
-        // Attached only in a short editor: preserve the existing wide scroll.
+        // A short form or Telnet mode selector can be below the fold.
         self.short_edit_scroll.scroll_to_item(edit.field);
         cx.notify();
     }
@@ -1085,9 +1148,9 @@ impl RemoteHub {
         cx.notify();
     }
 
-    /// Cycles enum-valued fields (group, auth, jump host, parity).
+    /// Cycle choice fields without accepting, saving or opening the draft.
     pub fn cycle_field(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let config = self.config.clone();
+        let config = &self.config;
         let Mode::Edit(edit) = &mut self.mode else { return };
         let f = edit.draft.fields()[edit.field];
         let step = |len: usize, cur: usize| ((cur as i32 + delta).rem_euclid(len as i32)) as usize;
@@ -1106,7 +1169,7 @@ impl RemoteHub {
             }
             Field::JumpHost => {
                 let mut opts = vec![String::new()];
-                opts.extend(jump_candidates(&config, edit.draft.id.as_deref()).into_iter().map(|(id, _)| id.to_string()));
+                opts.extend(jump_candidates(config, edit.draft.id.as_deref()).into_iter().map(|(id, _)| id.to_string()));
                 let cur = opts.iter().position(|g| *g == edit.draft.jump_host).unwrap_or(0);
                 edit.draft.jump_host = opts[step(opts.len(), cur)].clone();
             }
@@ -1115,6 +1178,10 @@ impl RemoteHub {
                 let opts = [None, Even, Odd, Mark, Space];
                 let cur = opts.iter().position(|a| *a == edit.draft.parity).unwrap_or(0);
                 edit.draft.parity = opts[step(opts.len(), cur)];
+            }
+            Field::TelnetInputMode => {
+                edit.draft.telnet_input_mode = purrminal_remote::editor::cycle_telnet_input_mode(edit.draft.telnet_input_mode, delta);
+                self.short_edit_scroll.scroll_to_item(edit.field);
             }
             Field::Baud => {
                 let cur = edit.buffer.text().trim().parse::<u32>().ok();
@@ -1125,7 +1192,7 @@ impl RemoteHub {
             }
             _ => return,
         }
-        edit.errors = edit.draft.validate(&config);
+        edit.errors = edit.draft.validate(config);
         cx.notify();
     }
 

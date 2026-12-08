@@ -14,7 +14,7 @@ use crate::terminal_ime::defer_key_to_platform;
 
 use super::style::*;
 use super::ime::FieldInput;
-use super::{ConnectCard, EditState, Mode, Pane, RemoteHub};
+use super::{ConnectCard, EditState, Mode, Pane, QuickOpen, RemoteHub};
 
 const ROW_H: f32 = 34.;
 
@@ -91,6 +91,12 @@ impl RemoteHub {
                 }
                 return;
             }
+        }
+        if k == "enter" && m.shift && !ctrl && !m.alt && !m.function
+            && matches!(self.mode, Mode::Browse) && self.pane == Pane::Quick {
+            cx.stop_propagation();
+            self.quick_connect(QuickOpen::ShiftEnter, window, cx);
+            return;
         }
         // A nonempty filter keeps Home/End for its caret. Only bare keys
         // page the detail, and never before the platform gets preedit keys.
@@ -171,7 +177,7 @@ impl RemoteHub {
             ("pagedown", _) => self.selected = step_selection(&self.rows, self.selected, 8),
             ("enter", _) => {
                 if self.pane == Pane::Quick {
-                    self.quick_connect(window, cx);
+                    self.quick_connect(QuickOpen::Default, window, cx);
                 } else {
                     self.connect_selected(window, cx);
                 }
@@ -301,7 +307,7 @@ impl RemoteHub {
             }
             ("left", _) => return self.cycle_field(-1, cx),
             ("right", _) => return self.cycle_field(1, cx),
-            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity) => return self.cycle_field(1, cx),
+            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode) => return self.cycle_field(1, cx),
             ("enter", false) if multiline => {
                 edit.buffer.insert("\n", true);
             }
@@ -548,7 +554,12 @@ impl RemoteHub {
         let l10n = self.translator();
         let tc = tk();
         let focused = self.pane == Pane::Quick;
+        // X11 unmarks on pointer-down, before app dispatch. An inert painted
+        // control has no pending click to carry into the next, unmarked frame.
+        let composing = !focused && self.query.entry().is_some_and(|entry| entry.composition.active());
         let parsed = purrminal_remote::parse_quick(self.quick.text()).ok();
+        let valid = parsed.is_some();
+        let telnet = matches!(parsed, Some(purrminal_remote::QuickTarget::Telnet { .. }));
         let preview = match (&parsed, &self.quick_error) {
             (_, Some(e)) => div().text_color(hx(tc.danger)).child(e.clone()),
             (Some(q), None) => div().text_color(hx(tc.text_muted)).child(format!("→ {}", q.label())),
@@ -575,26 +586,55 @@ impl RemoteHub {
                     )
                     .child(
                         div()
-                            .id("quick-go")
+                            .id(if composing { "quick-go-inactive" } else { "quick-go" })
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .px(px(14.))
                             .h(px(34.))
-                            .bg(hx(if parsed.is_some() { tc.accent } else { tc.raised }))
-                            .text_color(hx(if parsed.is_some() { tc.on_accent } else { tc.text_faint }))
+                            .bg(hx(if valid { tc.accent } else { tc.raised }))
+                            .text_color(hx(if valid { tc.on_accent } else { tc.text_faint }))
                             .font_family(MONO)
                             .text_size(px(11.))
-                            .cursor_pointer()
                             .child(l10n.caps("Connect"))
                             .child("↵")
-                            .on_click(cx.listener(|this, _, window, cx| this.quick_connect(window, cx))),
+                            .when(composing, |d| d.opacity(0.45))
+                            .when(!composing, |d| d.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_connect(QuickOpen::Default, window, cx);
+                            }))),
                     ),
             )
-            .when(!short || self.quick_error.is_some() || parsed.is_some() || !self.recents.quick.is_empty(), |d| d.child(div()
+            .when(!short || self.quick_error.is_some() || valid || !self.recents.quick.is_empty(), |d| d.child(div()
                 .id("quick-context").flex().gap(px(10.)).font_family(MONO).text_size(px(11.))
-                .when(short, |v| v.min_w_0().h(px(20.)).overflow_x_scroll().whitespace_nowrap())
-                .when(!short || self.quick_error.is_some() || parsed.is_some(), |v| v.child(preview))
+                .when(short && !telnet, |v| v.min_w_0().h(px(20.)).overflow_x_scroll().whitespace_nowrap())
+                .when(telnet && !short, |v| v.min_w_0().items_center().h(px(28.)))
+                .when(telnet && short, |v| v.min_w_0().flex_col().items_start().gap(px(2.)))
+                .when_some(parsed.filter(|_| telnet), |v, shown| {
+                    let label = format!("{} · {}", l10n.t("Connect"),
+                        l10n.telnet_mode_label(purrminal_config::TelnetInputMode::Readline));
+                    // A press on one destination cannot become a release on another.
+                    let purrminal_remote::QuickTarget::Telnet { host, port } = &shown else { return v };
+                    let id = if composing { ElementId::from("quick-line-inactive") }
+                        else { ElementId::NamedInteger(format!("quick-line:{host}").into(), u64::from(*port)) };
+                    v.child(div().id(id).flex().flex_shrink_0().items_center()
+                        .whitespace_nowrap().gap(px(6.)).px(px(7.)).h(px(26.))
+                        .border_1().border_color(hx(tc.line_strong)).text_color(hx(tc.accent))
+                        .child(label).child(kbd("Shift+Enter"))
+                        .when(composing, |d| d.opacity(0.45))
+                        .when(!composing, |d| d.cursor_pointer()
+                            .hover(|d| d.bg(hx(tc.accent_wash)).border_color(hx(tc.accent)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.quick_connect(QuickOpen::LineButton(&shown), window, cx);
+                            }))))
+                })
+                .when(!short || self.quick_error.is_some() || valid, |v| {
+                    if short && telnet {
+                        v.child(div().id("quick-line-endpoint").w_full().min_w_0().h(px(18.))
+                            .overflow_x_scroll().whitespace_nowrap().child(preview))
+                    } else {
+                        v.child(preview.when(telnet, |p| p.flex_1().min_w_0().truncate()))
+                    }
+                })
                 .when(!self.recents.quick.is_empty() && self.quick.text().is_empty(), |d| {
                 d.child(div().flex_1()).child(l10n.label("history")).children(self.recents.quick.iter().take(3).enumerate().map(|(i, q)| {
                     let q2 = q.clone();
@@ -1361,6 +1401,44 @@ impl RemoteHub {
         }
     }
 
+    /// The compact form occupies only 60% of the modal. Stack the field label
+    /// above the switch there, so both arrows and every mode name remain usable.
+    fn telnet_input_field(&self, edit: &EditState, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let l10n = self.translator();
+        let tc = tk();
+        let mode = edit.draft.telnet_input_mode;
+        let focused = edit.field == index;
+        let step = |id, glyph: &'static str, key, delta| {
+            let target = purrminal_remote::editor::cycle_telnet_input_mode(mode, delta);
+            div().id(id).flex().items_center().justify_center().w(px(25.)).h(px(24.))
+                .flex_shrink_0().cursor_pointer().text_color(hx(tc.accent))
+                .hover(|d| d.bg(hx(tc.accent_wash)))
+                .child(glyph).tooltip(dc::tooltip(l10n.telnet_mode_label(target), Some(key)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.focus_field(index, cx);
+                    this.cycle_field(delta, cx);
+                }))
+        };
+        let switch = div().flex().items_center().border_1().border_color(hx(if focused { tc.accent } else { tc.line_strong }))
+            .child(step("edit-telnet-mode-prev", "‹", "←", -1))
+            .child(div().id("edit-telnet-mode-value").font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
+                .tooltip(dc::tooltip_detail(l10n.telnet_mode_label(mode), Some("← →"), l10n.telnet_mode_help(mode)))
+                .child(l10n.telnet_mode_label(mode)))
+            .child(step("edit-telnet-mode-next", "›", "→", 1));
+        div().id(("field", index)).relative().flex().flex_shrink_0().min_w_0().px(px(14.)).py(px(if short { 4. } else { 7. }))
+            .gap(px(if compact { 2. } else { 12. }))
+            .when(compact, |d| d.flex_col())
+            .when(focused, |d| d.bg(hx(tc.raised))
+                .child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(tc.accent))))
+            .child(div().when(!compact, |d| d.w(px(110.)).flex_shrink_0().pt(px(2.))).child(l10n.label(Field::TelnetInputMode.label())))
+            .child(div().flex().flex_col().items_start().min_w_0().gap(px(2.)).when(!compact, |d| d.flex_1())
+                .child(switch)
+                .child(div().w_full().whitespace_normal().text_size(px(11.)).text_color(hx(tc.text_muted))
+                    .child(if short { l10n.telnet_mode_hint(mode) } else { l10n.telnet_mode_help(mode) })))
+            .on_click(cx.listener(move |this, _, _, cx| this.focus_field(index, cx)))
+    }
+
     fn render_edit(&self, edit: &EditState, compact_footer: bool, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator();
         let tc = tk();
@@ -1368,6 +1446,9 @@ impl RemoteHub {
         let new = edit.draft.id.is_none();
         let kinds = [(DraftKind::Ssh, "SSH", "Ctrl+1"), (DraftKind::Serial, l10n.t("Serial"), "Ctrl+2"), (DraftKind::Telnet, l10n.t("Telnet"), "Ctrl+3")];
         let rows = fields.iter().enumerate().map(|(i, f)| {
+            if *f == Field::TelnetInputMode {
+                return self.telnet_input_field(edit, i, compact_footer, short, cx);
+            }
             let focused = i == edit.field;
             let err = edit.errors.iter().find(|e| e.field == *f).map(|e| l10n.td(&e.message));
             let (value, is_choice) = self.field_value(edit, *f, focused);
@@ -1511,7 +1592,7 @@ impl RemoteHub {
                 div().flex().flex_1().min_h_0()
                     .child(div().id("form").flex().flex_col().w(relative(0.6)).py(px(if short { 4. } else { 8. }))
                         .overflow_y_scroll().border_r_1().border_color(hx(tc.line))
-                        .when(short, |d| d.track_scroll(&self.short_edit_scroll)).children(rows))
+                        .when(short || edit.draft.kind == DraftKind::Telnet, |d| d.track_scroll(&self.short_edit_scroll)).children(rows))
                     .child({
                         let preview_panel = div()
                             .flex()

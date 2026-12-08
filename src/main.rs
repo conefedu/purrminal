@@ -83,14 +83,15 @@ fn main() {
     };
     design::init_from_env();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
-    let checkpoint = workspace::workspace_windows::inspect_checkpoint(&config);
+    // Explicit launches do not adopt the saved layout and must not replace it.
+    let checkpoint_isolated = initial.is_some();
+    let checkpoint = if checkpoint_isolated { None } else { workspace::workspace_windows::inspect_checkpoint(&config) };
     let checkpoint_rejected = matches!(&checkpoint, Some(session_restore::CheckpointRead::Rejected));
-    // A profile on the command line means "open this", not "restore last time".
-    let restore = if initial.is_none() { workspace::workspace_windows::restorable(&config, checkpoint) } else { None };
+    let restore = workspace::workspace_windows::restorable(&config, checkpoint);
 
     Application::new().run(move |cx: &mut App| {
         use workspace::workspace_windows::{self as windows, Flavor, OpenArgs, Seed};
-        windows::set_checkpoint_rejected(cx, checkpoint_rejected);
+        windows::set_checkpoint_policy(cx, checkpoint_isolated, checkpoint_rejected);
         // The Linux backends stop their event loop when the last native
         // window is dropped. Calling quit from the close callback instead
         // can reenter X11 while the window-manager event holds its state.

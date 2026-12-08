@@ -20,10 +20,40 @@ saved an ID cannot recover that distinction. Older builds may not read a
 checkpoint containing the new built-in pane type; use separate state when
 rolling back as described below.
 
+An explicit `--profile` or `--exec` launch does not restore, replace, or
+clear the saved session layout. After it exits, start Purrminal without either
+option to resume the previous layout. This isolates the layout only, not
+configuration or Recent history.
+
+使用 `--profile` 或 `--exec` 启动时，不读入、不覆盖、不清除已有会话布局。
+退出后不带这两个参数启动，即可恢复原布局。此规则只隔离布局，不隔离配置或最近使用记录。
+
 Settings will not overwrite a config that changed since startup or the last
 successful Save. Restart Purrminal to load the new file. This also covers an
 editor creating the file during first run. Tabby writers share a sibling lock
 file; external editors are checked before saving but do not take that lock.
+
+### Telnet input modes / Telnet 输入模式
+
+In **Connections**, add or edit a Telnet profile and choose **Input mode**.
+Use the arrows or Space to switch modes, then save the profile. **Immediate**
+sends each key without local echo. **Local echo** also sends each key immediately
+and echoes input locally unless the peer takes over. **Send on Enter** keeps
+your current line local until Enter. Changing the mode does not change the
+profile’s receive or transmit newline rules.
+
+For a one-off session, type `telnet://host:port` in **Quick connect**, then
+choose **Connect · Send on Enter** or press Shift+Enter. The ordinary
+**Connect** action and Enter keep the standard immediate-send behavior.
+The one-off action does not create a saved profile or change the default.
+
+在**连接**中心新建或编辑 Telnet 配置，在**输入模式**用左右箭头或空格切换，
+再保存配置。**逐键发送**不在本地回显；**本地回显**也逐键发送，但在对端接管前
+在本地显示输入；**回车发送**会先在本地编辑整行。切换模式不会改动收发换行规则。
+
+临时连接时，在**快速连接**输入 `telnet://host:port`，选择**连接 · 回车发送**
+或按 Shift+Enter。普通的**连接**按钮和 Enter 仍保持逐键发送；临时连接不会
+创建已保存的配置或改变默认模式。
 
 ### Roll back with separate app state / 回退时隔离应用状态
 

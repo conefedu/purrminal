@@ -120,6 +120,8 @@ pub struct Hub {
     quake_stash: AdoptedTabs,
     args: Option<OpenArgs>,
     save_pending: bool,
+    /// Explicit launches do not participate in layout checkpointing in this process.
+    checkpoint_isolated: bool,
     /// A startup or later checkpoint rejection sticks until the next launch.
     checkpoint_rejected: bool,
     /// The live global hotkey grab and the chord it holds.
@@ -346,7 +348,7 @@ pub fn set_quake_hotkey(cx: &mut App, hotkey: Option<&str>) -> bool {
 
 pub fn schedule_save(cx: &mut App) {
     let hub = cx.default_global::<Hub>();
-    if hub.save_pending {
+    if hub.checkpoint_isolated || hub.save_pending {
         return;
     }
     hub.save_pending = true;
@@ -361,7 +363,11 @@ pub fn schedule_save(cx: &mut App) {
 /// Snapshot every normal window. An empty result (the app is closing) keeps
 /// the previous file, so a window-manager close still restores next time.
 pub fn save_now(cx: &mut App) {
-    cx.default_global::<Hub>().save_pending = false;
+    let hub = cx.default_global::<Hub>();
+    hub.save_pending = false;
+    if hub.checkpoint_isolated {
+        return;
+    }
     let Some(path) = sr::default_path() else { return };
     let mut file = SessionFile { version: sr::VERSION, windows: Vec::new() };
     let mut enabled = sr::enabled();
@@ -423,6 +429,9 @@ fn save_last_normal_before_close(window: &Window, cx: &mut App) {
 
 /// Keep working directories fresh even when nothing structural changes.
 pub fn start_periodic_save(cx: &mut App) {
+    if cx.default_global::<Hub>().checkpoint_isolated {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(Duration::from_secs(15)).await;
@@ -434,8 +443,7 @@ pub fn start_periodic_save(cx: &mut App) {
     .detach();
 }
 
-/// Inspect even for explicit-profile launches, which skip applying a saved
-/// layout but normally still take part in checkpoint writes.
+/// Inspect the default launch's layout before attempting to restore it.
 pub fn inspect_checkpoint(config: &Config) -> Option<sr::CheckpointRead> {
     if !config.appearance.restore_session || !sr::enabled() {
         return None;
@@ -443,12 +451,15 @@ pub fn inspect_checkpoint(config: &Config) -> Option<sr::CheckpointRead> {
     Some(sr::inspect(&sr::default_path()?))
 }
 
-pub fn set_checkpoint_rejected(cx: &mut App, rejected: bool) {
-    cx.default_global::<Hub>().checkpoint_rejected = rejected;
+pub fn set_checkpoint_policy(cx: &mut App, isolated: bool, rejected: bool) {
+    let hub = cx.default_global::<Hub>();
+    hub.checkpoint_isolated = isolated;
+    hub.checkpoint_rejected = rejected;
 }
 
 fn checkpoint_writable(cx: &mut App, path: &std::path::Path) -> bool {
-    sr::may_mutate_checkpoint(path, &mut cx.default_global::<Hub>().checkpoint_rejected)
+    let hub = cx.default_global::<Hub>();
+    !hub.checkpoint_isolated && sr::may_mutate_checkpoint(path, &mut hub.checkpoint_rejected)
 }
 
 /// Startup: the pruned plan and a receipt for the original, nonempty save.
@@ -729,7 +740,7 @@ impl Workspace {
                     (Some(a), Some(b)) => Some(PaneTree::Split {
                         id: b.leaves()[0],
                         axis: if axis == "column" { Axis::Vertical } else { Axis::Horizontal },
-                        ratio: ratio.clamp(0.1, 0.9),
+                        ratio: crate::panes::restored_split_ratio(*ratio),
                         first: Box::new(a),
                         second: Box::new(b),
                     }),

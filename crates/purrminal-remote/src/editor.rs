@@ -2,9 +2,17 @@
 //! per-field validation, jump host candidates and forward specs.
 
 use crate::forwards;
-use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetOptions};
+use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetInputMode, TelnetOptions};
 
 pub const BAUD_PRESETS: [u32; 10] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 921_600];
+
+/// Step through the same Telnet choices in the editor and Quick Connect.
+pub fn cycle_telnet_input_mode(mode: TelnetInputMode, delta: i32) -> TelnetInputMode {
+    use TelnetInputMode::{LocalEcho, Normal, Readline};
+    const MODES: [TelnetInputMode; 3] = [Normal, LocalEcho, Readline];
+    let pos = match mode { Normal => 0, LocalEcho => 1, Readline => 2 };
+    MODES[(pos + delta.rem_euclid(MODES.len() as i32) as usize) % MODES.len()]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
@@ -22,6 +30,7 @@ pub enum Field {
     Baud,
     DataBits,
     Parity,
+    TelnetInputMode,
 }
 
 impl Field {
@@ -41,6 +50,7 @@ impl Field {
             Field::Baud => "Baud",
             Field::DataBits => "Data bits",
             Field::Parity => "Parity",
+            Field::TelnetInputMode => "Input mode",
         }
     }
 }
@@ -77,6 +87,7 @@ pub struct Draft {
     pub baud: String,
     pub databits: String,
     pub parity: Parity,
+    pub telnet_input_mode: TelnetInputMode,
     /// Untouched options carried over from the original profile.
     base: Option<Profile>,
 }
@@ -111,6 +122,7 @@ impl Draft {
             baud: "115200".into(),
             databits: "8".into(),
             parity: Parity::None,
+            telnet_input_mode: TelnetOptions::default().input_mode,
             base: None,
         }
     }
@@ -135,7 +147,12 @@ impl Draft {
                 parity: o.parity,
                 ..Draft::new(DraftKind::Serial)
             },
-            ProfileKind::Telnet(o) => Draft { host: o.host.clone(), port: o.port.to_string(), ..Draft::new(DraftKind::Telnet) },
+            ProfileKind::Telnet(o) => Draft {
+                host: o.host.clone(),
+                port: o.port.to_string(),
+                telnet_input_mode: o.input_mode,
+                ..Draft::new(DraftKind::Telnet)
+            },
         };
         d.id = Some(p.id.clone());
         d.name = p.name.clone();
@@ -150,7 +167,7 @@ impl Draft {
         let mut f = vec![Field::Name, Field::Group, Field::Tags];
         match self.kind {
             DraftKind::Ssh => f.extend([Field::Host, Field::Port, Field::User, Field::Auth, Field::Keys, Field::JumpHost, Field::Forwards]),
-            DraftKind::Telnet => f.extend([Field::Host, Field::Port]),
+            DraftKind::Telnet => f.extend([Field::Host, Field::Port, Field::TelnetInputMode]),
             DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::Parity]),
         }
         f
@@ -169,7 +186,7 @@ impl Draft {
             Field::SerialPort => &mut self.serial_port,
             Field::Baud => &mut self.baud,
             Field::DataBits => &mut self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode => return None,
         })
     }
 
@@ -185,7 +202,7 @@ impl Draft {
             Field::SerialPort => &self.serial_port,
             Field::Baud => &self.baud,
             Field::DataBits => &self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode => return None,
         })
     }
 
@@ -301,6 +318,7 @@ impl Draft {
                 };
                 o.host = self.host.trim().into();
                 o.port = self.port.trim().parse().unwrap_or(23);
+                o.input_mode = self.telnet_input_mode;
                 ProfileKind::Telnet(o)
             }
             DraftKind::Serial => {
@@ -494,8 +512,57 @@ mod tests {
         t.name = "SW".into();
         t.host = "sw1".into();
         assert!(t.validate(&c).is_empty());
-        assert_eq!(t.to_profile(&c).type_name(), "telnet");
-        assert_eq!(Draft::new(DraftKind::Telnet).fields().len(), 5);
+        let ProfileKind::Telnet(options) = t.to_profile(&c).kind else { panic!() };
+        assert_eq!(options.input_mode, TelnetInputMode::LocalEcho);
+        assert_eq!(t.fields(), [Field::Name, Field::Group, Field::Tags, Field::Host, Field::Port, Field::TelnetInputMode]);
+        assert!(t.text(Field::TelnetInputMode).is_none() && t.text_mut(Field::TelnetInputMode).is_none());
+        assert!(!s.fields().contains(&Field::TelnetInputMode));
+        assert!(!Draft::new(DraftKind::Ssh).fields().contains(&Field::TelnetInputMode));
         assert!(Draft::from_profile(&Profile::default_local()).is_none());
+    }
+
+    #[test]
+    fn telnet_choices_wrap_in_both_directions() {
+        use TelnetInputMode::{LocalEcho, Normal, Readline};
+        for (before, after) in [(Normal, LocalEcho), (LocalEcho, Readline), (Readline, Normal)] {
+            assert_eq!(cycle_telnet_input_mode(before, 1), after);
+            assert_eq!(cycle_telnet_input_mode(after, -1), before);
+            assert_eq!(cycle_telnet_input_mode(before, 0), before);
+            assert_eq!(cycle_telnet_input_mode(before, i32::MAX), after);
+            assert_eq!(cycle_telnet_input_mode(before, i32::MIN), after);
+        }
+    }
+
+    #[test]
+    fn telnet_edits_round_trip_mode_without_changing_newlines_or_profile_metadata() {
+        use purrminal_config::Newlines;
+        let c = cfg();
+        let modes = [TelnetInputMode::Normal, TelnetInputMode::LocalEcho, TelnetInputMode::Readline];
+        for mode in modes {
+            let mut profile = Profile::new("telnet:fixture", "Fixture", ProfileKind::Telnet(TelnetOptions {
+                host: "localhost".into(), port: 2323, input_mode: mode,
+                input_newlines: Newlines::Lf, output_newlines: Newlines::Cr,
+            }));
+            profile.favorite = true;
+            profile.tags = vec!["two words".into()];
+            let mut draft = Draft::from_profile(&profile).unwrap();
+            assert_eq!(draft.telnet_input_mode, mode);
+            assert_eq!(draft.to_profile(&c), profile);
+
+            // Editing only the endpoint must preserve an imported mode and both newline directions.
+            draft.port = "4023".into();
+            let ProfileKind::Telnet(o) = &mut profile.kind else { unreachable!() };
+            o.port = 4023;
+            assert_eq!(draft.to_profile(&c), profile);
+
+            for next in modes {
+                draft.telnet_input_mode = next;
+                let ProfileKind::Telnet(o) = &mut profile.kind else { unreachable!() };
+                o.input_mode = next;
+                let saved = draft.to_profile(&c);
+                assert_eq!(saved, profile);
+                assert_eq!(Draft::from_profile(&saved).unwrap().telnet_input_mode, next);
+            }
+        }
     }
 }

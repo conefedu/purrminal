@@ -108,7 +108,7 @@ impl Layout {
                 Some(self)
             }
             Layout::Split { axis, ratio, first, second } => match (first.prune(keep, index), second.prune(keep, index)) {
-                (Some(a), Some(b)) => Some(Layout::Split { axis, ratio: ratio.clamp(0.1, 0.9), first: Box::new(a), second: Box::new(b) }),
+                (Some(a), Some(b)) => Some(Layout::Split { axis, ratio: crate::panes::restored_split_ratio(ratio), first: Box::new(a), second: Box::new(b) }),
                 (Some(a), None) | (None, Some(a)) => Some(a),
                 (None, None) => None,
             },
@@ -347,6 +347,36 @@ mod tests {
         let text = s.serialize();
         assert!(text.contains("kind = \"split\""), "{text}");
         assert_eq!(SessionFile::parse(&text), Some(s));
+    }
+
+    #[test]
+    fn legal_drag_ratios_survive_checkpoint_round_trips() {
+        for (width, delta) in [(1000.0, -1000.0), (1000.0, 1000.0), (2000.0, -2000.0), (2000.0, 2000.0)] {
+            let dragged = crate::panes::divider_ratio(0.5, delta, width).unwrap();
+            assert!(!(0.1..=0.9).contains(&dragged));
+            let mut file = sample();
+            let Layout::Split { ratio, .. } = &mut file.windows[0].tabs[0].layout else { unreachable!() };
+            *ratio = dragged;
+            let (restored, skipped) = SessionFile::parse(&file.serialize()).unwrap().restorable(&|_| true);
+            assert_eq!(skipped, 0);
+            assert_eq!(restored, file);
+        }
+    }
+
+    #[test]
+    fn invalid_checkpoint_ratio_recovers_geometry_without_losing_panes_or_focus() {
+        let file = sample();
+        let text = file.serialize();
+        assert!(text.contains("ratio = 0.5"));
+        for (literal, expected) in [("nan", 0.5), ("inf", 0.5), ("-inf", 0.5), ("-1.0", 0.05), ("2.0", 0.95)] {
+            let saved = text.replace("ratio = 0.5", &format!("ratio = {literal}"));
+            let (actual, skipped) = SessionFile::parse(&saved).unwrap().restorable(&|_| true);
+            let mut want = file.clone();
+            let Layout::Split { ratio, .. } = &mut want.windows[0].tabs[0].layout else { unreachable!() };
+            *ratio = expected;
+            assert_eq!(skipped, 0);
+            assert_eq!(actual, want, "ratio = {literal}");
+        }
     }
 
     #[test]
