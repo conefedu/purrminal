@@ -16,6 +16,7 @@ const PASS: &str = "s3cret-for-tests";
 struct Srv {
     /// keyboard-interactive only (password method refused).
     ki_only: bool,
+    early_output: bool,
 }
 
 impl server::Handler for Srv {
@@ -76,7 +77,33 @@ impl server::Handler for Srv {
         _m: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.early_output {
+            session.data(channel, "tty ready\r\n")?;
+        }
         session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.data(channel, "stdout\r\n")?;
+        session.extended_data(channel, 1, "stderr\r\n")?;
+        match command {
+            b"status" => session.exit_status_request(channel, 7)?,
+            b"signal" => session.exit_signal_request(channel, russh::Sig::TERM, false, "", "")?,
+            _ => {
+                session.channel_failure(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+        }
+        session.channel_success(channel)?;
+        session.data(channel, "after reply\r\n")?;
+        session.close(channel)?;
         Ok(())
     }
 
@@ -85,6 +112,9 @@ impl server::Handler for Srv {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.early_output {
+            session.data(channel, "prompt> ")?;
+        }
         session.channel_success(channel)?;
         session.data(channel, format!("welcome {USER}\r\n").into_bytes())?;
         Ok(())
@@ -107,6 +137,10 @@ impl server::Handler for Srv {
 }
 
 fn start(ki_only: bool) -> u16 {
+    start_with_output(ki_only, false)
+}
+
+fn start_with_output(ki_only: bool, early_output: bool) -> u16 {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("host");
     let st = std::process::Command::new("ssh-keygen")
@@ -132,7 +166,7 @@ fn start(ki_only: bool) -> u16 {
             let (sock, _) = listener.accept().await.unwrap();
             let cfg = config.clone();
             tokio::spawn(async move {
-                if let Ok(s) = server::run_stream(cfg, sock, Srv { ki_only }).await {
+                if let Ok(s) = server::run_stream(cfg, sock, Srv { ki_only, early_output }).await {
                     let _ = s.await;
                 }
             });
@@ -228,4 +262,83 @@ fn profile_conversion_builds_auth_chain() {
         0,
         "no secret → nothing to try"
     );
+}
+
+#[test]
+fn early_channel_output_and_exit_notice_survive_requested_exec_startup() {
+    let port = start_with_output(false, true);
+    for (command, expected_status, expected_signal) in [
+        ("status", Some(7), None),
+        ("signal", None, Some("TERM")),
+    ] {
+        let mut c = cfg(port, vec![AuthMethod::Password(PASS.into())]);
+        c.command = Some(command.into());
+        let mut session = connect_blocking(c).expect("short command accepted");
+        let control = session.control();
+        assert!(control.wait_closed(Duration::from_secs(5)));
+        let mut reader = session.take_reader().unwrap();
+        // Non-blocking and blocking reads share the same cursor. Small reads
+        // must neither repeat nor skip the prefix buffered before acceptance.
+        let mut head = [0; 3];
+        reader.read_exact(&mut head).unwrap();
+        let mut output = head.to_vec();
+        if let Some(rest) = reader.try_recv() {
+            output.extend(rest);
+        }
+        reader.read_to_end(&mut output).unwrap();
+        assert_eq!(output, b"tty ready\r\nstdout\r\nstderr\r\nafter reply\r\n");
+        assert_eq!(control.exit_status(), expected_status);
+        assert_eq!(control.exit_signal().as_deref(), expected_signal);
+        assert_eq!(control.traffic(), (output.len() as u64, 0));
+    }
+}
+
+#[test]
+fn early_interactive_prompt_is_readable_as_soon_as_the_session_is_ready() {
+    let port = start_with_output(false, true);
+    let mut session = connect_blocking(cfg(port, vec![AuthMethod::Password(PASS.into())])).unwrap();
+    let mut reader = session.take_reader().unwrap();
+    assert_eq!(reader.try_recv().as_deref(), Some(b"tty ready\r\nprompt> ".as_slice()));
+    session.writer().write_all(b"q").unwrap();
+    assert!(session.control().wait_closed(Duration::from_secs(5)));
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"welcome alice\r\n");
+    assert_eq!(session.control().exit_status(), Some(7));
+}
+
+#[test]
+fn early_output_does_not_turn_refused_exec_into_a_ready_session() {
+    let port = start_with_output(false, true);
+    let mut c = cfg(port, vec![AuthMethod::Password(PASS.into())]);
+    c.command = Some("unavailable".into());
+    // A configured forward is already listening by the time shell setup
+    // begins. Refusal must release the port even though there is no public
+    // session to close.
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    c.forwards.push(PortForward::local("127.0.0.1", addr.port(), "127.0.0.1", 1));
+    let was_listening = Arc::new(AtomicBool::new(false));
+    let observed = was_listening.clone();
+    c.set_progress(Arc::new(move |step| {
+        if step == ConnectStep::OpeningShell {
+            observed.store(
+                matches!(TcpListener::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+                Ordering::SeqCst,
+            );
+        }
+    }));
+    assert!(matches!(connect_blocking(c), Err(SshError::Refused("exec"))));
+    assert!(was_listening.load(Ordering::SeqCst));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("listener still bound after refused startup: {e}"),
+        }
+    }
 }

@@ -221,6 +221,15 @@ impl Forwards {
     }
 }
 
+// Startup may fail after local listeners have been installed but before the
+// session's normal shutdown task exists. Dropping an AbortHandle on its own
+// does not stop the task that owns the listening socket.
+impl Drop for Forwards {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 async fn serve_local(
     h: &Handle<ClientHandler>,
     mut sock: TcpStream,

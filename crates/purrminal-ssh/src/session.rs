@@ -28,6 +28,57 @@ struct State {
     closed: bool,
 }
 
+/// Before a session is published there is no consumer for channel output.
+/// Limit the combined stdout/stderr captured across all startup requests.
+const STARTUP_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Startup {
+    output: Vec<u8>,
+    state: State,
+}
+
+impl Startup {
+    fn push_output(&mut self, bytes: &[u8]) -> Result<(), SshError> {
+        if bytes.len() > STARTUP_OUTPUT_LIMIT - self.output.len() {
+            return Err(SshError::Protocol(russh::Error::IO(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSH channel output exceeded 1 MiB before session startup was accepted",
+            ))));
+        }
+        self.output.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// A request reply is interleaved with ordinary channel messages. Do
+    /// not lose the first prompt, stderr or a fast command's exit status.
+    async fn expect_reply(
+        &mut self,
+        read: &mut russh::ChannelReadHalf,
+        what: &'static str,
+    ) -> Result<(), SshError> {
+        loop {
+            match read.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => return Err(SshError::Refused(what)),
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    self.push_output(&data)?;
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.state.exit_status = Some(exit_status);
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    self.state.exit_signal = Some(format!("{signal_name:?}"));
+                }
+                Some(ChannelMsg::Close) | None => {
+                    return Err(SshError::Protocol(russh::Error::Disconnect));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
@@ -491,24 +542,14 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
         cfg.report(crate::ConnectStep::OpeningShell);
         let channel = handle.channel_open_session().await?;
         let (mut read, write) = channel.split();
-        async fn expect_reply(
-            read: &mut russh::ChannelReadHalf,
-            what: &'static str,
-        ) -> Result<(), SshError> {
-            loop {
-                match read.wait().await {
-                    Some(ChannelMsg::Success) => return Ok(()),
-                    Some(ChannelMsg::Failure) => return Err(SshError::Refused(what)),
-                    Some(ChannelMsg::WindowAdjusted { .. }) => continue,
-                    Some(_) => continue,
-                    None => return Err(SshError::Refused(what)),
-                }
-            }
-        }
+        let mut startup = Startup::default();
         if cfg.agent_forward {
             write.agent_forward(true).await?;
-            if let Err(e) = expect_reply(&mut read, "agent forwarding").await {
-                log::warn!("{e}");
+            match startup.expect_reply(&mut read, "agent forwarding").await {
+                // An explicit refusal is nonfatal. A closed channel or failed
+                // startup buffer is not: no usable session can be published.
+                Err(SshError::Refused(what)) => log::warn!("server refused {what}"),
+                result => result?,
             }
         }
         for (k, v) in &cfg.env {
@@ -519,26 +560,23 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
             write
                 .request_pty(true, &cfg.term, cfg.cols as u32, cfg.rows as u32, 0, 0, &[])
                 .await?;
-            expect_reply(&mut read, "pty").await?;
+            startup.expect_reply(&mut read, "pty").await?;
         }
         match &cfg.command {
             Some(cmd) => write.exec(true, cmd.as_bytes()).await?,
             None => write.request_shell(true).await?,
         }
-        expect_reply(
-            &mut read,
-            if cfg.command.is_some() {
-                "exec"
-            } else {
-                "shell"
-            },
-        )
-        .await?;
+        let request = if cfg.command.is_some() { "exec" } else { "shell" };
+        startup.expect_reply(&mut read, request).await?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
         let (out_tx, out_rx) = std_mpsc::channel::<Vec<u8>>();
-        let shared = Arc::new(Shared::default());
-        *shared.negotiated.lock().unwrap() = negotiated;
+        let shared = Arc::new(Shared {
+            state: Mutex::new(startup.state),
+            negotiated: Mutex::new(negotiated),
+            bytes_in: AtomicU64::new(startup.output.len() as u64),
+            ..Default::default()
+        });
         let task_shared = shared.clone();
         let task_forwards = forwards.clone();
         tokio::spawn(async move {
@@ -587,7 +625,7 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
         Ok(SshSession {
             reader: Some(SshReader {
                 rx: out_rx,
-                buf: vec![],
+                buf: startup.output,
                 pos: 0,
             }),
             writer: SshWriter { tx: cmd_tx.clone() },
@@ -601,5 +639,24 @@ async fn connect_inner(cfg: SshConfig) -> Result<SshSession, SshError> {
             forwards: forwards.list(),
             forward_errors,
         })
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_output_limit_applies_across_chunks_and_never_silently_truncates() {
+        let mut startup = Startup::default();
+        startup.push_output(&vec![42; STARTUP_OUTPUT_LIMIT - 2]).unwrap();
+        startup.push_output(b"ok").unwrap();
+        startup.push_output(b"").unwrap();
+        assert!(matches!(
+            startup.push_output(b"x"),
+            Err(SshError::Protocol(russh::Error::IO(e))) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(startup.output.len(), STARTUP_OUTPUT_LIMIT);
+        assert!(startup.output.ends_with(b"ok"));
     }
 }
