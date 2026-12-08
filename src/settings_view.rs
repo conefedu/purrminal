@@ -394,7 +394,7 @@ impl SettingsView {
             search: self.hk_search.text().to_string(),
             listed: self.hotkey_rows(&km, &conflicted).len(),
             strokes: self.recording.as_ref().map_or(0, |r| r.strokes.len()),
-            restore_session: self.config.appearance.restore_session,
+            restore_session: crate::session_restore::configured(&self.config),
             smooth_scroll: self.config.appearance.smooth_scroll,
             quake_hotkey: self.quake_hotkey(),
             rec_error: self.rec_error.is_some(),
@@ -1932,8 +1932,8 @@ impl SettingsView {
                 .child(self.tr("Global hotkeys work on X11. On Wayland, use the palette command instead.")))
             .child(self.choice_row(
                 ("Restore session", "Reopen the last tabs, splits, folders and window positions"),
-                "restore-session", a.restore_session, &[(true, "On"), (false, "Off")], cx,
-                |c, v| c.appearance.restore_session = v,
+                "restore-session", crate::session_restore::configured(&self.config), &[(true, "On"), (false, "Off")], cx,
+                crate::session_restore::set_configured,
             ))
             .child(div().px_4().pb_2().text_xs().text_color(rgb(DIM()))
                 .child(self.tr("Only local shells come back, with their folders; no secrets are saved.")))

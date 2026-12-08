@@ -11,6 +11,22 @@ pub const VERSION: u32 = 1;
 pub const ENV_PATH: &str = "PURRMINAL_SESSION";
 pub const ENV_DISABLE: &str = "PURRMINAL_NO_RESTORE";
 
+/// A native or imported opt-out disables automatic checkpoint reads and writes.
+/// This is the preference shown in Settings, independent of the one-run env override.
+pub fn configured(config: &purrminal_config::Config) -> bool {
+    config.appearance.restore_session && config.terminal.recover_tabs
+}
+
+#[cfg(feature = "settings-ui")]
+pub fn set_configured(config: &mut purrminal_config::Config, on: bool) {
+    config.appearance.restore_session = on;
+    if on {
+        // An explicit On also clears an imported Tabby opt-out. Ordinary
+        // edits (and switching Off) need not rewrite the imported field.
+        config.terminal.recover_tabs = true;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionFile {
     pub version: u32,
@@ -208,6 +224,16 @@ pub enum CheckpointRead {
     Rejected,
 }
 
+pub fn inspect_for_launch(
+    config: &purrminal_config::Config,
+    find_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<CheckpointRead> {
+    if !configured(config) {
+        return None;
+    }
+    Some(inspect(&find_path()?))
+}
+
 pub fn inspect(path: &Path) -> CheckpointRead {
     use std::io::ErrorKind::NotFound;
     // A session must be a regular file. Do not try reading a pipe or device,
@@ -248,6 +274,45 @@ pub fn enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_respects_native_and_tabby_recovery_opt_outs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.toml");
+        let expected = sample();
+        save(&path, &expected).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        for recover in [false, true] {
+            let mut imported = purrminal_config::import::import_tabby_yaml(
+                &format!("recoverTabs: {recover}\n"),
+            ).unwrap().config;
+            for restore in [false, true] {
+                imported.appearance.restore_session = restore;
+                let result = inspect_for_launch(&imported, || {
+                    assert!(recover && restore, "an opted-out launch must not access the checkpoint");
+                    Some(path.clone())
+                });
+                assert_eq!(result, (recover && restore).then(|| CheckpointRead::Compatible(expected.clone())));
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
+    #[cfg(feature = "settings-ui")]
+    #[test]
+    fn settings_can_reenable_an_imported_opt_out_and_persist_the_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = purrminal_config::import::import_tabby_yaml("recoverTabs: false\n").unwrap().config;
+        assert!(!configured(&config));
+        for want in [true, false, true] {
+            set_configured(&mut config, want);
+            config.save(&path).unwrap();
+            config = purrminal_config::Config::load(&path).unwrap();
+            assert_eq!(configured(&config), want);
+            assert_eq!(config.appearance.restore_session, want);
+        }
+    }
 
     #[test]
     fn inspection_distinguishes_absent_compatible_and_rejected() {

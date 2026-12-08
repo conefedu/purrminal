@@ -365,30 +365,33 @@ pub fn schedule_save(cx: &mut App) {
 pub fn save_now(cx: &mut App) {
     let hub = cx.default_global::<Hub>();
     hub.save_pending = false;
-    if hub.checkpoint_isolated {
+    if hub.checkpoint_isolated || !sr::enabled() {
         return;
     }
     let Some(path) = sr::default_path() else { return };
     let mut file = SessionFile { version: sr::VERSION, windows: Vec::new() };
-    let mut enabled = sr::enabled();
     let mut named_only = false;
     for (h, flavor) in live(cx) {
         if flavor != Flavor::Normal {
             continue;
         }
-        if let Ok((on, state, only_named)) = h.update(cx, |ws, window, cx| {
+        if let Ok(snapshot) = h.update(cx, |ws, window, cx| {
+            if !sr::configured(&ws.config) {
+                return None;
+            }
             let mut state = ws.snapshot(cx);
             if let Some(s) = state.as_mut() {
                 s.geometry = Some(geometry_of(window));
             }
-            (ws.config.appearance.restore_session, state, ws.has_named_only())
+            Some((state, ws.has_named_only()))
         }) {
-            enabled &= on;
+            // An opted-out normal window vetoes the whole shared checkpoint.
+            let Some((state, only_named)) = snapshot else { return };
             file.windows.extend(state);
             named_only |= only_named;
         }
     }
-    if !enabled || (file.windows.is_empty() && !named_only) || !checkpoint_writable(cx, &path) {
+    if (file.windows.is_empty() && !named_only) || !checkpoint_writable(cx, &path) {
         return;
     }
     write_checkpoint(&path, &file);
@@ -407,7 +410,7 @@ fn save_last_normal_before_close(window: &Window, cx: &mut App) {
     }
     let Some(workspace) = window.root::<Workspace>().flatten() else { return };
     let ws = workspace.read(cx);
-    if ws.ix.restoring || !ws.config.appearance.restore_session {
+    if ws.ix.restoring || !sr::configured(&ws.config) {
         return;
     }
 
@@ -451,10 +454,10 @@ pub fn start_periodic_save(cx: &mut App) {
 
 /// Inspect the default launch's layout before attempting to restore it.
 pub fn inspect_checkpoint(config: &Config) -> Option<sr::CheckpointRead> {
-    if !config.appearance.restore_session || !sr::enabled() {
+    if !sr::enabled() {
         return None;
     }
-    Some(sr::inspect(&sr::default_path()?))
+    sr::inspect_for_launch(config, sr::default_path)
 }
 
 pub fn set_checkpoint_policy(cx: &mut App, isolated: bool, rejected: bool) {
@@ -613,7 +616,7 @@ impl Workspace {
     /// The last tab closed: close this window (the app quits with the last one).
     pub(super) fn close_empty_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut save_remaining = false;
-        if self.flavor == Flavor::Normal && self.config.appearance.restore_session && sr::enabled() {
+        if self.flavor == Flavor::Normal && sr::configured(&self.config) && sr::enabled() {
             // Only normal workspaces are checkpointed. A visible dropdown
             // must not bring an explicitly closed normal layout back.
             let closing = window.window_handle().window_id();
@@ -635,7 +638,7 @@ impl Workspace {
     }
 
     pub(super) fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
-        if self.ix.restoring || self.flavor != Flavor::Normal {
+        if self.ix.restoring || self.flavor != Flavor::Normal || !sr::configured(&self.config) {
             return;
         }
         schedule_save(cx);

@@ -28,6 +28,17 @@ configuration or Recent history.
 使用 `--profile` 或 `--exec` 启动时，不读入、不覆盖、不清除已有会话布局。
 退出后不带这两个参数启动，即可恢复原布局。此规则只隔离布局，不隔离配置或最近使用记录。
 
+Turning off **Settings → Windows & session → Restore session**, or importing
+Tabby's `recoverTabs: false`, starts the app fresh without replacing or deleting
+the previous checkpoint. Either `appearance.restore_session = false` or
+`terminal.recover_tabs = false` disables recovery. Choose **On** and **Save
+changes** to enable it for future launches; this does not reopen old tabs in a
+running window.
+
+关闭**设置 → 窗口与会话 → 恢复会话**，或导入 Tabby 的 `recoverTabs: false` 后，
+启动时会打开新标签页，不会覆盖或删除原有会话存档。选择**开启**并保存更改，
+即可为后续启动重新启用恢复；当前窗口不会立即打开旧标签页。
+
 Settings will not overwrite a config that changed since startup or the last
 successful Save. Restart Purrminal to load the new file. This also covers an
 editor creating the file during first run. Tabby writers share a sibling lock

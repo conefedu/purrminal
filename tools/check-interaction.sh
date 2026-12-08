@@ -25,6 +25,7 @@ export XDG_DATA_HOME="$tmp/data" XDG_RUNTIME_DIR="$tmp/runtime"
 WIDTH=1200
 export PURRMINAL_CONFIG="$tmp/config.toml" PURRMINAL_SIZE=${WIDTH}x720 PS1='$ '
 export PURRMINAL_UI_PROBE="$tmp/probe.toml" PURRMINAL_NO_RESTORE=1
+export PURRMINAL_SESSION="$tmp/state/purrminal/session.toml" PURRMINAL_RECENT="$tmp/recent.tsv"
 export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
 unset WAYLAND_DISPLAY PURRMINAL_VAULT PURRMINAL_VAULT_PASSPHRASE
 cat > "$PURRMINAL_CONFIG" <<'TOML'
@@ -270,6 +271,42 @@ launch
 expect "relaunch restores the window size" 'abs(p["window_bounds"][2] - 900) <= 2 and abs(p["window_bounds"][3] - 500) <= 2'
 expect "relaunch restores the window position" 'abs(p["window_bounds"][0] - 120) <= 2 and abs(p["window_bounds"][1] - 80) <= 2'
 import -window root "$art/restored-geometry.png" 2>/dev/null || true
+
+# The imported Tabby opt-out must also prevent replacing or intentionally
+# deleting the prior checkpoint. Never use state overrides from the caller.
+kill "$app_pid" 2>/dev/null; wait "$app_pid" 2>/dev/null || true; app_pid=""
+rm -f "$tmp/probe.toml"
+mkdir -p "$tmp/state/purrminal"
+cat > "$PURRMINAL_SESSION" <<'TOML'
+version = 1
+[[windows]]
+[[windows.tabs]]
+name = "Saved first"
+layout = { kind = "leaf", profile = "local:demo" }
+[[windows.tabs]]
+name = "Saved second"
+layout = { kind = "leaf", profile = "local:demo" }
+TOML
+cp "$PURRMINAL_SESSION" "$tmp/session.before"
+printf '\n[terminal]\nrecover_tabs = false\n' >> "$PURRMINAL_CONFIG"
+launch
+expect "an opted-out launch opens a fresh single tab" 'not p["restore_session"] and len(p["tabs"]) == 1 and p["tabs"][0]["title"] not in ["Saved first", "Saved second"]'
+key ctrl+shift+t
+expect "fresh window can open another tab" 'len(p["tabs"]) == 2'
+sleep 1   # let a wrongly scheduled 400 ms save reach disk
+if cmp -s "$tmp/session.before" "$PURRMINAL_SESSION"; then ok "fresh tabs leave the opted-out checkpoint intact"
+else bad "opted-out checkpoint replaced"; fi
+key ctrl+shift+w
+expect "one fresh tab remains" 'len(p["tabs"]) == 1'
+key ctrl+shift+w
+for _ in {1..50}; do
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep .1
+done
+if kill -0 "$app_pid" 2>/dev/null; then bad "closing the final tab did not exit"
+else wait "$app_pid" || true; app_pid=""; ok "closing the final tab exits"; fi
+if cmp -s "$tmp/session.before" "$PURRMINAL_SESSION"; then ok "closing the last tab preserves an opted-out checkpoint"
+else bad "closing the last tab changed or removed the opted-out checkpoint"; fi
 
 echo "# $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

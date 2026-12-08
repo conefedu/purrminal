@@ -64,7 +64,7 @@ impl Workspace {
             hotkey_search,
             hotkey_listed,
             hotkey_strokes,
-            restore_session: self.config.appearance.restore_session,
+            restore_session: crate::session_restore::configured(&self.config),
             smooth_scroll: self.config.appearance.smooth_scroll,
             quake_hotkey: self.config.appearance.quake_hotkey.clone().unwrap_or_default(),
             hotkey_refused,
