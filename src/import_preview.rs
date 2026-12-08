@@ -5,7 +5,7 @@ use std::{
 };
 
 use purrminal_config::{ConfigError, Severity, import::{
-    SerialImportReview, SplitLayoutReason, SplitLayoutReview, import_tabby_yaml,
+    SerialImportReview, SplitLayoutReason, SplitLayoutReview, TabbySourceError, import_tabby_yaml,
 }};
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -98,6 +98,7 @@ pub(crate) enum ReadError {
     TooLarge,
     NotUtf8,
     ExpectedMapping,
+    TabbySource(TabbySourceError),
     DuplicateId { first: usize, second: usize },
     InvalidYaml,
 }
@@ -120,6 +121,7 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
     let text = std::str::from_utf8(&data).map_err(|_| ReadError::NotUtf8)?;
     let report = import_tabby_yaml(text).map_err(|error| match error {
         ConfigError::TabbyYamlMustBeMapping => ReadError::ExpectedMapping,
+        ConfigError::TabbySource(reason) => ReadError::TabbySource(reason),
         ConfigError::DuplicateImportedProfileId { first, second, .. } => ReadError::DuplicateId { first, second },
         _ => ReadError::InvalidYaml,
     })?;
@@ -400,7 +402,7 @@ profiles:
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("PRIVATE_FILE.yaml");
-        let cases: [(&Path, Option<&[u8]>, ReadError, &str, &str); 6] = [
+        let cases: [(&Path, Option<&[u8]>, ReadError, &str, &str); 9] = [
             (&path, None, ReadError::Unreadable,
                 "Could not read the selected file.", "无法读取所选文件。"),
             (dir.path(), None, ReadError::NotRegularFile,
@@ -412,6 +414,15 @@ profiles:
                 "Tabby YAML 的顶层应为键值结构，不能是列表或单个值。"),
             (&path, Some(b"PRIVATE_CONTENT: ["), ReadError::InvalidYaml,
                 "Could not parse the selected file as Tabby YAML.", "无法将所选文件解析为 Tabby YAML。"),
+            (&path, Some(b"encrypted: true\nvault: PRIVATE_CONTENT"), ReadError::TabbySource(TabbySourceError::Encrypted),
+                "This configuration is encrypted. Select a separate unencrypted copy with only the settings you want to import.",
+                "这份配置已加密。请选择单独的未加密副本，只保留你要导入的设置。"),
+            (&path, Some(b"encrypted: PRIVATE_CONTENT"), ReadError::TabbySource(TabbySourceError::InvalidEncryptionFlag),
+                "The top-level encrypted flag must be true, false, or null.",
+                "顶层 encrypted 字段必须为 true、false 或 null。"),
+            (&path, Some(b"<<: {encrypted: true, vault: PRIVATE_CONTENT}"), ReadError::TabbySource(TabbySourceError::RootMerge),
+                "Expand top-level YAML merge keys in a separate copy, then select it.",
+                "请在单独的副本中展开顶层 YAML 合并键，再选择该副本。"),
             (&path, Some(b"profiles: [{id: local:unique, type: local}, {id: PRIVATE_ID, type: local}, {id: skipped, type: unsupported}, {id: PRIVATE_ID, type: local}]"),
                 ReadError::DuplicateId { first: 2, second: 4 },
                 "Duplicate profile ID in source rows 2 and 4.", "源文件中第 2 项和第 4 项配置的 ID 重复。"),

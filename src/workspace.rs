@@ -1518,6 +1518,22 @@ impl Workspace {
         }
         let m = ev.keystroke.modifiers;
         let key = normalize_key(&ev.keystroke.key);
+        #[cfg(feature = "settings-ui")]
+        if let Some(view) = self.settings.as_ref().filter(|v| v.read(cx).finding_section()).cloned() {
+            // A modal text field owns its shortcuts before Home/gallery or
+            // other workspace commands can dismiss it. Keep the opening key's
+            // physical hold from also typing into the newly focused field.
+            if self.overlay_transition_keys.contains(&key) {
+                cx.stop_propagation();
+                return;
+            }
+            self.matcher.reset();
+            view.update(cx, |settings, cx| settings.on_finder_key(ev, &key, window, cx));
+            if !ev.is_held && matches!(key.as_str(), "escape" | "enter") && !view.read(cx).finding_section() {
+                self.overlay_transition_keys.insert(key);
+            }
+            return;
+        }
         if self.on_design_key(&key, m, ev.is_held, window, cx) {
             cx.stop_propagation();
             return;
@@ -1799,6 +1815,18 @@ impl Workspace {
             return;
         }
         let matched = self.matcher.push(stroke);
+        // A user-bound overlay action or a pending custom chord has priority.
+        #[cfg(feature = "settings-ui")]
+        if (m.control || m.platform) && !m.alt && !m.shift && key == "f"
+            && !matches!(&matched, MatchResult::Pending)
+            && !matches!(&matched, MatchResult::Action(id) if Action::from_id(id).is_some_and(allowed_in_settings))
+            && let Some(view) = self.settings.as_ref().filter(|v| v.read(cx).can_find_section()).cloned()
+        {
+            if !ev.is_held { view.update(cx, |s, cx| s.open_finder(window, cx)); }
+            self.overlay_transition_keys.insert(key);
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(feature = "settings-ui")]
         if let Some(view) = self.settings.as_ref().cloned()
             && !m.control && !m.alt && !m.platform

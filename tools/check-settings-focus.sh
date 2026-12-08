@@ -151,6 +151,34 @@ if [[ "$test_holds" == 1 ]]; then
     echo 'PASS holding a remapped Settings shortcut does not repeatedly toggle'
 fi
 
+# Optional real-window gate for the bilingual, non-editing section finder.
+if [[ "${PURRMINAL_SETTINGS_TEST_FINDER:-0}" == 1 ]]; then
+    stop
+    start finder
+    key ctrl+comma
+    key ctrl+f
+    capture finder-open; contains finder-open "Find settings section"
+    xdotool type --clearmodifiers 'doesnotexist'
+    key Return
+    capture finder-empty; contains finder-empty "No matching settings sections"
+    key ctrl+a
+    xdotool type --clearmodifiers 'restore tabs'
+    key Return
+    capture finder-result; contains finder-result "Restore session"
+    key ctrl+f
+    xdotool type --clearmodifiers 'font'
+    key Escape
+    capture finder-cancel; contains finder-cancel "Restore session"
+    unchanged; empty_input
+    key Escape
+    off finder-closed
+    xdotool type --clearmodifiers 'after_finder'
+    sleep .35
+    grep -Fxq after_finder "$FOCUS_LOG"
+    unchanged
+    echo 'PASS Settings finder, empty Enter, selected section, cancel, unchanged config and PTY focus'
+fi
+
 # Optional real-window gate. The display must expose at least one public font.
 if [[ "${PURRMINAL_SETTINGS_TEST_FONTS:-0}" == 1 ]]; then
     stop

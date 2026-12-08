@@ -56,6 +56,7 @@ impl Locale {
 
     #[cfg(feature = "settings-ui")]
     pub(crate) fn yaml_preview_error(self, error: ReadError) -> String {
+        use purrminal_config::import::TabbySourceError;
         let message = match error {
             ReadError::Unreadable => "Could not read the selected file.",
             ReadError::NotRegularFile => "Select a regular YAML file.",
@@ -63,6 +64,11 @@ impl Locale {
             ReadError::NotUtf8 => "The selected file is not UTF-8.",
             ReadError::ExpectedMapping => "Expected a Tabby YAML configuration, not a list or value.",
             ReadError::InvalidYaml => "Could not parse the selected file as Tabby YAML.",
+            ReadError::TabbySource(source) => match source {
+                TabbySourceError::Encrypted => "This configuration is encrypted. Select a separate unencrypted copy with only the settings you want to import.",
+                TabbySourceError::InvalidEncryptionFlag => "The top-level encrypted flag must be true, false, or null.",
+                TabbySourceError::RootMerge => "Expand top-level YAML merge keys in a separate copy, then select it.",
+            },
             ReadError::DuplicateId { first, second } => {
                 return match self {
                     Self::English => format!("Duplicate profile ID in source rows {first} and {second}."),
@@ -128,6 +134,11 @@ impl Locale {
             "Next interface theme" => "切换界面主题",
             "Interface language" => "界面语言",
             "Applies immediately. Save changes to keep this language after restart." => "立即生效。保存更改后，下次启动仍使用此语言。",
+            "Find section" => "查找分区",
+            "Find settings section" => "查找设置分区",
+            "No matching settings sections" => "没有匹配的设置分区",
+            "e.g. font, restore, paste" => "例如：字体、恢复、粘贴",
+            "↑/↓ select a section · Enter opens · Esc returns" => "↑/↓ 选择分区 · Enter 打开 · Esc 返回",
             "Settings" => "设置",
             "Appearance" => "外观",
             "Terminal" => "终端",
@@ -334,6 +345,9 @@ impl Locale {
             "The selected file is not UTF-8." => "所选文件不是 UTF-8 编码。",
             "Expected a Tabby YAML configuration, not a list or value." => "Tabby YAML 的顶层应为键值结构，不能是列表或单个值。",
             "Could not parse the selected file as Tabby YAML." => "无法将所选文件解析为 Tabby YAML。",
+            "This configuration is encrypted. Select a separate unencrypted copy with only the settings you want to import." => "这份配置已加密。请选择单独的未加密副本，只保留你要导入的设置。",
+            "The top-level encrypted flag must be true, false, or null." => "顶层 encrypted 字段必须为 true、false 或 null。",
+            "Expand top-level YAML merge keys in a separate copy, then select it." => "请在单独的副本中展开顶层 YAML 合并键，再选择该副本。",
             "Clear" => "清除",
             "Preview Tabby YAML" => "预览 Tabby YAML",
             "Choose or drop a YAML file. Preview only: no settings change and no connection opens." => "选择或拖入 YAML 文件。仅预览，不修改设置，也不发起连接。",

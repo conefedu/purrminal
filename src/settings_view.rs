@@ -14,6 +14,7 @@
 //! live settings and from the config file.
 
 mod font_picker;
+mod finder;
 
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
 use crate::i18n::Locale;
@@ -91,6 +92,7 @@ enum SettingsControl {
     Section(usize),
     Language(usize),
     HotkeysSearch,
+    Finder,
     Font,
     Save,
 }
@@ -99,16 +101,17 @@ const LANGUAGES: [(Locale, &str); 2] = [
     (Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文"),
 ];
 
-fn settings_controls(section: Section, can_save: bool) -> impl DoubleEndedIterator<Item = SettingsControl> {
+fn settings_controls(section: Section, can_save: bool, can_find: bool) -> impl DoubleEndedIterator<Item = SettingsControl> {
     (0..Section::ALL.len()).map(SettingsControl::Section)
         .chain((0..if section == Section::Language { LANGUAGES.len() } else { 0 })
             .map(SettingsControl::Language))
         .chain((section == Section::Hotkeys).then_some(SettingsControl::HotkeysSearch))
         .chain((section == Section::Appearance).then_some(SettingsControl::Font))
         .chain(can_save.then_some(SettingsControl::Save))
+        .chain(can_find.then_some(SettingsControl::Finder))
 }
 
-fn step_settings_focus(section: Section, can_save: bool, focused: Option<SettingsControl>, back: bool) -> SettingsControl {
+fn step_settings_focus(section: Section, can_save: bool, can_find: bool, focused: Option<SettingsControl>, back: bool) -> SettingsControl {
     fn step(mut ordered: impl Iterator<Item = SettingsControl>, focused: Option<SettingsControl>) -> SettingsControl {
         let first = ordered.next().expect("settings has section controls");
         match focused {
@@ -117,7 +120,7 @@ fn step_settings_focus(section: Section, can_save: bool, focused: Option<Setting
             None => first,
         }
     }
-    let ordered = settings_controls(section, can_save);
+    let ordered = settings_controls(section, can_save, can_find);
     if back { step(ordered.rev(), focused) } else { step(ordered, focused) }
 }
 
@@ -190,6 +193,10 @@ pub struct SettingsView {
     font_cancel_focus: FocusHandle,
     font_catalog: OnceCell<font_picker::Catalog>,
     font_picker: Option<font_picker::Picker>,
+    finder: Option<finder::Finder>,
+    finder_input: FocusHandle,
+    finder_button: FocusHandle,
+    finder_scroll: ScrollHandle,
     scheme_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
     preview: Option<ImportPreview>,
@@ -354,6 +361,10 @@ impl SettingsView {
             font_cancel_focus: cx.focus_handle(),
             font_catalog: OnceCell::new(),
             font_picker: None,
+            finder: None,
+            finder_input: cx.focus_handle(),
+            finder_button: cx.focus_handle(),
+            finder_scroll: ScrollHandle::new(),
             scheme_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             preview: None,
@@ -525,6 +536,39 @@ impl SettingsView {
         cx.notify();
     }
 
+    // Shared caret/marked-run anchor for both native text inputs.
+    fn search_content(&self, entry: &crate::line_edit::Entry, focus: &FocusHandle,
+        placeholder: &'static str, compact: bool, window: &Window, cx: &Context<Self>,
+    ) -> Div {
+        let c = crate::design::tk().c;
+        let placeholder = self.tr(placeholder);
+        if focus.is_focused(window) {
+            let ime_focus = focus.clone();
+            let ime_entity = cx.entity().downgrade();
+            // Share the laid-out caret or marked-run boundary. A frame-relative
+            // offset cannot follow the insertion point or localized label.
+            let anchor = canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
+                if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
+                    bounds.size.width = px(1.);
+                    window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
+                }
+            }).absolute().top_0().left_0().size_full().into_any_element();
+            let run = entry_run_at(entry, ACCENT(), c.accent_wash, 15., Some(anchor));
+            if entry.text().is_empty() && !entry.composition.active() {
+                div().flex().items_center().child(run)
+                    .child(div().ml_2().text_color(rgb(c.text_faint))
+                        .when(compact, |placeholder| placeholder.min_w_0().truncate()).child(placeholder))
+            } else {
+                run
+            }
+        } else if entry.text().is_empty() && !entry.composition.active() {
+            div().text_color(rgb(c.text_faint))
+                .when(compact, |placeholder| placeholder.truncate()).child(placeholder)
+        } else {
+            div().truncate().child(entry.text().to_owned())
+        }
+    }
+
     // ── keybinding search box ──
 
     pub fn search_has_focus(&self, window: &Window) -> bool {
@@ -621,13 +665,14 @@ impl SettingsView {
             SettingsControl::Section(index) => &self.nav_focus[index],
             SettingsControl::Language(index) => &self.language_focus[index],
             SettingsControl::HotkeysSearch => &self.search_focus,
+            SettingsControl::Finder => &self.finder_button,
             SettingsControl::Font => &self.font_focus,
             SettingsControl::Save => &self.save_focus,
         }
     }
 
     fn focused_control(&self, window: &Window) -> Option<SettingsControl> {
-        settings_controls(self.section, self.can_save())
+        settings_controls(self.section, self.can_save(), self.can_find_section())
             .find(|control| self.control_focus(*control).is_focused(window))
     }
 
@@ -637,7 +682,7 @@ impl SettingsView {
         let focused = self.focused_control(window);
         if key == "tab" {
             if !held {
-                let next = step_settings_focus(self.section, self.can_save(), focused, shift);
+                let next = step_settings_focus(self.section, self.can_save(), self.can_find_section(), focused, shift);
                 window.focus(self.control_focus(next));
                 self.reveal_control = true;
                 cx.notify();
@@ -661,6 +706,7 @@ impl SettingsView {
     fn activate_control(&mut self, control: SettingsControl, window: &mut Window, cx: &mut Context<Self>) {
         match control {
             SettingsControl::Section(index) => self.set_section(Section::ALL[index], cx),
+            SettingsControl::Finder => self.open_finder(window, cx),
             SettingsControl::Language(index) if self.section == Section::Language => {
                 let (locale, _) = LANGUAGES[index];
                 if locale != Locale::for_config(&self.config) {
@@ -1685,35 +1731,9 @@ impl SettingsView {
         } else {
             dc::badge(format!("{} {}", conflicted.len(), self.tr("in conflict")), Tone::Warning)
         };
-        // Search box: a design input frame over a line-edit entry (IME aware).
         let searching = self.search_focus.is_focused(window);
-        let entry = &self.hk_search;
-        let placeholder = self.tr("name, id or keys, e.g. ctrl+shift+t");
-        let content = if searching {
-            let ime_focus = self.search_focus.clone();
-            let ime_entity = cx.entity().downgrade();
-            // Share the laid-out caret or marked-run boundary. A frame-relative
-            // offset cannot follow the insertion point or localized label.
-            let anchor = canvas(|_, _, _| (), move |mut bounds, _, window, cx| {
-                if ime_focus.is_focused(window) && let Some(entity) = ime_entity.upgrade() {
-                    bounds.size.width = px(1.);
-                    window.handle_input(&ime_focus, ElementInputHandler::new(bounds, entity), cx);
-                }
-            }).absolute().top_0().left_0().size_full().into_any_element();
-            let run = entry_run_at(entry, ACCENT(), c.accent_wash, 15., Some(anchor));
-            if entry.text().is_empty() && !entry.composition.active() {
-                div().flex().items_center().child(run)
-                    .child(div().ml_2().text_color(rgb(c.text_faint))
-                        .when(compact, |placeholder| placeholder.min_w_0().truncate()).child(placeholder))
-            } else {
-                run
-            }
-        } else if entry.text().is_empty() && !entry.composition.active() {
-            div().text_color(rgb(c.text_faint))
-                .when(compact, |placeholder| placeholder.truncate()).child(placeholder)
-        } else {
-            div().truncate().child(entry.text().to_owned())
-        };
+        let content = self.search_content(&self.hk_search, &self.search_focus,
+            "name, id or keys, e.g. ctrl+shift+t", compact, window, cx);
         let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false)
             .track_focus(&self.search_focus)
             .cursor_text()
@@ -2021,13 +2041,16 @@ impl SettingsView {
 /// Which text field the platform input method is typing into.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImeTarget {
+    Finder,
     Draft,
     Search,
 }
 
 impl SettingsView {
     fn ime_target(&self, window: &Window) -> Option<ImeTarget> {
-        if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)) {
+        if self.finding_section() && self.finder_input.is_focused(window) {
+            Some(ImeTarget::Finder)
+        } else if self.local_draft.as_ref().is_some_and(|d| self.entry_focus(d.active).is_focused(window)) {
             Some(ImeTarget::Draft)
         } else if self.search_has_focus(window) {
             Some(ImeTarget::Search)
@@ -2040,6 +2063,7 @@ impl SettingsView {
         match self.ime_target(window)? {
             ImeTarget::Draft => self.local_draft.as_ref().map(|d| d.entry()),
             ImeTarget::Search => Some(&self.hk_search),
+            ImeTarget::Finder => self.finder.as_ref().map(|f| &f.entry),
         }
     }
 
@@ -2047,6 +2071,7 @@ impl SettingsView {
         match self.ime_target(window)? {
             ImeTarget::Draft => self.local_draft.as_mut().map(|d| d.entry_mut()),
             ImeTarget::Search => Some(&mut self.hk_search),
+            ImeTarget::Finder => self.finder.as_mut().map(|f| &mut f.entry),
         }
     }
 }
@@ -2085,6 +2110,10 @@ impl EntityInputHandler for SettingsView {
         if let Some(entry) = self.ime_entry_mut(window) {
             entry.commit(range, text);
             match target {
+                Some(ImeTarget::Finder) => {
+                    if let Some(f) = self.finder.as_mut() { f.changed(); }
+                    self.finder_scroll.scroll_to_item(0);
+                }
                 Some(ImeTarget::Draft) => {
                     self.reveal_local = true;
                     if let Some(draft) = &mut self.local_draft {
@@ -2107,7 +2136,7 @@ impl EntityInputHandler for SettingsView {
             match self.ime_target(window) {
                 Some(ImeTarget::Draft) => self.reveal_local = true,
                 Some(ImeTarget::Search) => self.reveal_compact_find(window),
-                None => {}
+                Some(ImeTarget::Finder) | None => {}
             }
             cx.notify();
         }
@@ -2126,6 +2155,7 @@ impl EntityInputHandler for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.choosing_font() { return self.font_picker_view(window, cx); }
+        if self.finding_section() { return self.finder_view(window, cx); }
         let problem_count = self.issues().len();
         let viewport_width = window.viewport_size().width;
         let hotkeys_compact = self.section.compact_hotkeys(viewport_width);
@@ -2209,6 +2239,7 @@ impl Render for SettingsView {
             Some(SettingsControl::Section(index)) => self.nav_scroll.scroll_to_item(1 + index),
             Some(SettingsControl::Save) => self.nav_scroll.scroll_to_item(save_row),
             Some(SettingsControl::Font) => self.appearance_scroll.scroll_to_item(1),
+            Some(SettingsControl::Finder) => {} // in the fixed page heading
             // Both choices live below the hint and can wrap onto two rows.
             // Reveal that shelf, not the whole card (which can be taller
             // than the viewport and alternate between top and bottom).
@@ -2254,7 +2285,10 @@ impl Render for SettingsView {
                     .when(hotkeys_compact || profiles_compact || (self.section == Section::Language && viewport_width < px(400.)),
                         |body| body.px(px(8.)))
                     .gap_3()
-                    .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
+                    .child(div().flex().flex_wrap().items_center().justify_between().gap_1()
+                        .child(div().text_xl().text_color(rgb(TEXT())).child(self.tr(self.section.label())))
+                        .when(self.can_find_section(), |d| d.child(self.control_button(SettingsControl::Finder,
+                            "find-settings-section", "Find section", false, window, cx))))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(body)),
             )
     }
@@ -2292,16 +2326,24 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn finder_stop_disappears_while_an_editor_owns_input() {
+        use SettingsControl::{Finder, Font, Section as Nav};
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Font), false), Finder);
+        assert_eq!(step_settings_focus(Section::Appearance, false, false, Some(Font), false), Nav(0));
+    }
+
     #[test]
     fn language_focus_order_and_wrap_are_reversible() {
-        use SettingsControl::{Language, Save, Section as Nav};
-        let order = [Nav(0), Nav(1), Nav(2), Nav(3), Nav(4), Nav(5), Nav(6), Nav(7), Language(0), Language(1), Save];
-        let step = |current, back| step_settings_focus(Section::Language, true, current, back);
+        use SettingsControl::{Finder, Language, Save, Section as Nav};
+        let order = [Nav(0), Nav(1), Nav(2), Nav(3), Nav(4), Nav(5), Nav(6), Nav(7), Language(0), Language(1), Save, Finder];
+        let step = |current, back| step_settings_focus(Section::Language, true, true, current, back);
         assert_eq!(step(None, false), order[0]);
-        assert_eq!(step(None, true), order[10]);
+        assert_eq!(step(None, true), *order.last().unwrap());
         for (index, here) in order.into_iter().enumerate() {
             assert_eq!(step(Some(here), false), order[(index + 1) % order.len()]);
-            assert_eq!(step(Some(here), true), order[(index + 10) % order.len()]);
+            assert_eq!(step(Some(here), true), order[(index + order.len()-1) % order.len()]);
         }
     }
 
@@ -2353,27 +2395,27 @@ mod tests {
     fn hotkeys_find_joins_both_tab_directions_only_on_its_page() {
         use SettingsControl::{HotkeysSearch as Find, Save, Section as Nav};
 
-        for (can_save, following) in [(true, Save), (false, Nav(0))] {
-            let step = |current, back| step_settings_focus(Section::Hotkeys, can_save, current, back);
+        for (can_save, following) in [(true, Save), (false, SettingsControl::Finder)] {
+            let step = |current, back| step_settings_focus(Section::Hotkeys, can_save, true, current, back);
             assert_eq!(step(Some(Nav(7)), false), Find);
             assert_eq!(step(Some(Find), false), following);
             assert_eq!(step(Some(following), true), Find);
             assert_eq!(step(Some(Find), true), Nav(7));
-            assert_ne!(step_settings_focus(Section::Appearance, can_save, Some(Nav(7)), false), Find);
+            assert_ne!(step_settings_focus(Section::Appearance, can_save, true, Some(Nav(7)), false), Find);
         }
     }
 
     #[test]
     fn focus_skips_hidden_options_and_unavailable_save() {
         use SettingsControl::{Language, Save, Section as Nav};
-        assert_eq!(step_settings_focus(Section::Language, false, Some(Language(1)), false), Nav(0));
-        assert_eq!(step_settings_focus(Section::Language, false, Some(Nav(0)), true), Language(1));
+        assert_eq!(step_settings_focus(Section::Language, false, true, Some(Language(1)), false), SettingsControl::Finder);
+        assert_eq!(step_settings_focus(Section::Language, false, true, Some(SettingsControl::Finder), true), Language(1));
         use SettingsControl::Font;
-        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Nav(7)), false), Font);
-        assert_eq!(step_settings_focus(Section::Appearance, true, Some(Font), false), Save);
-        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Font), false), Nav(0));
-        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Nav(0)), true), Font);
-        assert_eq!(step_settings_focus(Section::Appearance, false, Some(Language(1)), true), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, true, true, Some(Nav(7)), false), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, true, true, Some(Font), false), Save);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Font), false), SettingsControl::Finder);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(SettingsControl::Finder), true), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Language(1)), true), SettingsControl::Finder);
     }
 
     #[test]
