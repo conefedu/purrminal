@@ -37,6 +37,7 @@ pub(crate) enum Error {
     UnsupportedVersion,
     Exists,
     CatalogFull,
+    Busy,
     RecordTooLarge,
     Io,
 }
@@ -45,6 +46,7 @@ impl Error {
     pub(crate) fn save_message(self) -> &'static str {
         match self {
             Self::Exists => "A layout with this name already exists",
+            Self::Busy => "Another window is saving a split layout. Try again.",
             Self::CatalogFull => "The saved split layout catalog is full. No layout was saved.",
             Self::RecordTooLarge => "A split layout exceeds the supported file size. No layout was saved.",
             Self::Invalid | Self::UnsupportedVersion | Self::Io => "Split layout could not be saved",
@@ -283,7 +285,10 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
     }
     if !fs::symlink_metadata(&dir).map_err(|_| Error::Io)?.is_dir() { return Err(Error::Invalid); }
     let lock = open_regular(&dir.join(".lock"), true)?;
-    lock.try_lock().map_err(|_| Error::Io)?;
+    lock.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => Error::Busy,
+        std::fs::TryLockError::Error(_) => Error::Io,
+    })?;
     let (records, entries) = read_catalog(&dir)?;
     if records.iter().any(|r| name_key(&r.name).as_ref() == Ok(&key)) { return Err(Error::Exists); }
     // Some platforms publish by linking before removing the temporary name.
@@ -519,9 +524,25 @@ mod tests {
             handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
         });
         assert_eq!(items.iter().filter(|r| r.is_ok()).count(), 1);
-        assert!(items.iter().all(|r| matches!(r, Ok(()) | Err(Error::Io | Error::Exists))));
+        assert!(items.iter().all(|r| matches!(r, Ok(()) | Err(Error::Busy | Error::Exists))));
         let loaded = load(&path).unwrap();
         assert!(loaded == [a] || loaded == [b]);
+    }
+
+    #[test]
+    fn busy_writer_can_be_retried_after_lock_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let original = record("Original", tmp.path());
+        let next = record("Next", tmp.path());
+        save_new(&path, &original).unwrap();
+        let lock = open_regular(&sidecar(&path).unwrap().join(".lock"), true).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(save_new(&path, &next), Err(Error::Busy));
+        assert_eq!(load(&path).unwrap(), [original.clone()]);
+        drop(lock);
+        save_new(&path, &next).unwrap();
+        assert_eq!(load(&path).unwrap(), [next, original]);
     }
 
     #[test]
@@ -529,10 +550,11 @@ mod tests {
         let messages = [
             Error::Exists.save_message(),
             Error::CatalogFull.save_message(),
+            Error::Busy.save_message(),
             Error::RecordTooLarge.save_message(),
             Error::Io.save_message(),
         ];
-        assert_eq!(messages.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+        assert_eq!(messages.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 5);
         assert!(Error::CatalogFull.save_message().contains("catalog is full"));
         assert!(Error::RecordTooLarge.save_message().contains("file size"));
     }
