@@ -115,6 +115,9 @@ fn ambiguous_or_malformed_legacy_sources_do_not_write_partial_output() {
         ("terminal: {profiles: [{name: old, sessionOptions: {args: [PRIVATE, 7]}}]}\n", "options.args"),
         ("version: 1\nterminal: {profiles: [{name: a}]}\nssh: {connections: [{name: PRIVATE}]}\n", "ssh.connections"),
         ("version: 2\nserial: {connections: [{name: PRIVATE}]}\n", "serial.connections"),
+        ("version: 2\nserial: {connections: [{port: fixture}, PRIVATE]}\n", "serial.connections"),
+        ("version: 2\nprofiles: PRIVATE\nserial: {connections: [{port: fixture}]}\n", "profiles"),
+        ("version: 2\nserial: {connections: [{port: fixture, <<: {baudrate: PRIVATE}}]}\n", "serial.connections"),
     ] {
         fs::write(tmp.path().join("old.yaml"), yaml).unwrap();
         for dest in ["native.toml", "absent.toml", "-"] {
@@ -129,4 +132,53 @@ fn ambiguous_or_malformed_legacy_sources_do_not_write_partial_output() {
         assert_eq!(fs::read_to_string(tmp.path().join("old.yaml")).unwrap(), yaml);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
+}
+
+#[test]
+fn legacy_serial_connections_append_literal_options_after_local_or_modern_rows() {
+    use purrminal_config::{Newlines, Parity};
+    let tmp = tempfile::tempdir().unwrap();
+    for (header, existing) in [
+        ("", "terminal: {profiles: [{name: Shell, sessionOptions: {command: 'fixture command'}}]}"),
+        ("version: 1\n", "terminal: {profiles: [{name: Shell, sessionOptions: {command: 'fixture command'}}]}"),
+        ("version: 2\n", "profiles: [{type: local, name: Shell, id: 'local:fixture', options: {command: 'fixture command'}}]"),
+    ] {
+        let yaml = format!(r#"{header}{existing}
+hotkeys: {{profile: {{'serial:imported:1': [Ctrl-F9]}}}}
+serial:
+  recentConnections: [{{name: PRIVATE_IGNORED, port: PRIVATE_RECENT_PORT}}]
+  connections:
+    - {{name: One, id: 'local:default', color: '#aabbcc', group: Desk, port: 'fixture literal port', baudrate: 57600, parity: odd, rtscts: true, inputNewlines: implicit_cr, outputNewlines: strip}}
+    - {{name: Two, group: Desk, port: 'COM test', baudrate: 9600}}
+"#);
+        fs::write(tmp.path().join("old.yaml"), &yaml).unwrap();
+        let out = invoke(tmp.path(), "-");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert!(!text.contains("PRIVATE"));
+        let cfg = Config::from_toml_str(text).unwrap();
+        assert_eq!(cfg.profiles[0].id, "local:default");
+        assert_eq!(cfg.profiles[1..].iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Shell", "One", "Two"]);
+        assert!(matches!(cfg.default_profile().kind, ProfileKind::Local(_)));
+        assert!(cfg.profile("serial:imported:1").is_none());
+        let first = cfg.profile("serial:imported:1-2").unwrap();
+        let second = cfg.profile("serial:imported:2").unwrap();
+        assert_eq!(first.icon.as_deref(), Some("fas fa-microchip"));
+        assert_eq!(first.color.as_deref(), Some("#aabbcc"));
+        assert_eq!(first.group, second.group);
+        assert_eq!(cfg.groups[0].name, "Desk");
+        let ProfileKind::Serial(o) = &first.kind else { panic!() };
+        assert_eq!(o.port, "fixture literal port");
+        assert_eq!(o.baudrate, 57600);
+        assert_eq!(o.parity, Parity::Odd);
+        assert!(o.rtscts);
+        assert_eq!(o.output_newlines, Newlines::ImplicitCr);
+        assert_eq!(o.input_newlines, Newlines::Strip);
+        assert_eq!(fs::read_to_string(tmp.path().join("old.yaml")).unwrap(), yaml);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+    // v3 and newer already migrated these tables; stale history must not become profiles.
+    let src = "version: 3\nprofiles: [{type: local, id: current}]\nserial: {connections: [{port: PRIVATE_STALE}]}";
+    assert!(!import_tabby_yaml(src).unwrap().config.to_toml_string().unwrap().contains("PRIVATE_STALE"));
 }

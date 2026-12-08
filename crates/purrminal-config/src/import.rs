@@ -114,11 +114,41 @@ pub struct ImportReport {
     pub skipped_profiles: Vec<String>,
 }
 
+/// Before migration, Tabby replaces the outer document with the config
+/// inside its vault when `encrypted` is set. Outer profile-like fields are
+/// not a plaintext fallback. A separate credentials vault in an otherwise
+/// clear config, on the other hand, need not be opened to import profiles.
+/// https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/config.service.ts#L440-L529
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TabbySourceError {
+    #[error("cannot import a fully encrypted Tabby configuration; use a separate unencrypted copy containing only the settings you want to import")]
+    Encrypted,
+    #[error("the top-level Tabby encrypted flag must be a boolean or null")]
+    InvalidEncryptionFlag,
+    #[error("expand top-level YAML merge keys in a separate copy before importing")]
+    RootMerge,
+}
+
+fn require_clear_source(root: &Value) -> Result<(), TabbySourceError> {
+    // serde_yaml's Value does not expand merge keys. Ignoring a root merge
+    // can hide the encryption marker and/or the real settings. Do not
+    // traverse vault contents or try to interpret or decrypt them.
+    if root.get("<<").is_some() {
+        return Err(TabbySourceError::RootMerge);
+    }
+    match root.get("encrypted") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(TabbySourceError::Encrypted),
+        Some(_) => Err(TabbySourceError::InvalidEncryptionFlag),
+    }
+}
+
 pub fn import_tabby_yaml(text: &str) -> Result<ImportReport, ConfigError> {
     let mut root: Value = serde_yaml::from_str(text)?;
     if !root.is_mapping() {
         return Err(ConfigError::TabbyYamlMustBeMapping);
     }
+    require_clear_source(&root)?;
     let mut importer = Importer::default();
     legacy::normalize(&mut root, &mut importer)?;
     let reserved_ids = reserve_profile_ids(&root)?;
@@ -349,7 +379,7 @@ impl Importer {
             profiles: vec![],
             ..Config::default()
         };
-        if b(root, "encrypted") == Some(true) || get(root, "vault").is_some() {
+        if get(root, "vault").is_some() {
             self.warn("Tabby vault is present; stored secrets were not imported");
         }
         self.appearance(root, &mut cfg);

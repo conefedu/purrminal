@@ -39,6 +39,8 @@ pub enum LocalSplitNode {
 /// values (including private YAML fields and directories) never escape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LocalSplitImportError {
+    #[error(transparent)]
+    TabbySource(#[from] super::TabbySourceError),
     #[error("invalid Tabby YAML")]
     InvalidYaml,
     #[error("expected a Tabby configuration with a profiles list")]
@@ -257,6 +259,7 @@ pub fn local_split_source(text: &str, source_row: usize) -> Result<LocalSplitNod
     let index = source_row.checked_sub(1).ok_or(E::RowNotFound)?;
     let root: Value = serde_yaml::from_str(text).map_err(|_| E::InvalidYaml)?;
     if !literal_keys(&root) { return Err(E::InvalidSource); }
+    super::require_clear_source(&root)?;
     let Some(Value::Sequence(profiles)) = field(&root, "profiles") else { return Err(E::InvalidSource) };
     let row = profiles.get(index).ok_or(E::RowNotFound)?;
     if kind(row) != Some("split-layout") { return Err(E::NotSplitLayout); }

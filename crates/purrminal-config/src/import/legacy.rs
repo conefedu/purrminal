@@ -1,5 +1,6 @@
-//! Pre-v2 Tabby kept custom shells under terminal.profiles and its recovery
-//! preference under terminal. Normalize the parsed copy only. Upstream:
+//! Pre-v2 Tabby kept custom shells and recovery under terminal; pre-v3
+//! stored serial profiles in serial.connections. Normalize a parsed copy only.
+//! Upstream:
 //! https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/config.service.ts#L302-L373
 use super::{option_uint, ConfigError, Importer};
 use serde_yaml::Value;
@@ -33,17 +34,22 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer) -> Result<(),
             "a non-negative integer version is required to interpret legacy fields",
         ))?,
     };
-    if version < 3 {
-        if ssh {
-            return Err(Error("ssh.connections is an older connection list; upgrade a copy in Tabby before importing"));
-        }
-        if serial {
-            return Err(Error("serial.connections is an older connection list; upgrade a copy in Tabby before importing"));
-        }
+    if version < 3 && ssh {
+        // SSH additionally requires reminting IDs and remapping by-name jump
+        // hosts. Never discard or partly migrate those routes.
+        return Err(Error("ssh.connections is an older connection list; upgrade a copy in Tabby before importing"));
     }
-    if version >= 2 || !has_legacy_terminal {
-        return Ok(());
+    if version < 2 && has_legacy_terminal {
+        normalize_terminal(root, importer)?;
     }
+    if version < 3 && serial {
+        normalize_serial(root)?;
+    }
+    Ok(())
+}
+
+fn normalize_terminal(root: &mut Value, importer: &mut Importer) -> Result<(), ConfigError> {
+    use ConfigError::LegacyTabbySource as Error;
 
     let root = root.as_mapping_mut().expect("caller checked the YAML root");
     let terminal = root.get_mut("terminal").and_then(Value::as_mapping_mut)
@@ -116,5 +122,50 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer) -> Result<(),
         }
     }
     root.insert("profiles".into(), Value::Sequence(rows));
+    Ok(())
+}
+
+fn normalize_serial(root: &mut Value) -> Result<(), ConfigError> {
+    use ConfigError::LegacyTabbySource as Error;
+    let source = root.get_mut("serial").and_then(Value::as_mapping_mut)
+        .expect("connections on a provider imply a mapping");
+    if source.contains_key("<<") {
+        return Err(Error("expand merge keys in serial before importing serial.connections"));
+    }
+    let Some(Value::Sequence(connections)) = source.remove("connections") else {
+        return Err(Error("serial.connections must be a list"));
+    };
+    let profiles = &mut root["profiles"];
+    if profiles.is_null() { *profiles = Value::Sequence(vec![]); }
+    let profiles = profiles.as_sequence_mut().ok_or(Error("profiles must be a list when importing serial.connections"))?;
+    for row in connections {
+        let Value::Mapping(mut options) = row else {
+            return Err(Error("serial.connections rows must be mappings"));
+        };
+        if options.contains_key("<<") || options.contains_key("options") {
+            return Err(Error("serial.connections rows must contain literal, inline options"));
+        }
+        // This path only migrates fixed endpoints; never turn a malformed
+        // device into a successful empty selection or silently drop a row.
+        if !options.get("port").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty()) {
+            return Err(Error("serial.connections requires a fixed text port on every row"));
+        }
+        let mut profile = serde_yaml::Mapping::new();
+        profile.insert("type".into(), "serial".into());
+        profile.insert("icon".into(), "fas fa-microchip".into());
+        for key in ["name", "group", "color"] {
+            if let Some(value) = options.remove(key).filter(|v| !v.is_null()) {
+                if !value.is_string() {
+                    return Err(Error("serial.connections profile names, groups and colors must be text"));
+                }
+                profile.insert(key.into(), value);
+            }
+        }
+        // Upstream generated a fresh profile ID. Let the regular allocator
+        // reserve all literal IDs and shortcuts first. Reuse the same
+        // direction, framing and review rules as modern serial profiles.
+        profile.insert("options".into(), Value::Mapping(options));
+        profiles.push(Value::Mapping(profile));
+    }
     Ok(())
 }

@@ -55,6 +55,8 @@ pub enum ConfigError {
     },
     #[error("Tabby configuration YAML must contain a mapping at the top level")]
     TabbyYamlMustBeMapping,
+    #[error(transparent)]
+    TabbySource(#[from] import::TabbySourceError),
     #[error("cannot import legacy Tabby configuration: {0}")]
     LegacyTabbySource(&'static str),
     #[error("cannot import legacy Tabby terminal.profiles row {row}: {reason}")]
