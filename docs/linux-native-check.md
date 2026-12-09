@@ -417,3 +417,11 @@ The run exercised hotkey import, top-level SFTP upload selection, independent
 Telnet send/receive settings and terminal search snapshot equivalence. It did
 not open a GUI. The [hosted Ubuntu checks](linux-native-pilot.md) run
 separately; their results must not be added to or substituted for these totals.
+
+### Integrated R16 candidate
+
+On a clean archive of [b4d92c4](https://github.com/conefedu/purrminal/commit/b4d92c4278fce275872a2afdd8af0cfc7f2c64db), the locked, offline Debian x86-64 workspace recorded **762 passed, 12 failed and 19 ignored** (exit 101, excluding one nested child-test receipt). The twelve failures match R15 by test name: ten OpenSSH PTY fixture cases and two SSH-agent socket cases. No fixture reported a missing prerequisite. The separate no-default-features application run passed **405, with zero failures and 13 ignored**; it overlaps the workspace run.
+
+All nine additional functional cases passed: four CLI tests for selecting a safe default after Tabby import, two SFTP multi-selection tests for duplicate remote names and literal-name handling, and three desktop tests for the active shortcut hints and keycaps. The new timing test was ignored by default. In a separate optimized Linux run, preparing the 51 default palette hints took a median **5.816 µs** using the live matcher versus **6613.358 µs** rebuilding the effective keymap per hint (nine alternating samples). This times hint preparation only, not the full palette, rendering or input latency.
+
+The [Telnet receive-editor fixture](telnet-receive-editor-check.md) also passed an independent offline check against the importer; this is not a native-window pass. These Debian runs opened no window and are not a repeat of the R15 Ubuntu X11 run.
