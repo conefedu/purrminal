@@ -18,15 +18,22 @@ MARKERS = {
     (APP, INPUT): "PURRMINAL_CONPTY_INPUT_VERIFIED",
     (APP, RESIZE): "PURRMINAL_CONPTY_RESIZE_VERIFIED",
 }
-REQUIRED = set(MARKERS) | {
+# Keep each previously red case mandatory in its original harness. A package-only
+# pass, target still present, or the test name in a different crate is not a redo.
+R18_FAILURES = {
+    ("test:openssh", "connection_refused_and_async_api"),
+    ("test:live_sshd", "refused_port_is_a_network_error"),
+    ("test:server", "last_public_handle_closes_an_idle_session_without_peer_activity"),
+    ("unit:purrminal_telnet", "draft_concurrency_tests::close_does_not_wait_for_the_wire_writer_or_readline_editor"),
+    (APP, "workspace::workspace_named_layout::tests::plan_refuses_same_id_command_change_or_deletion_without_substitution"),
+}
+REQUIRED = set(MARKERS) | R18_FAILURES | {
     (APP, "remote::sftp_panel::upload_selection::tests::upload_selection_rejects_unpaired_utf16_in_local_basename"),
     (APP, "workspace::keymap_tests::shift_page_bindings_respect_platform_defaults_and_user_overrides"),
     ("unit:purrminal_config", "tests::imports_tabby_yaml"),
     ("unit:purrminal_config", "import::hotkey_tests::copy_import_omits_only_the_target_platform_default"),
     ("unit:purrminal_ssh", "auth::local_agent::tests::lists_empty_synthetic_windows_agent"),
     ("unit:purrminal_vault", "tests::tabby_v1_output_is_readable_by_tabbys_algorithm"),
-    ("test:openssh", "connection_refused_and_async_api"),
-    ("test:live_sshd", "refused_port_is_a_network_error"),
     ("test:startup_cli", "invalid_explicit_profile_exits_before_creating_the_workspace"),
 }
 
@@ -240,6 +247,7 @@ def main():
     print(f"Exact workspace receipts: {totals['passed'] - len(guarded)} exercised passes; "
           f"{len(guarded)} Unix fixture cases not exercised; {totals['ignored']} ignored; "
           f"all {len(expected)} Cargo targets accounted for.")
+    print("All five previous Windows failures passed in their original unfiltered suites.")
     print("Unfiltered suite confirmed both ConPTY receipts, Windows named pipe, "
           "unpaired UTF-16 basename, native shortcuts/import, refused connections, Node vault compatibility and CLI.")
 

@@ -63,7 +63,33 @@ class WindowsReceipts(unittest.TestCase):
     def test_good_crlf_report_deducts_all_unix_early_returns(self):
         totals, guards, errors = self.check(self.good)
         self.assertEqual(errors, [])
-        self.assertEqual((len(guards), totals["passed"] - len(guards), totals["ignored"]), (33, 11, 1))
+        self.assertEqual((len(guards), totals["passed"] - len(guards), totals["ignored"]), (33, 14, 1))
+
+    def test_previous_windows_failures_cannot_disappear_move_or_be_ignored(self):
+        # Use independent names from native run 48382550020, not the parser's list.
+        regressions = [
+            ("unit:purrminal", "workspace::workspace_named_layout::tests::plan_refuses_same_id_command_change_or_deletion_without_substitution"),
+            ("test:openssh", "connection_refused_and_async_api"),
+            ("test:live_sshd", "refused_port_is_a_network_error"),
+            ("test:server", "last_public_handle_closes_an_idle_session_without_peer_activity"),
+            ("unit:purrminal_telnet", "draft_concurrency_tests::close_does_not_wait_for_the_wire_writer_or_readline_editor"),
+        ]
+        for i, (suite, name) in enumerate(regressions):
+            diag = f"missing, unsuccessful or ignored: {suite} / {name}"
+            row = f"test {name} ... ok"
+            # Renaming just one case keeps suite inventory, exit status and totals green.
+            absent = self.good.replace(row, "test some_other_case ... ok")
+            self.assertNotEqual(absent, self.good)
+            later = regressions[(i + 1) % len(regressions)][1]
+            moved = self.good.replace(name, "<swap>").replace(later, name).replace("<swap>", later)
+            for transcript in (absent, moved, self.good.replace(row, f"test {name} ... ignored")):
+                with self.subTest(suite=suite, name=name):
+                    self.assertIn(diag, self.check(transcript)[2])
+            # An early-return message must not turn a completed row into a real pass.
+            before, _, after = self.good.partition(row)
+            guarded = before + row + after.replace("successes:", "successes:\r\n" +
+                f"---- {name} stdout ----\r\nskipping: unavailable", 1)
+            self.assertIn("unexpected or unattributed runtime skip", self.check(guarded)[2])
 
     def test_nonzero_compiler_failure_remains_after_later_success(self):
         for status, prefix in [(101, ""), (0, "error[E0433]: fixture diagnostic\n")]:

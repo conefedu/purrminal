@@ -152,4 +152,4 @@ jobs:
 
       - name: Confirm all independent Windows gates passed on this SHA
         run: |
-          Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI and local ZIP verification. No upload or release."
+          Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace including all five prior Windows regression cases, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI and local ZIP verification. No upload or release."
