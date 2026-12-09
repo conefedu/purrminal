@@ -402,3 +402,18 @@ The Linux runs opened no windows and do not establish macOS or release readiness
 On an unmodified archive of [dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9), the locked, offline Debian x86-64 workspace recorded **742 passed, 12 failed, 17 ignored** (excluding one nested child-test receipt). The twelve failed names match R13's OpenSSH PTY and agent restrictions; neither run reported any missing SSH or serial fixture prerequisite. The separate no-default-features application run recorded **394 passed, zero failed, 11 ignored** and overlaps the workspace run.
 
 Both connection-refusal tests observed real loopback refusals with the new connected-endpoint fixture. The Telnet receive tests checked all peer payload byte values, newline handling, and separation of protocol commands and local echo from the hex display. The search visibility equivalence and effective shortcut-hint tests also passed. These are not GUI interaction or frame-latency measurements.
+
+### Integrated R15 candidate
+
+The locked, offline Debian x86-64 workspace ran on an unmodified archive of
+[3ae7fe3](https://github.com/conefedu/purrminal/commit/3ae7fe3d51f0562bfe757b20d136cc2f4f4ffca8).
+It recorded **753 passed, 12 failed and 18 ignored**. The count excludes a
+filtered child test launched by another test. All twelve failed names match
+R14's OpenSSH PTY and SSH-agent fixture failures. No fixture reported a
+missing prerequisite. The separate no-default-features application run
+recorded **400 passed, zero failed and 12 ignored** (overlapping coverage).
+
+The run exercised hotkey import, top-level SFTP upload selection, independent
+Telnet send/receive settings and terminal search snapshot equivalence. It did
+not open a GUI. The [hosted Ubuntu checks](linux-native-pilot.md) run
+separately; their results must not be added to or substituted for these totals.
