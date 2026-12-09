@@ -718,7 +718,7 @@ fn imports_ssh_endpoint_defaults_in_tabby_precedence_order() {
         (options.host.as_str(), options.user.as_str(), options.port)
     };
     assert_eq!(imported("ssh:group"), ("lab.invalid", "bob", 2202));
-    assert_eq!(imported("ssh:explicit"), ("explicit.invalid", "", 2203));
+    assert_eq!(imported("ssh:explicit"), ("explicit.invalid", "explicit-account", 2203));
     assert_eq!(imported("ssh:global"), ("global.invalid", "alice", 2201));
     assert_eq!(imported("ssh:parent-not-inherited"), ("global.invalid", "alice", 2201));
     assert_eq!(imported("ssh:explicit-null"), ("", "bob", 2202));

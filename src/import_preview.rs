@@ -96,7 +96,7 @@ pub struct ImportPreview {
 pub(crate) enum SshIssue {
     ProxyCommand, ProxyHost, ProxyPort, JumpHost, Transport, Forwards,
     Rule { number: usize, field: ForwardField },
-    OtherRoute, Auth, PrivateKeys,
+    OtherRoute, Auth, PrivateKeys, Username,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +193,11 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         ConfigError::InvalidLocalOption { row, field, .. } => ReadError::Local { row, issue: LocalIssue::option(field) },
         ConfigError::InvalidSshRouteOption { row, field, .. } => ReadError::Ssh { row, issue: SshIssue::route(&field) },
         ConfigError::InvalidSshAuthOption { row, field, .. } => ReadError::Ssh {
-            row, issue: if field == "privateKeys" { SshIssue::PrivateKeys } else { SshIssue::Auth },
+            row, issue: match field {
+                "user" => SshIssue::Username,
+                "privateKeys" => SshIssue::PrivateKeys,
+                _ => SshIssue::Auth,
+            },
         },
         _ => ReadError::InvalidYaml,
     })?;
@@ -232,7 +236,8 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
 }
 
 fn label(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(100).collect()
+    // Only a missing group is ungrouped; a present but blank label stays blank.
+    crate::profile_preview_model::clean_label(text, None).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -252,6 +257,68 @@ mod tests {
         assert_eq!((&proof.rows[0].name[..], proof.rows[0].kind, proof.rows[0].group.as_deref()), ("Demo", "ssh", Some("Labs")));
         assert!(!proof.rows[0].needs_review && proof.rows[1].needs_review);
         assert_eq!(fs::read(path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn ordinary_labels_share_split_display_rules_without_changing_source_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.yaml");
+        let source = r#"groups:
+  - {id: servers, name: "  سرو\u202Eر\u202C\u200Cها  "}
+  - {id: blank, name: "\u2067 \n\t \u2069"}
+profiles:
+  - {type: local, id: a, name: "  מ\u202Eש\u202Cרד  א\u2028ב\nג\t\u061C  ", group: servers}
+  - {type: split-layout, name: "  מ\u202Eש\u202Cרד  א\u2028ב\nג\t\u061C  "}
+  - {type: local, id: b, name: Blank group, group: blank}
+  - {type: local, id: c, name: No group}
+"#;
+        fs::write(&path, source).unwrap();
+        let preview = read_preview(&path).unwrap();
+        assert_eq!(preview.rows[0].name, "משרד  אבג");
+        assert_eq!(preview.split_rows[0].name.as_deref(), Some(preview.rows[0].name.as_str()));
+        // Keep Persian's join control and ordinary RTL letters, not directional overrides.
+        assert_eq!(preview.rows[0].group.as_deref(), Some("سرور\u{200c}ها"));
+        assert_eq!(preview.rows[1].group.as_deref(), Some(""));
+        assert_eq!(preview.rows[2].group, None);
+        assert_eq!(preview.rows[1].group_label("未分组"), "");
+        assert_eq!(preview.rows[2].group_label("未分组"), "未分组");
+        let imported = import_tabby_yaml(source).unwrap().config;
+        assert_eq!(imported.profile("a").unwrap().name, "  מ\u{202e}ש\u{202c}רד  א\u{2028}ב\nג\t\u{061c}  ");
+        assert_eq!(imported.groups.iter().find(|g| g.id == "servers").unwrap().name, "  سرو\u{202e}ر\u{202c}\u{200c}ها  ");
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn ordinary_labels_show_an_ellipsis_only_when_visible_text_exceeds_the_split_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("length.yaml");
+        let prefix = "界".repeat(47);
+        let exact = format!("{prefix}🦊");
+        let long = format!("{exact}終");
+        // Invisible markers can surround enough whitespace to fill the entire label budget.
+        let padding = format!("\\u2067{}\\n\\u2069", " ".repeat(80));
+        let source = format!(r#"groups:
+  - {{id: edge, name: "{padding}{exact}{padding}"}}
+  - {{id: long, name: "{long}"}}
+  - {{id: blank, name: "{padding}"}}
+profiles:
+  - {{type: local, id: a, name: "{padding}{exact}{padding}", group: edge}}
+  - {{type: local, id: b, name: "{long}", group: long}}
+  - {{type: local, id: c, name: Blank group, group: blank}}
+  - {{type: split-layout, name: "{long}"}}
+  - {{type: split-layout, name: "{padding}"}}
+"#);
+        fs::write(&path, &source).unwrap();
+        let preview = read_preview(&path).unwrap();
+        assert_eq!(preview.rows[0].name, exact);
+        assert_eq!(preview.rows[0].group.as_deref(), Some(exact.as_str()));
+        let shortened = format!("{prefix}…");
+        assert_eq!(preview.rows[1].name, shortened);
+        assert_eq!(preview.rows[1].group.as_deref(), Some(shortened.as_str()));
+        assert_eq!(preview.rows[2].group.as_deref(), Some(""));
+        assert_eq!(preview.split_rows[0].name.as_deref(), Some(shortened.as_str()));
+        assert_eq!(preview.split_rows[1].name, None);
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
     }
 
     #[test]
@@ -436,7 +503,8 @@ profiles:
         let path = dir.path().join("counts.yaml");
         let source_row = |id: &str| format!("  - {{id: local:{id}, type: local, name: Visible {id}}}\n");
         let sixty = format!("profiles:\n{}", (1..=60).map(|i| source_row(&i.to_string())).collect::<String>());
-        let capped = format!("{sixty}  - {{id: ssh:hidden, type: ssh, name: Hidden diagnostic, options: {{host: \"\", user: \"\", port: 22}}}}\n  - {{id: dropped, type: unsupported}}\n");
+        // The hidden row is convertible but has a validation warning (name) and error (host).
+        let capped = format!("{sixty}  - {{id: ssh:hidden, type: ssh, name: '', options: {{host: '', user: operator, port: 22}}}}\n  - {{id: dropped, type: unsupported}}\n");
 
         for (yaml, expected) in [
             ("profiles: []".into(), (0, 0, 0, 0, 0)),
@@ -632,7 +700,7 @@ profiles:
     }
 
     #[test]
-    fn ssh_preview_explains_authentication_without_exposing_methods_or_keys_from_the_file() {
+    fn ssh_preview_explains_authentication_without_exposing_source_values() {
         use crate::i18n::Locale;
 
         let dir = tempfile::tempdir().unwrap();
@@ -640,6 +708,9 @@ profiles:
         for (options, issue, en_part, zh_part) in [
             ("auth: PRIVATE_MODE", SshIssue::Auth, "authentication method", "认证方式"),
             ("auth: publicKey, privateKeys: [ {path: PRIVATE_KEY} ]", SshIssue::PrivateKeys, "key-file paths", "密钥文件路径"),
+            ("user: ''", SshIssue::Username, "literal SSH username", "SSH 用户名"),
+            ("user: null", SshIssue::Username, "literal SSH username", "SSH 用户名"),
+            ("user: '$PRIVATE_USER'", SshIssue::Username, "environment variables", "环境变量"),
         ] {
             let source = format!("version: 8\nprofiles:\n  - {{type: local}}\n  - {{type: ssh, options: {{host: PRIVATE_HOST, {options}}}}}\n");
             fs::write(&path, &source).unwrap();

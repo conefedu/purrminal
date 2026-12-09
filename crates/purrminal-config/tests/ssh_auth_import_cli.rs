@@ -5,7 +5,9 @@ use std::{fs, path::Path, process::{Command, Output}};
 
 fn run(root: &Path, destination: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
-        .current_dir(root).args(["--force", "source.yaml", destination]).output().unwrap()
+        .current_dir(root)
+        .env("PRIVATE_VALUE_IMPORT_USER", "PRIVATE_VALUE_RESOLVED")
+        .args(["--force", "source.yaml", destination]).output().unwrap()
 }
 
 fn import(yaml: &str) -> (Config, String) {
@@ -64,9 +66,13 @@ profiles:
 
 fn reject(defaults: &str, options: &str, field: &str) {
     let yaml = format!("version: 8\nprofileDefaults: {{ssh: {{options: {{{defaults}}}}}}}\nprofiles:\n  - {{type: local}}\n  - {{type: ssh, name: PRIVATE_VALUE, options: {{host: fixture.invalid, {options}}}}}\n");
+    reject_yaml(&yaml, field);
+}
+
+fn reject_yaml(yaml: &str, field: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::write(root.join("source.yaml"), &yaml).unwrap();
+    fs::write(root.join("source.yaml"), yaml).unwrap();
     fs::write(root.join("out.toml"), "retain\n").unwrap();
     for dst in ["-", "uncreated/out.toml", "out.toml"] {
         let out = run(root, dst);
@@ -81,6 +87,48 @@ fn reject(defaults: &str, options: &str, field: &str) {
     assert_eq!(fs::read_to_string(root.join("source.yaml")).unwrap(), yaml);
     assert_eq!(fs::read_to_string(root.join("out.toml")).unwrap(), "retain\n");
     assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn prompted_dynamic_and_nontext_ssh_usernames_fail_before_any_output() {
+    // Null and empty request a prompt; a leading dollar refers to Tabby's
+    // runtime environment, not the converter's host or a literal account.
+    for bad in ["null", "''", "'$PRIVATE_VALUE_IMPORT_USER'", "'$'", "true", "123",
+        "[PRIVATE_VALUE]", "{from: PRIVATE_VALUE}"] {
+        reject("user: fixed", &format!("user: {bad}"), "options.user");
+        reject(&format!("user: {bad}"), "port: 22", "options.user");
+    }
+    reject_yaml(r#"version: 8
+profileDefaults: {ssh: {options: {user: ordinary}}}
+groups: [{id: direct, defaults: {ssh: {options: {user: '$PRIVATE_VALUE_IMPORT_USER'}}}}]
+profiles: [{type: local}, {type: ssh, group: direct, options: {host: fixture.invalid}}]
+"#, "options.user");
+    // Pre-v3 saved connections also pass through the modern converter.
+    reject_yaml(r#"version: 2
+profiles: [{type: local}]
+ssh: {connections: [{name: Example, host: fixture.invalid, user: '$PRIVATE_VALUE_IMPORT_USER'}]}
+"#, "options.user");
+}
+
+#[test]
+fn ssh_literal_usernames_resolve_per_field_without_modifying_spelling() {
+    // A safe more-specific leaf masks an unrepresentable lower one. Only
+    // raw direct group IDs inherit, and a dollar *inside* a name is literal.
+    let (cfg, _) = import(r#"version: 8
+profileDefaults: {ssh: {options: {host: fixture.invalid, user: '$PRIVATE_VALUE_IMPORT_USER'}}}
+groups:
+  - {id: direct, defaults: {ssh: {options: {user: 'corp\测试 $svc'}}}}
+  - {id: child, parentGroupId: direct, defaults: {ssh: {options: {user: null}}}}
+profiles:
+  - {type: ssh, id: direct, group: direct}
+  - {type: ssh, id: child, group: child, options: {user: ' lead$literal '}}
+  - {type: ssh, id: explicit, options: {user: '000123'}}
+"#);
+    assert_eq!(ssh(&cfg, "direct").user, r"corp\测试 $svc");
+    assert_eq!(ssh(&cfg, "child").user, " lead$literal ");
+    assert_eq!(ssh(&cfg, "explicit").user, "000123");
+    let (cfg, _) = import("profiles: [{type: ssh, id: absent, options: {host: fixture.invalid}}]");
+    assert_eq!(ssh(&cfg, "absent").user, "root");
 }
 
 #[test]

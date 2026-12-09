@@ -168,6 +168,7 @@ impl Locale {
             },
             SshIssue::Auth => "This authentication method cannot be converted. Review auth in the profile and its defaults, then configure the intended method manually.",
             SshIssue::PrivateKeys => "The privateKeys setting cannot be converted. Review the local key-file paths and authentication method; do not paste key contents.",
+            SshIssue::Username => "Set user to a literal SSH username in the profile or its defaults. Login prompts and environment variables cannot be imported as usernames.",
             SshIssue::OtherRoute => "Check the SSH route in this profile and its defaults, then select the corrected file.",
         };
         location + self.text(hint)
@@ -200,6 +201,8 @@ impl Locale {
                 "无法转换此认证方式。请核对这项配置及其默认值中的 auth，并手动设置所需的认证方式。",
             "The privateKeys setting cannot be converted. Review the local key-file paths and authentication method; do not paste key contents." =>
                 "无法转换 privateKeys 设置。请核对本地密钥文件路径和认证方式，不要粘贴密钥内容。",
+            "Set user to a literal SSH username in the profile or its defaults. Login prompts and environment variables cannot be imported as usernames." =>
+                "请在配置或默认值中直接填写 SSH 用户名（user）。导入不支持在连接时询问用户名或从环境变量取值。",
             "Check the SSH route in this profile and its defaults, then select the corrected file." =>
                 "请检查这项 SSH 配置及其默认连接路径，再选择修正后的文件。",
             "Language" => "语言",

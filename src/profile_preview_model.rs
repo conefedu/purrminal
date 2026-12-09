@@ -295,18 +295,21 @@ fn entry_transport(o: &SshOptions) -> Result<EntryTransport, PreviewError> {
 }
 
 pub(crate) fn clean_label(raw: &str, fallback: Option<&str>) -> Option<String> {
-    let mut chars = raw.trim().chars().filter(|&c| {
+    let displayable = |c: char| {
         !c.is_control()
             && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                 | '\u{2066}'..='\u{206f}' | '\u{2028}'..='\u{2029}')
-    });
+    };
+    // Strip outer blanks and hidden characters together, before the display budget:
+    // padding inside direction markers must not consume the name or create a false ellipsis.
+    let raw = raw.trim_matches(|c: char| c.is_whitespace() || !displayable(c));
+    let mut chars = raw.chars().filter(|&c| displayable(c));
     let mut shown: String = chars.by_ref().take(LABEL_LIMIT).collect();
     if chars.next().is_some() {
         shown.pop();
         shown.push('…');
     }
-    let shown = shown.trim();
-    if shown.is_empty() { fallback.map(str::to_owned) } else { Some(shown.to_owned()) }
+    if shown.is_empty() { fallback.map(str::to_owned) } else { Some(shown) }
 }
 
 /// Accept IP literals and hostname-shaped text only. Malformed values are not

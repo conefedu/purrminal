@@ -40,7 +40,7 @@ profiles:
     group: labs
     options:
       host: explicit.invalid
-      user: ""
+      user: explicit-account
       port: 2203
   - id: "ssh:global"
     type: ssh

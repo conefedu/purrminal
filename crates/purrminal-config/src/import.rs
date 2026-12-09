@@ -901,7 +901,7 @@ impl Importer {
         let mut options = SshOptions {
             host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
             port: endpoint.tcp_port(self, d.port),
-            user: endpoint.get("user").and_then(string_value).unwrap_or(d.user),
+            user: endpoint.ssh_username(d.user)?,
             auth,
             private_keys,
             keepalive_interval: u(p, "options.keepaliveInterval")

@@ -31,6 +31,25 @@ pub(super) fn literal_key_path(key: &Value) -> Option<&str> {
 }
 
 impl ProfileOptionFields<'_> {
+    /// Tabby asks for a missing/empty *effective* username and may resolve a
+    /// leading '$' from the desktop's environment at connect time. Native SSH
+    /// passes a literal username. Never read the converter's environment or
+    /// turn an explicit reset into the provider's default account.
+    /// https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/session/ssh.ts#L463-L482
+    pub(super) fn ssh_username(&self, provider_default: String) -> Result<String, ConfigError> {
+        match self.get("user") {
+            None => Ok(provider_default),
+            Some(Value::String(user)) if !user.is_empty() && !user.starts_with('$') => {
+                Ok(user.clone())
+            }
+            _ => Err(ConfigError::InvalidSshAuthOption {
+                row: self.row,
+                field: "user",
+                expected: "a fixed non-empty text username; the native SSH client cannot reproduce Tabby's username prompt or resolve an account from Tabby's launch environment",
+            }),
+        }
+    }
+
     pub(super) fn ssh_auth(&self) -> Result<(Option<SshAuth>, Vec<String>), ConfigError> {
         let invalid = |field, expected| ConfigError::InvalidSshAuthOption { row: self.row, field, expected };
         let mode = match self.get("auth") {

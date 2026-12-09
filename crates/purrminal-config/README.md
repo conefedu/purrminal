@@ -22,6 +22,23 @@ reconnecting. Existing native TOML is not changed.
 
 ### Authentication and key references
 
+SSH usernames use the profile's `options.user`, then the direct group's
+SSH defaults, then the global SSH defaults. If none specifies a username,
+[Tabby's provider default](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/profiles.ts#L15-L22)
+is `root`. Otherwise the importer requires a
+nonempty literal string: Tabby can ask for a username or resolve a leading
+`$` from its launch environment, whereas Purrminal signs in with the
+literal configured name. An explicit null or empty username, a leading `$`,
+or a non-text value stops import; it never substitutes `root` or reads an
+environment variable. If you want a fixed account instead, set that reviewed
+username in a separate copy of the YAML and import the copy. A dollar sign
+elsewhere in a username is literal. See [Tabby's login handling](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/session/ssh.ts#L463-L482).
+
+**SSH 用户名：** 导入时依次采用配置自身、直属分组、全局的 `options.user`；
+三处都未设置才使用 Tabby 默认的 `root`。如果生效值是 null、空字符串、非文本
+或以 `$` 开头，导入会中止，不会改用其他账户，也不会读取环境变量。如需改为
+固定账户，请核实用户名并填写在 YAML 副本中，再导入副本。
+
 The importer resolves `auth` and `privateKeys` per field: profile overrides
 its direct group's SSH defaults, then the global SSH defaults. A key list
 replaces the whole inherited list; `[]` clears it. Password, public-key,
