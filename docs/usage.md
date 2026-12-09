@@ -28,6 +28,21 @@ configuration or Recent history.
 使用 `--profile` 或 `--exec` 启动时，不读入、不覆盖、不清除已有会话布局。
 退出后不带这两个参数启动，即可恢复原布局。此规则只隔离布局，不隔离配置或最近使用记录。
 
+**New window** (Ctrl+Shift+N on Linux/Windows, Cmd+N on macOS) opens a normal
+window with a fresh session using the configured default profile. It does not
+move the active tab, rerun the program passed to `--exec`, or load the previous
+session layout a second time. The two windows start with the same applied
+settings and can then be edited independently. Recovery follows the existing
+process policy: new windows of an explicit launch still leave the checkpoint
+alone. Find **New window** under F1, or rebind `new-window` in Settings →
+Hotkeys → Windows. Use **Move tab to new window** instead to detach a live tab.
+
+**新窗口**（Linux / Windows：Ctrl+Shift+N，macOS：Cmd+N）会用默认配置启动独立会话，
+不会移动当前标签页、重跑启动命令或再次载入上次的布局。新窗口沿用原窗口已应用的设置，
+以后可分别调整；显式启动的进程仍不会修改会话存档。在 F1 面板中可搜索“新窗口”，
+也可在**设置 → 快捷键 → 窗口**中重新绑定。想保留同一个会话并移出标签时，请选
+**将标签页移到新窗口**。
+
 Turning off **Settings → Windows & session → Restore session**, or importing
 Tabby's `recoverTabs: false`, starts the app fresh without replacing or deleting
 the previous checkpoint. Either `appearance.restore_session = false` or

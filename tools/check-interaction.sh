@@ -283,7 +283,7 @@ command = "/bin/bash"
 args = ["--noprofile", "--norc"]
 TOML
 launch() {
-    "$bin" >>"$art/app.log" 2>&1 & app_pid=$!
+    "$bin" "$@" >>"$art/app.log" 2>&1 & app_pid=$!
     window=""
     for _ in $(seq 1 80); do
         window=$(xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null | head -1 || true)
@@ -337,6 +337,42 @@ if kill -0 "$app_pid" 2>/dev/null; then bad "closing the final tab did not exit"
 else wait "$app_pid" || true; app_pid=""; ok "closing the final tab exits"; fi
 if cmp -s "$tmp/session.before" "$PURRMINAL_SESSION"; then ok "closing the last tab preserves an opted-out checkpoint"
 else bad "closing the last tab changed or removed the opted-out checkpoint"; fi
+
+# A fresh window uses the default profile, not the source tab or this
+# process's explicit program. Opening another window must not end launch
+# isolation or read/write the two-tab checkpoint sitting on disk.
+sed -i 's/^recover_tabs = false$/recover_tabs = true/' "$PURRMINAL_CONFIG"
+unset PURR_NEW_WINDOW_FIXTURE
+launch -e /bin/bash -c 'export PURR_NEW_WINDOW_FIXTURE=source; exec /bin/bash --noprofile --norc -i'
+type_ 'test "$PURR_NEW_WINDOW_FIXTURE" = source && printf "\033]2;Window-Source\007"'; key Return
+expect "explicit source shell is live" 'len(p["tabs"]) == 1 and p["tabs"][0]["title"] == "Window-Source" and p["restore_session"]'
+for via in shortcut palette; do
+    if [[ "$via" == shortcut ]]; then key ctrl+shift+n
+    else
+        key F1; type_ 'new window'
+        expect "New window is distinct from Move tab" 'p["palette"]["selected"] == "New window"'
+        key Return
+    fi
+    child=""
+    for _ in {1..60}; do
+        mapfile -t siblings < <(xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null | grep -vx -- "$window" || true)
+        if [[ "${#siblings[@]}" -eq 1 ]]; then child="${siblings[0]}"; break; fi
+        sleep .1
+    done
+    [[ -n "$child" ]] || { bad "expected one distinct native window via $via"; exit 1; }
+    xdotool windowfocus --sync "$child"
+    type_ "test -z \"\$PURR_NEW_WINDOW_FIXTURE\" && printf '\\033]2;Window-Child-$via\\007'"; key Return
+    expect "fresh $via window has an independent default shell" "p['flavor'] == 'normal' and len(p['tabs']) == 1 and p['tabs'][0]['title'] == 'Window-Child-$via'"
+    key ctrl+shift+w
+    for _ in {1..50}; do xdotool getwindowname "$child" >/dev/null 2>&1 || break; sleep .1; done
+    if xdotool getwindowname "$child" >/dev/null 2>&1; then bad "closing child window via $via"; exit 1; fi
+    xdotool windowfocus --sync "$window"
+    type_ "test \"\$PURR_NEW_WINDOW_FIXTURE\" = source && printf '\\033]2;Window-Source-$via\\007'"; key Return
+    expect "source shell and only tab survive the $via child" "len(p['tabs']) == 1 and p['tabs'][0]['title'] == 'Window-Source-$via'"
+done
+sleep 1  # let any accidental checkpoint write reach disk
+if cmp -s "$tmp/session.before" "$PURRMINAL_SESSION"; then ok "fresh windows honor explicit-launch checkpoint isolation"
+else bad "fresh window changed the explicit launch's checkpoint"; fi
 
 echo "# $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

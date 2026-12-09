@@ -506,12 +506,29 @@ impl Workspace {
         OpenArgs { config: self.config.clone(), config_file: self.config_file.clone(), vault: self.vault.clone() }
     }
 
+    /// Create an independent, normal workspace, even from the dropdown.
+    /// In particular don't take a tab, reuse an explicit launch command, or
+    /// run startup checkpoint inspection again. Workspace::new forks the save
+    /// baseline for its own config value. Defer native focus changes until
+    /// dispatch has released the source window.
+    pub(super) fn open_fresh_window(&self, cx: &mut Context<Self>) {
+        let args = self.open_args();
+        let origin = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            if open_window(cx, args, Seed::Fresh(None), Flavor::Normal, None).is_none() {
+                let _ = origin.update(cx, |ws, cx| {
+                    ws.toast(ws.tr("Could not open a new window").to_owned(), None, ToastTone::Warning, cx);
+                });
+            }
+        });
+    }
+
     pub(super) fn apply_seed(&mut self, seed: Seed<'_>, window: &mut Window, cx: &mut Context<Self>) {
         match seed {
-            Seed::Fresh(profile) => {
-                let profile = profile.unwrap_or_else(|| self.config.default_profile());
-                self.new_tab(profile, window, cx);
-            }
+            // A fresh window should not launch a failed default *twice*.
+            // Explicit launches still get the existing default fallback.
+            Seed::Fresh(Some(profile)) => self.new_tab(profile, window, cx),
+            Seed::Fresh(None) => {}
             Seed::Adopt(AdoptedTabs { tabs, active_tab }) => {
                 for t in tabs {
                     self.adopt_tab(t, window, cx);
@@ -522,16 +539,11 @@ impl Workspace {
                 *counts = self.restore_window(state, window, cx);
             }
         }
-        if self.tabs.is_empty() && self.flavor == Flavor::Normal {
-            let profile = self.config.default_profile();
-            self.new_tab(profile, window, cx);
-        }
         if self.flavor == Flavor::Quake {
             self.ix.quake = Some(Presence::enter(Instant::now()));
-            if self.tabs.is_empty() {
-                let profile = self.config.default_profile();
-                self.new_tab(profile, window, cx);
-            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab(self.config.default_profile(), window, cx);
         }
         self.focus_active(window, cx);
     }

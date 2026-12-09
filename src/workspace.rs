@@ -1324,7 +1324,7 @@ impl Workspace {
         }
         // The review is inspection only, including top-bar session actions.
         if self.picker_preview.is_some()
-            && matches!(action, Action::NewTab | Action::SplitRight | Action::SplitBottom | Action::SplitLeft | Action::SplitTop)
+            && matches!(action, Action::NewTab | Action::NewWindow | Action::SplitRight | Action::SplitBottom | Action::SplitLeft | Action::SplitTop)
         {
             return;
         }
@@ -1357,6 +1357,7 @@ impl Workspace {
         let rows = term.as_ref().map(|t| t.read(cx).screen_rows()).unwrap_or(24) as i32;
         match action {
             Action::NewTab => self.new_tab(self.config.default_profile(), window, cx),
+            Action::NewWindow => self.open_fresh_window(cx),
             Action::ProfileSelector => self.toggle_profile_picker(window, cx),
             Action::Workbench => self.toggle_deck(window, cx),
             Action::Search => self.toggle_find(window, cx),
@@ -1823,7 +1824,7 @@ impl Workspace {
         }
         let Some(stroke) = stroke else { return };
         let allowed_in_settings = |action| matches!(action,
-            Action::Settings | Action::ProfileSelector | Action::CommandPalette);
+            Action::Settings | Action::ProfileSelector | Action::CommandPalette | Action::NewWindow);
         #[cfg(feature = "settings-ui")]
         let scroll_view = if !m.modified() {
             self.settings.as_ref().filter(|view|
@@ -1882,14 +1883,14 @@ impl Workspace {
             MatchResult::Action(id) => match Action::from_id(&id) {
                 Some(action) => {
                     cx.stop_propagation();
-                    let toggles_overlay = matches!(action, Action::Settings | Action::ProfileSelector | Action::Search
+                    let moves_focus = matches!(action, Action::NewWindow | Action::Settings | Action::ProfileSelector | Action::Search
                         | Action::Workbench | Action::CommandPalette | Action::RenameTab);
                     // Settings holds focus while the PTY is hidden. Do not
                     // activate terminal shortcuts in a pane the user cannot see.
                     if (!settings_open || allowed_in_settings(action))
-                        && (!toggles_overlay || !ev.is_held)
+                        && (!moves_focus || !ev.is_held)
                     {
-                        if toggles_overlay {
+                        if moves_focus {
                             self.overlay_transition_keys.insert(key.clone());
                         }
                         self.dispatch(action, window, cx);
@@ -3250,6 +3251,35 @@ mod keymap_tests {
 
     fn chord(keys: &[&str]) -> Vec<Hotkey> {
         vec![Hotkey::Sequence(keys.iter().map(|key| (*key).into()).collect())]
+    }
+
+    #[test]
+    fn fresh_window_has_its_own_rebindable_default_and_palette_entry() {
+        use super::Action;
+        use crate::i18n::Locale;
+        use purrminal_keymap::Platform;
+        let mut config = Config::default();
+        let native = if Platform::current() == Platform::MacOS { "⌘-N" } else { "Ctrl-Shift-N" };
+        let mut matcher = Matcher::new(Workspace::keymap_for(&config));
+        assert_eq!(press(&mut matcher, native), MatchResult::Action("new-window".into()));
+        let new = Action::from_id("new-window").unwrap();
+        assert_ne!(Action::TearOffTab, new);
+        assert_eq!(new.palette_entry().0, "New window");
+        assert_eq!(Locale::SimplifiedChinese.text(new.palette_entry().0), "新窗口");
+        for (platform, key) in [(Platform::Linux, "Ctrl-Shift-N"), (Platform::Windows, "Ctrl-Shift-N"), (Platform::MacOS, "⌘-N")] {
+            let mut table = Matcher::new(config.keymap(platform));
+            assert_eq!(press(&mut table, key), MatchResult::Action("new-window".into()));
+        }
+        config.hotkeys.insert("new-window".into(), chord(&["F7", "F8"]));
+        config.hotkeys.insert(Action::TearOffTab.id(), chord(&["F9"]));
+        matcher.set_keymap(Workspace::keymap_for(&config));
+        assert_eq!(press(&mut matcher, native), MatchResult::NoMatch);
+        assert_eq!(press(&mut matcher, "F7"), MatchResult::Pending);
+        assert_eq!(press(&mut matcher, "F8"), MatchResult::Action(new.id()));
+        config.hotkeys.insert("new-window".into(), vec![]);
+        matcher.set_keymap(Workspace::keymap_for(&config));
+        assert_eq!(press(&mut matcher, "F7"), MatchResult::NoMatch);
+        assert_eq!(press(&mut matcher, "F9"), MatchResult::Action(Action::TearOffTab.id()));
     }
 
     #[test]

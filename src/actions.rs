@@ -4,6 +4,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
+    /// Tabby's fresh window, distinct from moving an existing tab.
+    NewWindow,
     ProfileSelector,
     Workbench,
     CloseTab,
@@ -72,6 +74,7 @@ impl Action {
     pub fn id(&self) -> String {
         match self {
             Action::NewTab => "new-tab".into(),
+            Action::NewWindow => "new-window".into(),
             Action::ProfileSelector => "profile-selector".into(),
             Action::Workbench => "command-selector".into(),
             Action::CloseTab => "close-tab".into(),
@@ -144,6 +147,7 @@ pub const CONNECTIONS_ID: &str = "purrminal-connections";
 /// All actions except the numbered tab and pane targets.
 pub const ALL: &[Action] = &[
     Action::NewTab,
+    Action::NewWindow,
     Action::ProfileSelector,
     Action::Workbench,
     Action::CloseTab,
@@ -255,6 +259,7 @@ impl Action {
         // (title, group, keywords)
         match self {
             Action::NewTab => ("New tab", "Tabs", "create open terminal 新建 标签 终端"),
+            Action::NewWindow => ("New window", "Windows", "open fresh terminal default profile independent 新建窗口 新窗口 默认配置"),
             Action::Connections => ("Connections…", "Connections", "ssh serial telnet hosts manager quick connect 连接 管理 主机 远程"),
             Action::SerialConnections => ("Serial connections", "Connections", "serial uart tty baud com 串口 连接"),
             Action::OpenSftp => ("Open SFTP panel", "Connections", "sftp files upload download transfer 文件 上传 下载 传输"),

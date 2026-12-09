@@ -154,6 +154,7 @@ impl Locale {
                 "无法读取此文件，本次不会覆盖。",
             "Only tab in this window" => "这是此窗口唯一的标签页",
             "Toggle dropdown terminal" => "切换下拉终端",
+            "Could not open a new window" => "无法打开新窗口",
             "Move tab to new window" => "将标签页移到新窗口",
             "Windows" => "窗口",
             "SSH tabs stay in their window" => "SSH 标签页只能留在原窗口",
