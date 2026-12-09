@@ -68,6 +68,14 @@ CI 在同一台标准 Apple Silicon 运行器上顺序构建事件提交和已�
 
 原生日志应有四条顺序记录：`installed baseline`、`upgraded to candidate`、`rolled back to baseline`、`removed private installation`。只有实际通过的步骤可计入对应提交的验收；一次性机器上的结果不代表 Finder 拖放、Gatekeeper 隔离、公证、Intel、系统范围安装、用户数据迁移或自动更新器已经验证。这不是向用户提供的安装/卸载工具，不要以刚下载的 ZIP 自报的摘要作为可信输入。
 
+### 第十六轮原生结果
+
+[Apple Silicon 验收记录](https://github.com/conefedu/purrminal/actions/runs/48311543747)对应候选提交 [b4d92c4](https://github.com/conefedu/purrminal/commit/b4d92c4278fce275872a2afdd8af0cfc7f2c64db)。ARM64 release 程序构建成功，只链接系统库；三个原生 PTY 用例通过。完整工作区命令退出 101：应用单元测试 **420 通过、1 失败、14 忽略**。已有两项快捷键、两项导入和两项连接拒绝回归仍然通过，不能据此将工作区判为通过。
+
+失败的是 SFTP 上传选择测试。日志将 panic 定位到[第 140 行](https://github.com/conefedu/purrminal/blob/b4d92c4278fce275872a2afdd8af0cfc7f2c64db/src/remote/sftp_panel/upload_selection.rs#L133-L146)：测试在临时目录创建文件名以原始字节 `0xff` 结尾的文件时失败，尚未调用产品代码检查上传列表。这不是一次传输失败；日志未报告该文件操作的具体错误码。
+
+打包按设计停止：没有候选预览 ZIP，没有重建旧版，没有执行安装、升级、回滚或移除，上传产物为零。合成生命周期检查通过，不替代这些原生步骤。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。
