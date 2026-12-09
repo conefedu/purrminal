@@ -316,3 +316,9 @@ above, not additional failures. The default application subset contributed
 404 passes (401 unit and three process tests). A separate
 `--no-default-features -p purrminal` run passed **369** (six ignored);
 the suites overlap. These numbers do not cover GUI interactions or another OS.
+
+### Integrated R8 candidate
+
+On the exact Linux x86-64 source [ecfc7f3](https://github.com/conefedu/purrminal/commit/ecfc7f358658b0f0051ecf3fbf63f2a394d34bb1), the full workspace found an extra regression: saving a configuration with opaque fields serialized the pane-resize step differently from a direct save (`0.10000000149011612` versus `0.1`). The run recorded 683 passed, 13 failed and 11 ignored.
+
+The rerun on [3897957](https://github.com/conefedu/purrminal/commit/38979571e8512fd737a83e58bdabc12527934027) passed both the original guard and a new default/custom-step regression. The full workspace finished with **685 passed, 12 failed and 11 ignored**. All 12 failures are the same OpenSSH PTY and agent fixture restrictions described above. The separate no-default-features app suite passed **377** with seven ignored (overlapping coverage). Neither run is a GUI or release acceptance.

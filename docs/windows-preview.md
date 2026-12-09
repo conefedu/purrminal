@@ -1,6 +1,6 @@
 # Windows x64 私有试用验收 / Private Windows x64 preview
 
-此流程不会自动发布或上传文件。发布构建、ConPTY 本地终端测试和桌面输入法是三个独立的验收项。原生 ConPTY 测试须收到子进程对写入输入的回执，只有它与构建均通过才生成 ZIP。窗口缩放、原生桌面和真实输入法仍需单独验收。
+此流程不会自动发布或上传文件。发布构建、ConPTY 本地终端测试和桌面输入法是三个独立的验收项。当前脚本在生成 ZIP 前分别要求子进程确认输入输出、MSVC 发布构建成功，以及子进程读到放大和缩小后的终端尺寸。原生桌面拖动、真实输入法和安装仍须单独验收；下文的早期运行不包含新的尺寸门槛。
 
 ## 构建
 
@@ -12,7 +12,7 @@ $out = Join-Path $env:TEMP ("purrminal-preview-" + [Guid]::NewGuid())
 pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit -OutputDir $out
 ```
 
-构建脚本只写本机，在输出目录保留 `conpty.log`、`build.log`、ZIP 与旁边的 `.sha256` 文件。包内 `build-info.txt` 列出项目仓库、该提交的源码链接、工具链和 EXE SHA-256；项目双授权及仓库已记录的第三方声明、许可原文也随包提供。这些声明不是全部传递依赖的授权清单；此试用包不是正式 Release 或安装程序。
+构建脚本只写本机，在输出目录保留 `conpty.log`、`build.log`、`conpty-resize.log`、ZIP 与旁边的 `.sha256` 文件。包内 `build-info.txt` 列出项目仓库、该提交的源码链接、工具链和 EXE SHA-256；项目双授权及仓库已记录的第三方声明、许可原文也随包提供。这些声明不是全部传递依赖的授权清单；此试用包不是正式 Release 或安装程序。
 
 解压前比较 `Get-FileHash -Algorithm SHA256 -LiteralPath <ZIP路径>` 与预期 SHA-256；解压后可再核对 EXE 与 `build-info.txt`。一同收到的校验文件只能检出内容差异，不能替代可信来源或签名。
 
@@ -21,16 +21,14 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
 [Windows 核验工作流](../.github/workflows/windows-preview-pilot.yml)仅在公开仓库的
 `dot/named-split-readiness` 分支推送**且该工作流文件自身被修改**时触发。
 它使用标准 `windows-2025` x64 运行器，匿名检出本次推送的准确提交，运行上面的
-原生构建与 ConPTY 测试，再本地核验 ZIP；不缓存、不上传、不发布。只对照
-[首次运行记录](https://github.com/conefedu/purrminal/actions/runs/48192957481)
-的结论与源码 SHA。工作流启动不等于测试通过。
+原生构建与 ConPTY 测试，再本地核验 ZIP；不缓存、不上传、不发布。
+结果只适用于对应源码 SHA；工作流启动不等于测试通过。
 
-The first pilot checks
+The [first pilot](https://github.com/conefedu/purrminal/actions/runs/48192957481) checked
 [`1b15480`](https://github.com/conefedu/purrminal/commit/1b154802609f51e831c8057ff110665d44c8932a),
-not every subsequent development commit. A successful run means the MSVC
-release build, child-acknowledged ConPTY input/output and local ZIP verification
-passed on that image. It does not cover ConPTY resize, interactive desktop/IME,
-signing, or installation. No binary artifact is distributed.
+not every subsequent development commit. This and the follow-up below predate
+the ConPTY resize gate added in [bedd24f](https://github.com/conefedu/purrminal/commit/bedd24f48e22bdd2c879c54462b2743e9775c3b4).
+No binary artifact is distributed.
 
 首次运行在真实 Windows x64 上成功检出指定 SHA，随后在编译 SSH 库时报错：
 `crates/purrminal-ssh/src/auth.rs` 的两处调用方直接使用了仅在 Unix 上提供的
@@ -41,6 +39,12 @@ At this exact commit the runner reached the native Rust compiler, which
 reported four E0599 errors at `auth.rs` lines 161, 165, 204 and 205:
 `connect_uds` / `connect_env` are Unix-only. The ConPTY test binary did
 not compile. No Windows test receipt or preview package was produced.
+
+### Windows follow-up / 第二次云端构建
+
+The [second native run](https://github.com/conefedu/purrminal/actions/runs/48202926762) checked [`0ff7ae8`](https://github.com/conefedu/purrminal/commit/0ff7ae8b05a4266ef0fc1559bcd5ee18542071cf). The MSVC desktop test executable compiled and the separate synthetic Windows SSH-agent test passed once against an empty local named pipe, without real keys. The ConPTY test itself failed: it did not see the expected default shell output marker within ten seconds. That assertion runs **before** the input acknowledgement, the release build and ZIP creation. Those later stages did not pass or produce an artifact. The log does not establish why the marker was missing.
+
+Windows 原生空代理命名管道测试已通过，但默认 shell 的输出标记超时。此记录不代表 ConPTY 输入输出已通过，也不包含尺寸、真实桌面或中文输入法验收。
 
 ## 下载后的离线包核验
 
