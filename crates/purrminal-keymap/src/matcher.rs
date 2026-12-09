@@ -2,6 +2,7 @@
 //! the longest bound sequence that ends with the current stroke wins, and a
 //! stroke that is a strict prefix of some binding is held as pending.
 use crate::{KeySequence, Keymap, Keystroke};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,8 +15,42 @@ pub enum MatchResult {
     NoMatch,
 }
 
+/// The original keymap remains available to the editor. Only rebuild this
+/// prefix index when bindings change, never on an ordinary terminal keypress.
+#[derive(Default)]
+struct Prefix {
+    next: HashMap<Keystroke, usize>,
+    action: Option<String>,
+}
+
+fn index(keymap: &Keymap) -> Vec<Prefix> {
+    // Flat storage also avoids recursive drops for unusually long user chords.
+    let mut nodes = vec![Prefix::default()];
+    for (action, sequences) in &keymap.bindings {
+        for sequence in sequences.iter().filter(|seq| !seq.0.is_empty()) {
+            let mut at = 0;
+            for stroke in &sequence.0 {
+                at = if let Some(&existing) = nodes[at].next.get(stroke) {
+                    existing
+                } else {
+                    let child = nodes.len();
+                    nodes[at].next.insert(stroke.clone(), child);
+                    nodes.push(Prefix::default());
+                    child
+                };
+            }
+            // BTreeMap action order breaks exact ties, as in the linear scan.
+            nodes[at].action.get_or_insert_with(|| action.clone());
+        }
+    }
+    nodes
+}
+
 pub struct Matcher {
     keymap: Keymap,
+    prefixes: Vec<Prefix>,
+    /// Index of the current pending path, or zero (the root) after reset.
+    at: usize,
     pending: Vec<Keystroke>,
     last: Option<Instant>,
     /// Pending strokes older than this are discarded (Tabby uses ~2s).
@@ -25,7 +60,9 @@ pub struct Matcher {
 impl Matcher {
     pub fn new(keymap: Keymap) -> Self {
         Self {
+            prefixes: index(&keymap),
             keymap,
+            at: 0,
             pending: vec![],
             last: None,
             timeout: Duration::from_secs(2),
@@ -37,12 +74,14 @@ impl Matcher {
     }
 
     pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.prefixes = index(&keymap);
         self.keymap = keymap;
         self.reset();
     }
 
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.at = 0;
         self.last = None;
     }
 
@@ -59,39 +98,35 @@ impl Matcher {
             .last
             .is_some_and(|t| now.duration_since(t) > self.timeout)
         {
-            self.pending.clear();
+            self.reset();
         }
-        self.last = Some(now);
+        let extension = self.prefixes[self.at].next.get(&stroke).copied();
         self.pending.push(stroke);
 
-        // Try the full pending buffer, then progressively shorter suffixes.
-        for start in 0..self.pending.len() {
-            let tail = &self.pending[start..];
-            let mut exact: Option<(&str, usize)> = None;
-            let mut longer = false;
-            for (action, seqs) in &self.keymap.bindings {
-                for seq in seqs {
-                    if seq.0 == tail {
-                        if exact.is_none() {
-                            exact = Some((action, seq.0.len()));
-                        }
-                    } else if seq.0.len() > tail.len() && seq.starts_with(tail) {
-                        longer = true;
-                    }
-                }
-            }
-            if longer {
-                self.pending.drain(..start);
+        // One edge decides an ordinary keypress or a valid continuation. A
+        // broken chord must still try suffixes in longest-first order.
+        let found = extension.map(|node| (0, node)).or_else(|| {
+            (1..self.pending.len()).find_map(|start| {
+                self.pending[start..].iter()
+                    .try_fold(0, |at, stroke| self.prefixes[at].next.get(stroke).copied())
+                    .map(|node| (start, node))
+            })
+        });
+        let result = if let Some((start, node)) = found {
+            let prefix = &self.prefixes[node];
+            if !prefix.next.is_empty() {
+                // A longer binding holds its prefix even when it is also exact.
+                if start != 0 { self.pending.drain(..start); }
+                self.at = node;
+                self.last = Some(now);
                 return MatchResult::Pending;
             }
-            if let Some((action, _)) = exact {
-                let a = action.to_string();
-                self.reset();
-                return MatchResult::Action(a);
-            }
-        }
+            MatchResult::Action(prefix.action.as_ref().expect("non-root leaf is bound").clone())
+        } else {
+            MatchResult::NoMatch
+        };
         self.reset();
-        MatchResult::NoMatch
+        result
     }
 
     /// Convenience for tests and scripted input.
