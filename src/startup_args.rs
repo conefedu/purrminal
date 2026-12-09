@@ -3,11 +3,13 @@ use std::ffi::OsString;
 use purrminal_config::{Config, LocalOptions, Profile, ProfileKind};
 
 pub const USAGE: &str =
-    "usage: purrminal [--profile NAME_OR_ID | -e COMMAND [ARGS...] | --help]\n       purrminal --import-tabby-layout FILE ROW NAME --default-shell [--save PLAN_SHA256]";
+    "usage: purrminal [--profile NAME_OR_ID | -e COMMAND [ARGS...] | --help]\n       purrminal --cwd DIR  (Linux: fresh local shell)\n       purrminal --import-tabby-layout FILE ROW NAME --default-shell [--save PLAN_SHA256]";
 
 pub enum Startup {
     Default,
     Profile(Profile),
+    #[cfg(target_os = "linux")]
+    Directory(crate::startup_cwd::Launch),
     Help,
 }
 
@@ -15,13 +17,31 @@ pub fn resolve(
     config: &Config,
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<Startup, String> {
-    let mut args = args.into_iter().map(|arg| {
-        arg.into_string()
-            .map_err(|_| "Startup arguments must be valid UTF-8.".to_owned())
-    });
-    let Some(first) = args.next().transpose()? else {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
         return Ok(Startup::Default);
     };
+    // A filesystem path is an OS string, not a shell expression or a profile
+    // string. Do not trim, expand, or require UTF-8 for the directory.
+    if first == "--cwd" {
+        let dir = args.next().filter(|p| !p.is_empty() && !p.as_encoded_bytes().starts_with(b"-"))
+            .ok_or("--cwd requires a directory (use ./ for a name starting with '-').")?;
+        if args.next().is_some() {
+            return Err("--cwd accepts exactly one directory, without --profile or --exec.".into());
+        }
+        #[cfg(target_os = "linux")]
+        return crate::startup_cwd::Launch::prepare(std::path::Path::new(&dir), crate::local_shell::default_shell())
+            .map(Startup::Directory);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            return Err("--cwd is currently supported only on Linux.".into());
+        }
+    }
+    let utf8 = |arg: OsString| arg.into_string()
+        .map_err(|_| "Startup arguments must be valid UTF-8.".to_owned());
+    let first = utf8(first)?;
+    let mut args = args.map(utf8);
     match first.as_str() {
         "--profile" | "-p" => {
             let want = args

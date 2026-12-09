@@ -20,13 +20,29 @@ saved an ID cannot recover that distinction. Older builds may not read a
 checkpoint containing the new built-in pane type; use separate state when
 rolling back as described below.
 
-An explicit `--profile` or `--exec` launch does not restore, replace, or
-clear the saved session layout. After it exits, start Purrminal without either
-option to resume the previous layout. This isolates the layout only, not
+An explicit `--profile`, `--exec`, or `--cwd` launch does not restore, replace, or
+clear the saved session layout. After it exits, start Purrminal without these
+options to resume the previous layout. This isolates the layout only, not
 configuration or Recent history.
 
-使用 `--profile` 或 `--exec` 启动时，不读入、不覆盖、不清除已有会话布局。
-退出后不带这两个参数启动，即可恢复原布局。此规则只隔离布局，不隔离配置或最近使用记录。
+使用 `--profile`、`--exec` 或 `--cwd` 启动时，不读入、不覆盖、不清除已有会话布局。
+退出后不带这些参数启动，即可恢复原布局。此规则只隔离布局，不隔离配置或最近使用记录。
+
+**Open in a directory (Linux).** Run `purrminal --cwd '/path/to/your project'`
+or `purrminal --cwd .` for a fresh system shell, not the configured default
+profile. Pass one literal path; relative paths start at the caller’s directory.
+Quote paths in your calling shell. Purrminal does not expand `~` or variables,
+or run a `cd` command. The directory must still exist when the shell starts;
+there is no home-directory or default-profile fallback. Do not combine this
+option with `--profile` or `--exec`. As usual, everything after an `--exec`
+command is that program’s argument, not an option to Purrminal. Other OSes
+reject `--cwd`; no file-manager menu or registry entry is installed.
+
+**在指定目录打开（Linux）**：运行 `purrminal --cwd '/路径/项目 1'`，或用
+`purrminal --cwd .` 在当前目录打开新的系统 shell，不会启动默认配置。
+参数是一个原样使用的目录路径，无需手写 `cd` 命令。请在调用方 shell 中正确
+加引号；Purrminal 不展开 `~` 或变量。目录失效时不会改到主目录或启动其他配置。
+此选项不能与 `--profile`、`--exec` 组合；其他系统暂不支持，也不会添加文件管理器菜单。
 
 **New window** (Ctrl+Shift+N on Linux/Windows, Cmd+N on macOS) opens a normal
 window with a fresh session using the configured default profile. It does not

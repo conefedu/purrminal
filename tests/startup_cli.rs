@@ -39,3 +39,44 @@ fn invalid_explicit_profile_exits_before_creating_the_workspace() {
         assert!(stderr.contains("usage: purrminal"), "{stderr}");
     }
 }
+
+#[test]
+fn cwd_errors_exit_before_opening_a_window_or_using_a_saved_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let session = dir.join("session.json");
+    std::fs::write(&session, b"untouched checkpoint").unwrap();
+    std::fs::create_dir(dir.join("研发 & $HOME")).unwrap();
+    let cases = [
+        (vec!["--cwd"], "--cwd requires"),
+        (vec!["--cwd", ""], "--cwd requires"),
+        (vec!["--cwd", "--profile"], "--cwd requires"),
+        (vec!["--cwd", ".", "--exec", "unused"], "--cwd accepts exactly"),
+        (vec!["--cwd", ".", "--profile", "unused"], "--cwd accepts exactly"),
+        (vec!["--profile", "unused", "--cwd", "."], "--profile accepts exactly"),
+        // Exit before GPUI even for a valid literal relative directory: the
+        // synthetic relative SHELL must never be looked up inside it.
+        #[cfg(target_os = "linux")]
+        (vec!["--cwd", "研发 & $HOME"], "--cwd requires an absolute system shell"),
+        #[cfg(target_os = "linux")]
+        (vec!["--cwd", "absent"], "--cwd requires an existing"),
+        #[cfg(target_os = "linux")]
+        (vec!["--cwd", "session.json"], "--cwd requires an existing"),
+        #[cfg(not(target_os = "linux"))]
+        (vec!["--cwd", "."], "--cwd is currently supported only on Linux"),
+    ];
+    for (args, expected) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal"))
+            .args(&args).current_dir(dir)
+            .env("PURRMINAL_CONFIG", dir.join("config.toml"))
+            .env("PURRMINAL_SESSION", &session)
+            .env("SHELL", "./should-not-start")
+            .env_remove("PURRMINAL_VAULT_PASSPHRASE")
+            .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert_eq!(std::fs::read(&session).unwrap(), b"untouched checkpoint");
+    }
+}

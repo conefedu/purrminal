@@ -31,6 +31,8 @@ mod pty_admission;
 mod remote;
 mod session;
 mod startup_args;
+#[cfg(target_os = "linux")]
+mod startup_cwd;
 mod tabby_layout_cli;
 #[cfg(feature = "settings-ui")]
 mod settings_view;
@@ -80,9 +82,12 @@ fn main() {
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let (config, config_file) = config_file::ConfigFile::load(config_path);
+    use workspace::workspace_windows::Seed;
     let initial = match startup_args::resolve(&config, args) {
-        Ok(startup_args::Startup::Default) => None,
-        Ok(startup_args::Startup::Profile(profile)) => Some(profile),
+        Ok(startup_args::Startup::Default) => Seed::Fresh(None),
+        Ok(startup_args::Startup::Profile(profile)) => Seed::Fresh(Some(profile)),
+        #[cfg(target_os = "linux")]
+        Ok(startup_args::Startup::Directory(launch)) => Seed::Directory(launch),
         Ok(startup_args::Startup::Help) => {
             println!("{}", startup_args::USAGE);
             return;
@@ -96,7 +101,7 @@ fn main() {
     motion::init_system_preference();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
     // Explicit launches do not adopt the saved layout and must not replace it.
-    let checkpoint_isolated = initial.is_some();
+    let checkpoint_isolated = !matches!(initial, Seed::Fresh(None));
     let checkpoint = if checkpoint_isolated { None } else { workspace::workspace_windows::inspect_checkpoint(&config) };
     let checkpoint_rejected = matches!(&checkpoint, Some(session_restore::CheckpointRead::Rejected));
     let restore = workspace::workspace_windows::restorable(&config, checkpoint);
@@ -132,7 +137,7 @@ fn main() {
             receipt
         });
         let front = opened.unwrap_or_else(|| {
-            windows::open_window(cx, args, Seed::Fresh(initial), Flavor::Normal, None).expect("open window")
+            windows::open_window(cx, args, initial, Flavor::Normal, None).expect("open window")
         });
         if let Some(receipt) = receipt {
             windows::show_restore_receipt(cx, front, receipt);

@@ -56,6 +56,8 @@ impl RestoreReceipt {
 
 pub enum Seed<'a> {
     Fresh(Option<Profile>),
+    #[cfg(target_os = "linux")]
+    Directory(crate::startup_cwd::Launch),
     Adopt(AdoptedTabs),
     Restore(WindowState, &'a mut RestoreCounts),
 }
@@ -525,6 +527,24 @@ impl Workspace {
 
     pub(super) fn apply_seed(&mut self, seed: Seed<'_>, window: &mut Window, cx: &mut Context<Self>) {
         match seed {
+            #[cfg(target_os = "linux")]
+            Seed::Directory(launch) => {
+                match launch.spawn(&self.config) {
+                    Ok((profile, session)) => {
+                        let id = alloc_id();
+                        self.install_session(id, session, &profile, None, window, cx);
+                        self.open_single_pane_tab(id);
+                    }
+                    Err(error) => {
+                        log::error!("could not open --cwd shell: {error:#}");
+                        self.workspace_launch_failed = true;
+                        self.focus_active(window, cx);
+                        // Never substitute the configured default (possibly a
+                        // remote session) if the requested directory changed.
+                        return;
+                    }
+                }
+            }
             // A fresh window should not launch a failed default *twice*.
             // Explicit launches still get the existing default fallback.
             Seed::Fresh(Some(profile)) => self.new_tab(profile, window, cx),
