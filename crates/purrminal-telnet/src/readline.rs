@@ -1,5 +1,5 @@
 //! Grapheme-aware local line editor with private, per-connection command recall.
-//! No completion, hex decoding, or remote redraw.
+//! Text or validated hex-byte submission. No completion or remote redraw.
 //! All state, including split UTF-8 and bracketed-paste frames, is per session.
 
 use std::{collections::VecDeque, io};
@@ -18,6 +18,32 @@ const UNSUPPORTED: &[u8] =
     "\r\n[Purrminal: unsupported editing key or text; line discarded. Enter or Ctrl-U to resume.]\r\n[不支持此按键或文本，已取消当前行。按 Enter 或 Ctrl-U 继续。]\r\n".as_bytes();
 const BAD_PASTE: &[u8] =
     "\r\n[Purrminal: paste not added; use one printable line within 4096 bytes.]\r\n[未粘贴：请输入一行可打印文本，总计不超过 4096 字节。]\r\n".as_bytes();
+
+const BAD_HEX: &[u8] = "\r\n[Purrminal: invalid hex; nothing sent. Re-enter complete pairs such as 41 FF.]\r\n[十六进制输入无效，未发送。请重新输入完整字节，如 41 FF。]\r\n".as_bytes();
+
+/// Tabby accepts whitespace-separated runs with optional lowercase 0x.
+/// Validate the whole draft before emitting anything: never send a decoded
+/// prefix, silently pad a half-byte, or forward the original notation.
+fn decode_hex(line: &str) -> Option<Vec<u8>> {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut bytes = Vec::with_capacity(line.len() / 2);
+    // JS whitespace includes the byte-order mark (not Rust's is_whitespace).
+    for token in line.split(|c: char| c.is_whitespace() || c == '\u{feff}').filter(|s| !s.is_empty()) {
+        let digits = token.strip_prefix("0x").unwrap_or(token).as_bytes();
+        if digits.is_empty() || digits.len() % 2 != 0 { return None; }
+        for pair in digits.chunks_exact(2) {
+            bytes.push(nibble(pair[0])? << 4 | nibble(pair[1])?);
+        }
+    }
+    Some(bytes)
+}
 
 /// Only Peer goes through output-newline translation and Telnet IAC escaping.
 /// Local is trusted editor feedback, not arbitrary terminal control input.
@@ -132,6 +158,7 @@ impl History {
 
 #[derive(Default)]
 pub(crate) struct Readline {
+    hex: bool,
     draft: String,
     cursor: usize, // UTF-8 byte offset at a grapheme boundary of the editable segment
     history: History,
@@ -159,6 +186,8 @@ pub(crate) struct Readline {
 }
 
 impl Readline {
+    pub(crate) fn new(hex: bool) -> Self { Self { hex, ..Self::default() } }
+
     pub(crate) fn own_view(&mut self) {
         if !self.view_owned {
             self.view_owned = true;
@@ -432,13 +461,22 @@ impl Readline {
                             emit(Output::Local(&local))?;
                             local.clear();
                         }
-                        // Always generate LF here, before configured outbound
-                        // translation. Never replay a partially delivered line.
-                        self.draft.push('\n');
-                        let result = emit(Output::Peer(self.draft.as_bytes()));
+                        let end = self.draft.len();
+                        let result = if self.hex {
+                            // Enter commits the bytes but contributes no byte.
+                            // Decoded controls never reach terminal scrollback.
+                            let Some(bytes) = decode_hex(&self.draft) else {
+                                self.clear();
+                                emit(Output::Local(BAD_HEX))?;
+                                continue;
+                            };
+                            emit(Output::Peer(&bytes))
+                        } else {
+                            self.draft.push('\n');
+                            emit(Output::Peer(self.draft.as_bytes()))
+                        };
                         // Only committed, previously visible text belongs in
                         // scrollback. Do not echo a failed or fully hidden line.
-                        let end = self.draft.len() - 1;
                         if result.is_ok() && echo && current() && !self.private_line {
                             self.history.record(&self.draft[..end]);
                         }

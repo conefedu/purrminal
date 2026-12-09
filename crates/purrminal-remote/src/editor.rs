@@ -8,9 +8,9 @@ pub const BAUD_PRESETS: [u32; 10] = [1200, 2400, 4800, 9600, 19200, 38400, 57600
 
 /// Step through the same Telnet choices in the editor and Quick Connect.
 pub fn cycle_telnet_input_mode(mode: TelnetInputMode, delta: i32) -> TelnetInputMode {
-    use TelnetInputMode::{LocalEcho, Normal, Readline};
-    const MODES: [TelnetInputMode; 3] = [Normal, LocalEcho, Readline];
-    let pos = match mode { Normal => 0, LocalEcho => 1, Readline => 2 };
+    use TelnetInputMode::{LocalEcho, Normal, Readline, ReadlineHex};
+    const MODES: [TelnetInputMode; 4] = [Normal, LocalEcho, Readline, ReadlineHex];
+    let pos = match mode { Normal => 0, LocalEcho => 1, Readline => 2, ReadlineHex => 3 };
     MODES[(pos + delta.rem_euclid(MODES.len() as i32) as usize) % MODES.len()]
 }
 
@@ -554,13 +554,13 @@ mod tests {
 
     #[test]
     fn telnet_choices_wrap_in_both_directions() {
-        use TelnetInputMode::{LocalEcho, Normal, Readline};
-        for (before, after) in [(Normal, LocalEcho), (LocalEcho, Readline), (Readline, Normal)] {
+        use TelnetInputMode::{LocalEcho, Normal, Readline, ReadlineHex};
+        for (before, after) in [(Normal, LocalEcho), (LocalEcho, Readline), (Readline, ReadlineHex), (ReadlineHex, Normal)] {
             assert_eq!(cycle_telnet_input_mode(before, 1), after);
             assert_eq!(cycle_telnet_input_mode(after, -1), before);
             assert_eq!(cycle_telnet_input_mode(before, 0), before);
-            assert_eq!(cycle_telnet_input_mode(before, i32::MAX), after);
-            assert_eq!(cycle_telnet_input_mode(before, i32::MIN), after);
+            assert_eq!(cycle_telnet_input_mode(after, i32::MAX), before);
+            assert_eq!(cycle_telnet_input_mode(before, i32::MIN), before);
         }
     }
 
@@ -568,7 +568,7 @@ mod tests {
     fn telnet_edits_round_trip_mode_without_changing_newlines_or_profile_metadata() {
         use purrminal_config::Newlines;
         let c = cfg();
-        let modes = [TelnetInputMode::Normal, TelnetInputMode::LocalEcho, TelnetInputMode::Readline];
+        let modes = [TelnetInputMode::Normal, TelnetInputMode::LocalEcho, TelnetInputMode::Readline, TelnetInputMode::ReadlineHex];
         for mode in modes {
             let mut profile = Profile::new("telnet:fixture", "Fixture", ProfileKind::Telnet(TelnetOptions {
                 host: "localhost".into(), port: 2323, input_mode: mode,

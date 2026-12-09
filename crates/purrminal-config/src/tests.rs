@@ -879,19 +879,19 @@ profiles:
     };
     assert_eq!(telnet("defaults"), (23, TelnetInputMode::LocalEcho, Newlines::Keep, Newlines::Crlf));
     assert_eq!(telnet("opposite"), (65535, TelnetInputMode::Readline, Newlines::Cr, Newlines::Lf));
-    assert_eq!(telnet("masked"), (0, TelnetInputMode::Readline, Newlines::Keep, Newlines::Keep));
+    assert_eq!(telnet("masked"), (0, TelnetInputMode::ReadlineHex, Newlines::Keep, Newlines::Keep));
     assert_eq!(telnet("malformed"), (0, TelnetInputMode::Normal, Newlines::Keep, Newlines::Keep));
     for id in ["negative", "zero"] { assert_eq!(telnet(id).0, 0, "{id}"); }
     for (row, field) in [
         (4, "outputNewlines"),
-        (3, "inputMode"), (3, "port"), (4, "inputMode"), (4, "inputNewlines"),
+        (3, "port"), (4, "inputMode"), (4, "inputNewlines"),
         (4, "outputMode"), (4, "scripts"), (4, "port"), (5, "port"), (6, "port"),
     ] {
         let prefix = format!("telnet profile at source row {row}: options.{field} ");
         assert!(report.warnings.iter().any(|w| w.starts_with(&prefix)), "{prefix}");
     }
-    assert_eq!(report.warnings.len(), 10);
-    assert!(report.warnings.iter().any(|w| w.contains("Enter sends the typed text, not decoded bytes")));
+    assert_eq!(report.warnings.len(), 9);
+    assert!(!report.warnings.iter().any(|w| w.starts_with("telnet profile at source row 3: options.inputMode")));
     assert!(!report.warnings.join(" ").contains("PRIVATE_"));
     assert!(!report.config.to_toml_string().unwrap().contains("PRIVATE_"));
     let legacy: TelnetOptions = toml::from_str("host = 'loopback.invalid'").unwrap();

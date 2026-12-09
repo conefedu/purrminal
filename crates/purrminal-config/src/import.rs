@@ -1031,10 +1031,7 @@ impl Importer {
                 Some("normal") => TelnetInputMode::Normal,
                 Some("local-echo") => TelnetInputMode::LocalEcho,
                 Some("readline") => TelnetInputMode::Readline,
-                Some("readline-hex") => {
-                    src.warn(self, "inputMode", "hex decoding is not supported; Enter sends the typed text, not decoded bytes");
-                    TelnetInputMode::Readline
-                }
+                Some("readline-hex") => TelnetInputMode::ReadlineHex,
                 _ => {
                     src.warn(self, "inputMode", "is not supported; normal input will be used");
                     TelnetInputMode::Normal

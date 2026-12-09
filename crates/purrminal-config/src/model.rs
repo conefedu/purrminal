@@ -679,6 +679,13 @@ pub enum TelnetInputMode {
     LocalEcho,
     Normal,
     Readline,
+    ReadlineHex,
+}
+
+impl TelnetInputMode {
+    pub fn is_line_buffered(self) -> bool {
+        matches!(self, Self::Readline | Self::ReadlineHex)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

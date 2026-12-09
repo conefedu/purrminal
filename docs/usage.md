@@ -103,8 +103,12 @@ In **Connections**, add or edit a Telnet profile and choose **Input mode**.
 Use the arrows or Space to switch modes, then save the profile. **Immediate**
 sends each key without local echo. **Local echo** also sends each key immediately
 and echoes input locally unless the peer takes over. **Send on Enter** keeps
-your current line local until Enter. Changing the mode does not change the
-profile’s receive or transmit newline rules.
+your current line local until Enter. **Hex on Enter** sends byte pairs, not
+the characters you type. For example, `41 0x4243 ff` sends the four bytes
+`41 42 43 FF`; Enter adds no newline. To include a newline, enter its
+bytes and check the profile’s transmit newline rule: it applies **after**
+decoding. Incomplete pairs or non-hex characters discard the whole line
+without sending any part. Incoming bytes display as usual, not as a hex dump.
 
 For a one-off session, type `telnet://host:port` in **Quick connect**, then
 choose **Connect · Send on Enter** or press Shift+Enter. The ordinary
@@ -114,7 +118,10 @@ IPv6 with a port, keep the address in brackets, as in `telnet://[::1]:2323`.
 
 在**连接**中心新建或编辑 Telnet 配置，在**输入模式**用左右箭头或空格切换，
 再保存配置。**逐键发送**不在本地回显；**本地回显**也逐键发送，但在对端接管前
-在本地显示输入；**回车发送**会先在本地编辑整行。切换模式不会改动收发换行规则。
+在本地显示输入；**回车发送**会先在本地编辑整行。**十六进制发送**按字节而非文本发送：
+例如 `41 0x4243 ff` 对应 `41 42 43 FF` 四个字节。按回车不会追加换行；
+要发送换行请写出对应字节，发送方向的换行规则在解码后生效。
+半个字节或非法字符会取消整行，不会发送前缀。接收方向仍是普通终端显示，不是十六进制查看器。
 
 临时连接时，在**快速连接**输入 `telnet://host:port`，选择**连接 · 回车发送**
 或按 Shift+Enter。普通的**连接**按钮和 Enter 仍保持逐键发送；临时连接不会
@@ -409,7 +416,7 @@ submitted lines. Down past the newest returns to your unfinished draft;
 recalling a line never sends it. Each connection remembers at most 30
 lines or 32 KiB in memory, never on disk. Start a line with a space to
 exclude it. Hidden input is never recalled, and a remote echo change
-clears recall. Hex input is not supported.
+clears recall. The same local editing and privacy rules apply to `readline-hex`.
 The focused terminal shows the draft
 separately from the output. Clearing it does not alter terminal text or
 scrollback. If the peer enables remote echo, previously hidden text will
@@ -421,14 +428,15 @@ For a freshly converted file, `input_newlines` is peer to terminal;
 rule from an earlier import, re-convert the original YAML for comparison
 without overwriting your settings. Re-check older profiles originally
 configured for hex input: older imports stored them as plain `readline`, so
-the saved TOML alone cannot identify them.
+the saved TOML alone cannot identify them. Select **Hex on Enter** manually
+or compare a fresh import of the source YAML. See [Tabby’s input and newline order](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-terminal/src/middleware/streamProcessing.ts#L104-L139).
 
 Telnet 配置会继承全局和直属组默认值。Readline 模式在按回车之前不会发送草稿；
 可在光标处输入或粘贴单行文本。左右键按完整字符簇移动，Home / End 跳至行首或行尾，退格删前一个字符簇，Delete 删后一个。草稿独立显示，不占终端行数，不写入滚动历史。
 上下方向键（或 Ctrl-P / Ctrl-N）可调出已发送的行；越过最新一项就回到原草稿，
 仍须按 Enter 才发送。每个连接仅在内存中保留最多 30 行、32 KiB，不写入磁盘。
 行首加空格可跳过记录。隐藏输入不能调出，对端切换回显时清空历史。
-不支持多行粘贴和十六进制输入。
+不支持多行粘贴；十六进制输入也遵循上述草稿和历史隐私规则。旧版本把导入的十六进制模式保存为普通整行输入，需手动选择**十六进制发送**，或重新导入原 YAML 以供对照。
 Telnet 未加密。新转换的 `input_newlines` 是对端到终端，`output_newlines` 是终端到对端；
 原生配置没填接收换行规则时，仍保留原始接收字节。
 

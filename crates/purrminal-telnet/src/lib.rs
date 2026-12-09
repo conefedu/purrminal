@@ -32,6 +32,8 @@ pub struct TelnetConfig {
     pub local_echo: bool,
     /// Hold bounded UTF-8 text locally and submit only on Enter.
     pub readline: bool,
+    /// Select line-buffered hex input (even when `readline` is false).
+    pub readline_hex: bool,
     pub input_newlines: NewlineMode,
     pub output_newlines: NewlineMode,
     /// Total time budget for TCP connection attempts after hostname resolution.
@@ -48,6 +50,7 @@ impl TelnetConfig {
             rows: 24,
             local_echo: true,
             readline: false,
+            readline_hex: false,
             input_newlines: NewlineMode::Keep,
             output_newlines: NewlineMode::CrLf,
             connect_timeout: Duration::from_secs(15),
@@ -58,7 +61,8 @@ impl TelnetConfig {
         use purrminal_config::{Newlines, TelnetInputMode};
         let mut c = Self::new(o.host.clone(), o.port);
         c.local_echo = o.input_mode != TelnetInputMode::Normal;
-        c.readline = o.input_mode == TelnetInputMode::Readline;
+        c.readline = o.input_mode.is_line_buffered();
+        c.readline_hex = o.input_mode == TelnetInputMode::ReadlineHex;
         let newline_mode = |rule| match rule {
             Newlines::Cr => NewlineMode::Cr,
             Newlines::Lf => NewlineMode::Lf,
@@ -242,6 +246,7 @@ impl TelnetSession {
         let sock = connect_resolved(addresses, cfg.connect_timeout, TcpStream::connect_timeout)?;
         let _ = sock.set_nodelay(true);
         let read_sock = sock.try_clone()?;
+        let buffered = cfg.readline || cfg.readline_hex;
         let shared = Arc::new(Shared {
             sock,
             wire_writer: Mutex::new(()),
@@ -249,7 +254,7 @@ impl TelnetSession {
             window: Mutex::new(WindowSize { size: (cfg.cols, cfg.rows), enabled: false }),
             echo_revision: AtomicU64::new(0),
             local_echo: cfg.local_echo,
-            readline: cfg.readline.then(|| Mutex::new(Some(readline::Readline::default()))),
+            readline: buffered.then(|| Mutex::new(Some(readline::Readline::new(cfg.readline_hex)))),
             draft_notify: OnceLock::new(),
             echo: Mutex::new(None),
             state: SessionState::new(),
@@ -266,7 +271,11 @@ impl TelnetSession {
             reader: Some(reader),
             writer: TelnetWriter {
                 shared: shared.clone(),
-                nl: Arc::new(Mutex::new(NewlineTranslator::new(cfg.output_newlines))),
+                nl: if buffered {
+                    OutboundNewlines::Line(cfg.output_newlines)
+                } else {
+                    OutboundNewlines::Stream(Arc::new(Mutex::new(NewlineTranslator::new(cfg.output_newlines))))
+                },
             },
             control: TelnetControl { shared },
         })
@@ -414,11 +423,28 @@ fn read_loop(
     shared.discard_readline();
 }
 
+// Tabby translates each submitted line independently. In hex mode the last
+// byte of one line could be CR and the first byte of the next could be LF:
+// they are two intentional sends, not a CRLF split by the caller's writes.
+#[derive(Clone)]
+enum OutboundNewlines {
+    Line(NewlineMode),
+    Stream(Arc<Mutex<NewlineTranslator>>),
+}
+impl OutboundNewlines {
+    fn translate(&self, bytes: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Line(mode) => NewlineTranslator::new(*mode).translate(bytes),
+            Self::Stream(state) => state.lock().unwrap().translate(bytes),
+        }
+    }
+}
+
 /// Sends keyboard input (IAC-escaped, newline-translated).
 #[derive(Clone)]
 pub struct TelnetWriter {
     shared: Arc<ClientHandles>,
-    nl: Arc<Mutex<NewlineTranslator>>,
+    nl: OutboundNewlines,
 }
 
 impl Write for TelnetWriter {
@@ -435,7 +461,7 @@ impl Write for TelnetWriter {
                     Ok(())
                 }
                 readline::Output::Peer(line) => {
-                    let data = self.nl.lock().unwrap().translate(line);
+                    let data = self.nl.translate(line);
                     self.shared.send_raw(&escape_iac(&data))
                 }
             })
@@ -443,7 +469,7 @@ impl Write for TelnetWriter {
             return result.map(|()| buf.len());
         }
         self.shared.checked_open()?;
-        let data = self.nl.lock().unwrap().translate(buf);
+        let data = self.nl.translate(buf);
         if self.shared.echo_on() { self.shared.display(&data); }
         self.shared.send_raw(&escape_iac(&data))?;
         Ok(buf.len())

@@ -284,3 +284,106 @@ fn middle_edits_and_pastes_are_local_until_one_enter() {
     expect_terminal(&mut reader, "(a你Z)\r\n".as_bytes()); // scrollback gets just the submitted line
     ctl.close();
 }
+
+/// Exercise real migration, native save/reload and the wire, rather than
+/// setting transport flags the app might never set when it opens a profile.
+fn imported_hex(send_newlines: &str) -> (TelnetSession, TcpStream) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let yaml = format!(
+        "version: 8\nprofileDefaults:\n  telnet:\n    options: {{inputMode: readline-hex, inputNewlines: {send_newlines}, outputNewlines: null}}\nprofiles:\n  - {{id: hex, type: telnet, options: {{host: '127.0.0.1', port: {}}}}}\n",
+        listener.local_addr().unwrap().port(),
+    );
+    let config = purrminal_config::import::import_tabby_yaml(&yaml).unwrap().config;
+    let reopened = purrminal_config::Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+    let purrminal_config::ProfileKind::Telnet(opts) = &reopened.profile("hex").unwrap().kind else { panic!() };
+    let session = TelnetSession::connect(TelnetConfig::from_profile(opts)).unwrap();
+    let peer = listener.accept().unwrap().0;
+    peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    (session, peer)
+}
+
+#[test]
+fn imported_hex_decodes_only_on_enter_then_translates_and_quotes_the_wire() {
+    let (mut session, mut peer) = imported_hex("crlf");
+    let (mut keys, ctl, mut terminal) = (session.writer(), session.control(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    keys.write_all(b"4100 ").unwrap();
+    ctl.write_readline_paste("0x0A 0xFF fE").unwrap().unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("4100 0x0A 0xFF fE"));
+    // Sentinel proves no keyboard bytes preceded Enter, and protocol replies
+    // bypass decoding and newline translation without entering the draft.
+    ctl.write_protocol_reply(b"\x1b[1;2R\n").unwrap().unwrap();
+    expect(&mut peer, b"\x1b[1;2R\n");
+    keys.write_all(b"\r\n").unwrap();
+    expect(&mut peer, b"A\0\r\n\xff\xff\xfe");
+    expect_terminal(&mut terminal, b"4100 0x0A 0xFF fE\r\n");
+    // Echo shows the user's notation, not the decoded control bytes.
+    keys.write_all(b"\x1b[A").unwrap();
+    assert_eq!(ctl.readline_draft().as_deref(), Some("4100 0x0A 0xFF fE"));
+    peer.write_all(b"reply\x07").unwrap();
+    expect_terminal(&mut terminal, b"reply\x07"); // receive mode remains independent
+    ctl.close();
+    let mut tail = Vec::new();
+    peer.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty(), "no implicit newline, replay, or close flush");
+}
+
+#[test]
+fn imported_hex_rejects_the_entire_bad_line_without_history_or_wire_prefix() {
+    let (mut session, mut peer) = imported_hex("null");
+    let (mut keys, ctl, mut terminal) = (session.writer(), session.control(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    for line in ["41 xz", "0x", "00 123", "12 0Xff", "４１", "41 0x0z"] {
+        ctl.write_readline_paste(line).unwrap().unwrap();
+        keys.write_all(b"\r").unwrap();
+        let notice = String::from_utf8(terminal.recv_timeout(Duration::from_secs(4)).unwrap()).unwrap();
+        assert!(notice.contains("nothing sent"), "expected a recoverable error");
+        assert!(!notice.contains(line), "do not include rejected input in the error");
+        keys.write_all(b"\x1b[A").unwrap();
+        assert_eq!(ctl.readline_draft(), None);
+    }
+    keys.write_all(b"\r   \r001bFe\r").unwrap();
+    ctl.close();
+    let mut bytes = vec![];
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"\x00\x1b\xfe", "invalid and empty lines must not emit even a prefix/newline");
+}
+
+#[test]
+fn hex_submissions_translate_newlines_independently() {
+    let (session, mut peer) = imported_hex("crlf");
+    // Within one submission CRLF normalizes once; between submissions the
+    // two intentionally supplied line endings must never consume each other.
+    session.writer().write_all(b"0d0A\r0d\r0A\r").unwrap();
+    session.control().close();
+    let mut got = Vec::new();
+    peer.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"\r\n\r\n\r\n");
+}
+
+#[test]
+fn hidden_hex_is_not_shown_recalled_or_silently_flushed() {
+    let (mut session, mut peer) = imported_hex("null");
+    let (mut keys, ctl, mut terminal) = (session.writer(), session.control(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    peer.write_all(&[IAC, WILL, 1]).unwrap();
+    expect(&mut peer, &[IAC, DO, 1]);
+    let all = (0u8..=255).map(|b| format!("{b:02x}")).collect::<String>();
+    ctl.write_readline_paste(&all).unwrap().unwrap();
+    assert_eq!(ctl.readline_draft(), None);
+    keys.write_all(b"\r").unwrap();
+    let mut expected: Vec<u8> = (0..=255).collect();
+    expected.push(IAC); // Telnet doubles one literal 0xff, not any other byte
+    expect(&mut peer, &expected);
+    peer.write_all(&[IAC, WONT, 1]).unwrap();
+    expect(&mut peer, &[IAC, DONT, 1]);
+    keys.write_all(b"\x1b[A").unwrap();
+    assert_eq!(ctl.readline_draft(), None);
+    ctl.write_readline_paste("beef").unwrap().unwrap();
+    ctl.close();
+    let mut tail = Vec::new();
+    peer.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty());
+    terminal.read_to_end(&mut tail).unwrap();
+    assert!(tail.is_empty(), "hidden hex may not be echoed in either representation");
+}

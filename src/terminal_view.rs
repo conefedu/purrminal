@@ -245,7 +245,7 @@ pub struct TerminalView {
     find_revision: u64,
     ime_blur: Option<(WindowId, Subscription)>,
     /// Fixed at connection creation; unrelated panes pay no draft-focus/paint cost.
-    uses_readline_draft: bool,
+    readline_draft_label: Option<&'static str>,
     draft_focus: Option<[Subscription; 2]>,
     locale: Locale,
     input_notice: Option<(InputKind, &'static str)>,
@@ -368,8 +368,11 @@ impl TerminalView {
             find_census: None,
             find_revision: 0,
             ime_blur: None,
-            uses_readline_draft: matches!(&profile.kind, purrminal_config::ProfileKind::Telnet(o)
-                if o.input_mode == purrminal_config::TelnetInputMode::Readline),
+            readline_draft_label: match &profile.kind {
+                purrminal_config::ProfileKind::Telnet(o) if o.input_mode.is_line_buffered() =>
+                    Some(if o.input_mode == purrminal_config::TelnetInputMode::ReadlineHex { "Hex draft" } else { "Draft" }),
+                _ => None,
+            },
             draft_focus: None,
             locale: Locale::for_config(config),
             input_notice: None,
@@ -1424,7 +1427,7 @@ impl Render for TerminalView {
             self.draft_focus = None;
             self.ime_blur = Some((window_id, cx.on_blur(&self.focus_handle, window, |view, _, cx| {
                 view.copy_drag.cancel_owner(view.pane_id);
-                if view.clear_preedit() || view.uses_readline_draft {
+                if view.clear_preedit() || view.readline_draft_label.is_some() {
                     cx.notify();
                 }
                 // A pane hidden or deactivated in the middle of a press may
@@ -1434,7 +1437,7 @@ impl Render for TerminalView {
                 }
             })));
         }
-        if self.draft_focus.is_none() && self.uses_readline_draft {
+        if self.draft_focus.is_none() && self.readline_draft_label.is_some() {
             // The view keeps no copy of a previously painted line. Request
             // a fresh paint on focus *and* OS activation even with blink off.
             self.draft_focus = Some([
@@ -1547,11 +1550,12 @@ impl Render for TerminalView {
                             // row, scrollback, or second text-input handler.
                             // A native preedit/candidate always takes precedence.
                             let view = entity.read(cx);
-                            if view.uses_readline_draft && marked.is_none() && !view.exited && !view.input_failed
+                            if let Some(label) = view.readline_draft_label
+                                && marked.is_none() && !view.exited && !view.input_failed
                                 && window.is_window_active() && ime_focus.is_focused(window)
                                 && let Some((text, caret)) = view.session.readline_draft()
                             {
-                                let label = view.locale.text("Draft");
+                                let label = view.locale.text(label);
                                 paint_readline_draft(&text, caret, label, bounds, &font, font_size, px(line_h), &palette, window, cx);
                             }
                             window.handle_input(&ime_focus, ElementInputHandler::new(cursor, entity), cx);

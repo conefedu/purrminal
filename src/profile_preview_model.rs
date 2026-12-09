@@ -151,7 +151,7 @@ pub(crate) enum PlanDetails {
     },
     Telnet {
         endpoint: String,
-        send_on_enter: bool,
+        input_mode: TelnetInputMode,
     },
     Serial {
         device: SerialDevice,
@@ -212,7 +212,7 @@ pub(crate) fn project(
         },
         ProfileKind::Telnet(o) => PlanDetails::Telnet {
             endpoint: endpoint_label(&o.host, o.port).ok_or(PreviewError::InvalidTarget)?,
-            send_on_enter: o.input_mode == TelnetInputMode::Readline,
+            input_mode: o.input_mode,
         },
         ProfileKind::Serial(o) => {
             if o.port.trim().is_empty() || o.baudrate == 0 {
@@ -538,14 +538,14 @@ mod tests {
         c.profiles[1] = serial.clone();
         assert_eq!(project(&c, &serial), Err(PreviewError::InvalidSerialDevice));
         assert_eq!(project(&c, &telnet).unwrap().details, PlanDetails::Telnet {
-            endpoint: "lab.invalid:23".into(), send_on_enter: false,
+            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::LocalEcho,
         });
         let mut telnet_line = telnet.clone();
         let ProfileKind::Telnet(options) = &mut telnet_line.kind else { unreachable!() };
-        options.input_mode = TelnetInputMode::Readline;
+        options.input_mode = TelnetInputMode::ReadlineHex;
         c.profiles[2] = telnet_line.clone();
         assert_eq!(project(&c, &telnet_line).unwrap().details, PlanDetails::Telnet {
-            endpoint: "lab.invalid:23".into(), send_on_enter: true,
+            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::ReadlineHex,
         });
         assert_eq!(serial_device("COM32"), SerialDevice::StandardName("COM32".into()));
         assert_eq!(serial_device("/dev/ttyUSB0"), SerialDevice::StandardName("ttyUSB0".into()));

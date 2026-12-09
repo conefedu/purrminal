@@ -97,6 +97,7 @@ impl Translator {
             TelnetInputMode::Normal => "Immediate",
             TelnetInputMode::LocalEcho => "Local echo",
             TelnetInputMode::Readline => "Send on Enter",
+            TelnetInputMode::ReadlineHex => "Hex on Enter",
         })
     }
 
@@ -105,6 +106,7 @@ impl Translator {
             TelnetInputMode::Normal => "Send now · no local echo",
             TelnetInputMode::LocalEcho => "Send now · auto local echo",
             TelnetInputMode::Readline => "Edit first · Enter sends",
+            TelnetInputMode::ReadlineHex => "Hex pairs · Enter sends",
         })
     }
 
@@ -113,6 +115,7 @@ impl Translator {
             TelnetInputMode::Normal => "Send each key now. No local echo.",
             TelnetInputMode::LocalEcho => "Send each key now. Echo locally unless the peer takes over.",
             TelnetInputMode::Readline => "Edit locally. Press Enter to send the line.",
+            TelnetInputMode::ReadlineHex => "Enter complete byte pairs, such as 41 FF. Enter sends the bytes without adding a newline.",
         })
     }
 
@@ -267,6 +270,7 @@ mod tests {
             (TelnetInputMode::Normal, "Immediate", "逐键发送"),
             (TelnetInputMode::LocalEcho, "Local echo", "本地回显"),
             (TelnetInputMode::Readline, "Send on Enter", "回车发送"),
+            (TelnetInputMode::ReadlineHex, "Hex on Enter", "十六进制发送"),
         ] {
             assert_eq!(en.telnet_mode_label(mode), label);
             assert_eq!(zh.telnet_mode_label(mode), localized);
