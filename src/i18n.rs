@@ -70,6 +70,10 @@ impl Locale {
                 TabbySourceError::Encrypted => "This configuration is encrypted. Select a separate unencrypted copy with only the settings you want to import.",
                 TabbySourceError::InvalidEncryptionFlag => "The top-level encrypted flag must be true, false, or null.",
                 TabbySourceError::RootMerge => "Expand top-level YAML merge keys in a separate copy, then select it.",
+                TabbySourceError::ColorScheme { field, reason } =>
+                    return self.color_scheme_preview_error(field, None, reason),
+                TabbySourceError::ColorSchemeRow { field, row, reason } =>
+                    return self.color_scheme_preview_error(field, Some(row), reason),
             },
             ReadError::DuplicateId { first, second } => {
                 return match self {
@@ -79,6 +83,46 @@ impl Locale {
             }
         };
         self.text(message).into()
+    }
+
+    #[cfg(feature = "settings-ui")]
+    fn color_scheme_preview_error(self, field: &str, row: Option<usize>, reason: &str) -> String {
+        // Only interpolate fixed field labels and a one-based list position.
+        // Never echo source names, values, or an unfamiliar parser diagnostic.
+        let location = match (field, row) {
+            ("terminal.customColorSchemes", Some(row)) => match self {
+                Self::English => format!("terminal.customColorSchemes entry {row}"),
+                Self::SimplifiedChinese => format!("terminal.customColorSchemes 第 {row} 项"),
+            },
+            ("profiles.terminalColorScheme", Some(row)) => match self {
+                Self::English => format!("Source profile {row}, terminalColorScheme"),
+                Self::SimplifiedChinese => format!("源配置列表第 {row} 项的 terminalColorScheme"),
+            },
+            ("terminal.colorScheme", None) => "terminal.colorScheme".into(),
+            ("terminal.lightColorScheme", None) => "terminal.lightColorScheme".into(),
+            ("terminal.customColorSchemes", None) => "terminal.customColorSchemes".into(),
+            _ => match self {
+                Self::English => "Color scheme".into(),
+                Self::SimplifiedChinese => "配色方案".into(),
+            },
+        };
+        let (en, zh) = match reason {
+            "expected a list of palettes" => ("Use a list of color schemes.", "请填写配色方案列表。"),
+            "expected a palette object" => ("Use a mapping of color scheme fields.", "请将配色方案写为键值结构。"),
+            "expected a nonempty name" => ("Set name to nonempty text.", "请将 name 设为非空文本。"),
+            "expected foreground, background, cursor and exactly 16 ANSI RGB colors" => (
+                "Specify foreground, background, cursor and a colors list of exactly 16 ANSI colors, all as RGB values.",
+                "请用 RGB 值填写 foreground、background、cursor，以及恰好含 16 个 ANSI 颜色的 colors 列表。"),
+            "unknown name-only reference; supply the complete palette" =>
+                ("This name does not match a known palette. Supply the full palette.", "找不到与此名称匹配的调色板。请填写完整配色方案。"),
+            "ambiguous name-only reference; supply the complete palette" =>
+                ("More than one palette has this name. Supply the full palette.", "多个调色板使用了此名称。请填写完整配色方案。"),
+            _ => ("Review this color scheme in a copy of the file.", "请在文件副本中核对此配色方案。"),
+        };
+        match self {
+            Self::English => format!("{location}: {en}"),
+            Self::SimplifiedChinese => format!("{location}：{zh}"),
+        }
     }
 
     #[cfg(feature = "settings-ui")]

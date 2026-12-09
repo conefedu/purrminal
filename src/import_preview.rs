@@ -513,6 +513,34 @@ profiles:
     }
 
     #[test]
+    fn color_scheme_preview_localizes_field_and_source_position_without_values() {
+        use crate::i18n::Locale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_FILE.yaml");
+        for (source, en_location, zh_location, en_hint, zh_hint) in [
+            ("terminal: {customColorSchemes: PRIVATE_VALUE}", "terminal.customColorSchemes", "terminal.customColorSchemes", "list of color schemes", "配色方案列表"),
+            ("terminal: {customColorSchemes: [{name: Dracula}, {name: PRIVATE_VALUE, colors: []}]}", "terminal.customColorSchemes entry 2", "terminal.customColorSchemes 第 2 项", "16 ANSI colors", "16 个 ANSI 颜色"),
+            ("terminal: {colorScheme: PRIVATE_VALUE}", "terminal.colorScheme", "terminal.colorScheme", "mapping", "键值"),
+            ("terminal: {lightColorScheme: {name: PRIVATE_UNKNOWN}}", "terminal.lightColorScheme", "terminal.lightColorScheme", "full palette", "完整配色方案"),
+            ("profiles: [{type: unsupported}, {type: local, name: PRIVATE_PROFILE, terminalColorScheme: {name: [PRIVATE_VALUE]}}]", "Source profile 2, terminalColorScheme", "源配置列表第 2 项的 terminalColorScheme", "nonempty", "非空"),
+        ] {
+            fs::write(&path, source).unwrap();
+            let error = read_preview(&path).err().expect("invalid palette must not yield a preview");
+            let en = Locale::English.yaml_preview_error(error);
+            let zh = Locale::SimplifiedChinese.yaml_preview_error(error);
+            assert!(en.contains(en_location) && en.contains(en_hint), "{en}");
+            assert!(zh.contains(zh_location) && zh.contains(zh_hint), "{zh}");
+            assert!(!format!("{en} {zh}").contains("PRIVATE"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+        let future = ReadError::TabbySource(TabbySourceError::ColorSchemeRow {
+            field: "PRIVATE_FUTURE_FIELD", row: 5, reason: "PRIVATE_FUTURE_DIAGNOSTIC",
+        });
+        assert_eq!(Locale::English.yaml_preview_error(future), "Color scheme: Review this color scheme in a copy of the file.");
+        assert_eq!(Locale::SimplifiedChinese.yaml_preview_error(future), "配色方案：请在文件副本中核对此配色方案。");
+    }
+
+    #[test]
     fn local_preview_identifies_direct_and_inherited_launch_errors_without_source_values() {
         use crate::i18n::Locale;
 
