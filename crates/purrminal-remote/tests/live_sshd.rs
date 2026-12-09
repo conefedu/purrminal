@@ -532,3 +532,52 @@ fn recursive_sftp_upload_requires_a_directory_destination() {
 fn recursive_sftp_download_requires_a_directory_destination() {
     check_sftp_directory_destination(Direction::Download);
 }
+
+// A Linux directory can contain distinct byte names that both become the
+// same replacement character through lossy conversion. A literal U+FFFD,
+// however, is a valid name and must remain uploadable.
+#[cfg(target_os = "linux")]
+#[test]
+fn recursive_sftp_upload_rejects_unrepresentable_child_names_without_replacement() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let source = tempfile::tempdir().unwrap();
+    let dest = server.path("uploads");
+    std::fs::create_dir(&dest).unwrap();
+    let alias = "report-\u{fffd}";
+    std::fs::write(dest.join(alias), b"original").unwrap();
+    let bad = [OsStr::from_bytes(b"report-\xfe"), OsStr::from_bytes(b"report-\xff")];
+    for name in bad {
+        std::fs::write(source.path().join(name), b"invalid name").unwrap();
+    }
+    std::fs::write(source.path().join("a-first"), b"first").unwrap();
+    std::fs::write(source.path().join(alias), b"literal").unwrap();
+
+    let upload = |target: &std::path::Path| {
+        let (sf, src, dst) = (sftp.clone(), source.path().to_owned(), target.to_owned());
+        block_on(async move { sf.upload(&src, dst.to_str().unwrap(), |_| true).await })
+    };
+    let result = upload(&dest);
+    assert_eq!(std::fs::read(dest.join(alias)).unwrap(), b"original",
+        "lossy conversion overwrote the pre-existing file; result: {result:?}");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("UTF-8") && error.contains("rename"), "{error}");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "no sibling or staging file created");
+    let absent = server.path("absent");
+    assert!(upload(&absent).is_err());
+    assert!(!absent.exists(), "reject this directory's invalid names before creating it");
+
+    // Rename the two invalid components, then verify every name and payload
+    // on the actual server, including the valid literal replacement character.
+    for (before, after) in bad.into_iter().zip(["日志", "résumé"]) {
+        std::fs::rename(source.path().join(before), source.path().join(after)).unwrap();
+    }
+    assert_eq!(upload(&dest).unwrap(), (5 + 7 + 2 * 12) as u64);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 4);
+    for (name, contents) in [("a-first", "first"), (alias, "literal"), ("日志", "invalid name"), ("résumé", "invalid name")] {
+        assert_eq!(std::fs::read(dest.join(name)).unwrap(), contents.as_bytes());
+    }
+}

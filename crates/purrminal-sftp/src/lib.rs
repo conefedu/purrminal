@@ -266,6 +266,9 @@ impl Sftp {
 
     /// Uploads a local file or directory (recursively) to `remote`.
     /// A directory merges into an existing directory, never a regular file.
+    /// Each visited directory's child names must be representable as UTF-8
+    /// before it is created or any of its children are uploaded. Files
+    /// completed in earlier directories are not rolled back.
     /// Returns bytes sent. File modes are copied.
     pub async fn upload(
         &self,
@@ -292,7 +295,11 @@ impl Sftp {
             let mut rd = tokio::fs::read_dir(local).await.map_err(lerr)?;
             let mut names = vec![];
             while let Some(e) = rd.next_entry().await.map_err(lerr)? {
-                names.push(e.file_name());
+                // The SFTP client takes strings. Lossy conversion could
+                // publish distinct local names onto the very same target.
+                names.push(e.file_name().into_string().map_err(|name| SftpError::Other(
+                    format!("local file name {name:?} in {local:?} is not valid UTF-8; rename it before uploading")
+                ))?);
                 // Local enumeration is incremental; a wide directory need
                 // not wait until sorting and recursion to observe Cancel.
                 if names.len() % 256 == 0 {
@@ -314,7 +321,7 @@ impl Sftp {
             }
             let mut total = 0;
             for n in names {
-                let r = join(remote, &n.to_string_lossy());
+                let r = join(remote, &n);
                 total += Box::pin(self.upload_inner(&local.join(&n), &r, progress, done)).await?;
             }
             return Ok(total);
