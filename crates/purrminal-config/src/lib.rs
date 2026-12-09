@@ -53,6 +53,13 @@ pub enum ConfigError {
         field: &'static str,
         expected: &'static str,
     },
+    #[error("SSH profile at source row {row}: options.{field} must be {expected}; fix the source YAML before importing")]
+    InvalidSshRouteOption {
+        row: usize,
+        // Generated solely from a known option name and optional list index.
+        field: String,
+        expected: &'static str,
+    },
     #[error("Tabby configuration YAML must contain a mapping at the top level")]
     TabbyYamlMustBeMapping,
     #[error(transparent)]

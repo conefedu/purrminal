@@ -1233,6 +1233,12 @@ impl SettingsView {
                 |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, -5_000),
                 |c| c.terminal.scrollback_lines = step_scrollback_lines(c.terminal.scrollback_lines, 5_000),
             ))
+            .child(self.stepper_row(
+                ("Pane resize step", "Fraction of the split changed by each keyboard resize"),
+                "pane-resize-step", format!("{:.0}%", 100. * t.effective_pane_resize_step()), cx,
+                |c| c.terminal.adjust_pane_resize_step(false),
+                |c| c.terminal.adjust_pane_resize_step(true),
+            ))
     }
 
     fn color_schemes(&self, narrow: bool, cx: &mut Context<Self>) -> Div {

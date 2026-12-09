@@ -268,6 +268,8 @@ pub enum RightClick {
 #[serde(default)]
 pub struct TerminalOptions {
     pub scrollback_lines: u32,
+    /// Fraction of the enclosing split used by keyboard resizing.
+    pub pane_resize_step: f32,
     pub bell: Bell,
     pub right_click: RightClick,
     pub paste_on_middle_click: bool,
@@ -284,7 +286,21 @@ pub struct TerminalOptions {
     pub recover_tabs: bool,
 }
 
+/// The slider range and default in Tabby v1.0.238.
+pub const DEFAULT_PANE_RESIZE_STEP: f32 = 0.1;
+pub fn valid_pane_resize_step(value: f32) -> bool {
+    (0.1..=0.9).contains(&value)
+}
 impl TerminalOptions {
+    pub fn effective_pane_resize_step(&self) -> f32 {
+        if valid_pane_resize_step(self.pane_resize_step) { self.pane_resize_step } else { DEFAULT_PANE_RESIZE_STEP }
+    }
+    pub fn adjust_pane_resize_step(&mut self, increase: bool) {
+        let step = self.effective_pane_resize_step();
+        let delta = if increase { 5. } else { -5. };
+        self.pane_resize_step = ((step * 100.).round() + delta).clamp(10., 90.) / 100.;
+    }
+
     pub fn effective_scrollback_lines(&self) -> u32 {
         effective_scrollback_lines(self.scrollback_lines)
     }
@@ -294,6 +310,7 @@ impl Default for TerminalOptions {
     fn default() -> Self {
         Self {
             scrollback_lines: 25_000,
+            pane_resize_step: DEFAULT_PANE_RESIZE_STEP,
             bell: Bell::Off,
             right_click: RightClick::Menu,
             paste_on_middle_click: !cfg!(any(target_os = "linux", windows)),

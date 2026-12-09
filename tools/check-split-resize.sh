@@ -69,6 +69,13 @@ type = "local"
 [profiles.options]
 command = {q(cmd)}
 args = [{q(script)}]
+[terminal]
+pane_resize_step = 0.2
+[hotkeys]
+pane-increase-horizontal = ["Ctrl-Alt-Shift-H"]
+pane-decrease-horizontal = ["Ctrl-Alt-Shift-L"]
+pane-increase-vertical = ["Ctrl-Alt-Shift-J"]
+pane-decrease-vertical = ["Ctrl-Alt-Shift-K"]
 """)
 PY
 cp "$PURRMINAL_CONFIG" "$tmp/config.before"
@@ -137,6 +144,16 @@ wait_for test -s "$tmp/pane-2.size"
 sleep .35
 snapshot even
 shot even
+# Keep the right pane focused: shrinking it grows the left, then widening
+# it restores the original split. A missing vertical axis is a no-op.
+key ctrl+alt+shift+l
+snapshot key_narrow_right
+assert_sizes even key_narrow_right horizontal
+key ctrl+alt+shift+h
+key ctrl+alt+shift+j
+snapshot key_even
+assert_sizes even key_even unchanged
+[[ ! -s "$tmp/pane-1.raw" && ! -s "$tmp/pane-2.raw" ]]
 mid=$(( width / 2 )); root_sash=$(( width * 72 / 100 )); cross=200
 drag "$mid" "$cross" "$root_sash" "$cross"
 snapshot wide_left
@@ -150,6 +167,16 @@ key ctrl+shift+d
 wait_for test -s "$tmp/pane-3.size"
 sleep .35
 snapshot nested_even
+# Bottom pane focus: changing height uses the nested vertical divider,
+# not the outer horizontal one. No modifier chord may reach any raw PTY.
+key ctrl+alt+shift+k
+snapshot key_short_bottom
+assert_sizes nested_even key_short_bottom vertical
+key ctrl+alt+shift+j
+snapshot key_nested_even
+assert_sizes nested_even key_nested_even unchanged
+grep -Fxq still_right "$tmp/pane-2.raw"
+[[ ! -s "$tmp/pane-1.raw" && ! -s "$tmp/pane-3.raw" ]]
 inside_right=$(( (root_sash + width) / 2 ))
 # Match the workbench chrome: the 36px toolbar and 23px status strip
 # are outside the pane tree, so do not aim at the whole-window midpoint.

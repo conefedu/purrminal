@@ -1,6 +1,6 @@
 //! Window root: tab bar + split panes of terminals, hotkey dispatch.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -65,6 +65,18 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn keyboard_resize(&self, action: Action, step: f32, extent: impl FnOnce(u64) -> Option<f32>) -> Option<(u64, f32)> {
+        if self.maximized { return None; }
+        let (axis, delta) = match action {
+            Action::WidenPane => (Axis::Horizontal, step),
+            Action::NarrowPane => (Axis::Horizontal, -step),
+            Action::TallerPane => (Axis::Vertical, step),
+            Action::ShorterPane => (Axis::Vertical, -step),
+            _ => return None,
+        };
+        self.panes.resize_plan(self.focused, axis, delta, extent)
+    }
+
     /// Returning to a different pane from zoom restores its layout first.
     /// An absent target (or reselecting the same pane) must not disturb zoom.
     fn select_numbered_pane(&mut self, i: usize) -> Option<u64> {
@@ -178,6 +190,7 @@ pub struct Workspace {
     picker_focus: FocusHandle,
     overlay_transition_keys: HashSet<String>,
     divider_drag: Option<DividerDrag>,
+    divider_extents: Rc<RefCell<HashMap<u64, f32>>>,
     paste_confirmation: Option<PendingPaste>,
     paste_focus: FocusHandle,
     find: Option<FindBar>,
@@ -315,6 +328,7 @@ impl Workspace {
             picker_focus: cx.focus_handle(),
             overlay_transition_keys: HashSet::new(),
             divider_drag: None,
+            divider_extents: Rc::default(),
             paste_confirmation: None,
             paste_focus: cx.focus_handle(),
             find: None,
@@ -1408,6 +1422,12 @@ impl Workspace {
             Action::SplitBottom => self.split(Direction::Down, window, cx),
             Action::SplitLeft => self.split(Direction::Left, window, cx),
             Action::SplitTop => self.split(Direction::Up, window, cx),
+            Action::WidenPane | Action::NarrowPane | Action::TallerPane | Action::ShorterPane => {
+                if let Some((id, ratio)) = self.pane_resize_plan(action) {
+                    self.set_divider_ratio(id, ratio, cx);
+                    self.schedule_session_save(cx);
+                }
+            }
             Action::SelectPane(i) => {
                 if let Some(pane) = self.tabs.active_mut().and_then(|tab| tab.select_numbered_pane(i)) {
                     self.ix.zoom_since = None;
@@ -2692,6 +2712,12 @@ impl Workspace {
             )
     }
 
+    fn pane_resize_plan(&self, action: Action) -> Option<(u64, f32)> {
+        self.tabs.active()?.keyboard_resize(action, self.config.terminal.effective_pane_resize_step(), |id| {
+            self.divider_extents.borrow().get(&id).copied()
+        })
+    }
+
     fn set_divider_ratio(&mut self, id: u64, ratio: f32, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.active_mut() && !tab.maximized && tab.panes.set_ratio(id, ratio) {
             cx.notify();
@@ -2724,7 +2750,10 @@ impl Workspace {
     fn divider_capture(&self, id: u64, axis: Axis, cx: &Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity().downgrade();
         let active = self.divider_drag.is_some_and(|drag| drag.id == id);
+        let extents = self.divider_extents.clone();
         canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let span = match axis { Axis::Horizontal => bounds.size.width, Axis::Vertical => bounds.size.height };
+            extents.borrow_mut().insert(id, f32::from(span) - DIVIDER_PX);
             if active {
                 window.set_window_cursor_style(match axis {
                     Axis::Horizontal => CursorStyle::ResizeLeftRight,
@@ -3015,6 +3044,8 @@ fn is_side_location(location: TabsLocation) -> bool {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Only actually rendered dividers have usable keyboard bounds this frame.
+        self.divider_extents.borrow_mut().clear();
         self.write_probe(window, cx);
         let location = self.effective_tab_location();
         let side = is_side_location(location);
@@ -3232,6 +3263,35 @@ mod keymap_tests {
             assert_eq!(press(&mut matcher, key), MatchResult::Action(id.into()));
         }
         assert_eq!(press(&mut matcher, "F10"), MatchResult::NoMatch);
+    }
+
+    #[test]
+    fn resize_chords_act_on_focused_pane_and_preserve_zoom_focus_and_topology() {
+        use super::{Action, Direction, PaneTree, Tab};
+        let mut config = Config::default();
+        config.terminal.pane_resize_step = 0.15;
+        let bindings = [
+            ("F7", Action::WidenPane, 2, 0.35), ("F8", Action::NarrowPane, 2, 0.65),
+            ("F9", Action::TallerPane, 3, 0.65), ("F10", Action::ShorterPane, 3, 0.35),
+        ];
+        for (key, action, _, _) in bindings { config.hotkeys.insert(action.id(), chord(&[key])); }
+        let mut matcher = Matcher::new(Workspace::keymap_for(&config));
+        let mut panes = PaneTree::Leaf(1);
+        panes.split_on(1, Direction::Right, 2);
+        panes.split_on(2, Direction::Down, 3);
+        let mut tab = Tab { id: 1, focused: 2, panes, maximized: false, name: None, named_template: false };
+        for (key, action, divider, ratio) in bindings {
+            let MatchResult::Action(id) = press(&mut matcher, key) else { panic!("unbound {key}"); };
+            assert_eq!(Action::from_id(&id), Some(action));
+            let plan = tab.keyboard_resize(action, config.terminal.effective_pane_resize_step(), |_| Some(1000.));
+            assert_eq!(plan, Some((divider, ratio)));
+            assert_eq!(tab.focused, 2);
+            assert_eq!(tab.panes.leaves(), [1, 2, 3]);
+            tab.maximized = true;
+            assert_eq!(tab.keyboard_resize(action, 0.1, |_| Some(1000.)), None);
+            assert!(tab.maximized);
+            tab.maximized = false;
+        }
     }
 
     #[test]

@@ -431,6 +431,7 @@ impl Workspace {
             let (title, group, keywords) = a.palette_entry();
             let enabled = match a {
                 Action::ReopenTab => !self.ix.closed.is_empty(),
+                Action::WidenPane | Action::NarrowPane | Action::TallerPane | Action::ShorterPane => self.pane_resize_plan(*a).is_some(),
                 Action::Copy => self.active_terminal().is_some(),
                 _ => true,
             };

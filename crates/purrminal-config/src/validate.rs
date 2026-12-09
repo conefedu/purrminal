@@ -356,8 +356,9 @@ impl Config {
                         );
                     }
                     for (n, f) in o.forwarded_ports.iter().enumerate() {
-                        if f.port == 0 || (f.kind != PortForwardType::Dynamic && f.target_port == 0)
-                        {
+                        // A zero listen port explicitly requests an ephemeral port.
+                        // Only a fixed destination cannot use zero.
+                        if f.kind != PortForwardType::Dynamic && f.target_port == 0 {
                             push(
                                 Error,
                                 at(&format!("options.forwarded_ports[{n}]")),

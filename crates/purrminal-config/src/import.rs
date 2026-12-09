@@ -295,6 +295,26 @@ fn option_uint(v: &Value) -> Option<u32> {
         .map(|x| x as u32)
 }
 
+// Unlike unsigned_value, this rejects fractional, non-numeric and
+// out-of-range values before narrowing to a TCP port.
+fn option_port(v: &Value) -> Option<u16> {
+    u16::try_from(option_uint(v)?).ok()
+}
+
+fn ssh_route_port(
+    value: Option<&Value>,
+    allow_zero: bool,
+    row: usize,
+    field: impl FnOnce() -> String,
+) -> Result<u16, ConfigError> {
+    value.and_then(option_port).filter(|n| allow_zero || *n != 0)
+        .ok_or_else(|| ConfigError::InvalidSshRouteOption {
+            row,
+            field: field(),
+            expected: if allow_zero { "an integer port in 0..=65535" } else { "an integer port in 1..=65535" },
+        })
+}
+
 fn option_newlines(v: &Value) -> Option<Newlines> {
     if v.is_null() {
         return Some(Newlines::Keep);
@@ -335,8 +355,7 @@ impl<'a> ProfileOptionFields<'a> {
     fn tcp_port(&self, importer: &mut Importer, default: u16) -> u16 {
         match self.get("port") {
             None | Some(Value::Null) => default,
-            Some(v) => option_uint(v)
-                .and_then(|n| u16::try_from(n).ok())
+            Some(v) => option_port(v)
                 .filter(|n| *n != 0)
                 .unwrap_or_else(|| {
                     self.warn(importer, "port", "is not a valid TCP port; set the port before connecting");
@@ -562,6 +581,12 @@ impl Importer {
         }
 
         let o = &mut cfg.terminal;
+        if let Some(raw) = get(&t, "paneResizeStep") {
+            match number_value(raw).map(|n| n as f32).filter(|n| crate::valid_pane_resize_step(*n)) {
+                Some(step) => o.pane_resize_step = step,
+                None => self.warnings.push("invalid terminal.paneResizeStep; using the default step".into()),
+            }
+        }
         if let Some(x) = u(&t, "scrollbackLines") {
             o.scrollback_lines = x.min(u32::MAX as u64) as u32;
         }
@@ -759,7 +784,7 @@ impl Importer {
                 "ssh" => {
                     let group = defaults("ssh", s(p, "group").as_deref()).filter(|v| !v.is_null());
                     let global = global.and_then(|g| get(g, "ssh"));
-                    ProfileKind::Ssh(self.ssh(p, &name, group, global, i + 1))
+                    ProfileKind::Ssh(self.ssh(p, &name, group, global, i + 1)?)
                 }
                 "serial" => {
                     let group = defaults("serial", p.get("group").and_then(Value::as_str));
@@ -838,7 +863,7 @@ impl Importer {
         group_defaults: Option<&Value>,
         global_defaults: Option<&Value>,
         row: usize,
-    ) -> SshOptions {
+    ) -> Result<SshOptions, ConfigError> {
         let d = SshOptions::default();
         if [group_defaults, global_defaults].into_iter().flatten().any(has_other_ssh_defaults) {
             self.warn(format!(
@@ -870,31 +895,53 @@ impl Importer {
             .into_iter()
             .map(|k| k.strip_prefix("file://").map(String::from).unwrap_or(k))
             .collect();
+        // A present but malformed proxy port must not become None: None
+        // selects the transport's default (1080/8080). Null is a real reset.
+        let proxy_port = |key: &'static str| {
+            p.get("options").and_then(|o| o.get(key)).filter(|v| !v.is_null())
+                .map(|v| ssh_route_port(Some(v), false, row, || key.to_owned()))
+                .transpose()
+        };
         let mut forwarded_ports = vec![];
-        if let Some(seq) = get(p, "options.forwardedPorts").and_then(Value::as_sequence) {
-            for fp in seq {
+        if let Some(forwards) = get(p, "options.forwardedPorts") {
+            let seq = forwards.as_sequence().ok_or_else(|| ConfigError::InvalidSshRouteOption {
+                row, field: "forwardedPorts".into(), expected: "a list of forwarding rules",
+            })?;
+            for (index, fp) in seq.iter().enumerate() {
                 let kind = match s(fp, "type").as_deref() {
                     Some("Local") => PortForwardType::Local,
                     Some("Remote") => PortForwardType::Remote,
                     Some("Dynamic") => PortForwardType::Dynamic,
-                    _ => {
-                        self.warn(format!(
-                            "profile {name:?}: forwarded port without a valid type skipped"
-                        ));
-                        continue;
-                    }
+                    _ => return Err(ConfigError::InvalidSshRouteOption {
+                        row,
+                        field: format!("forwardedPorts[{index}].type"),
+                        expected: "Local, Remote or Dynamic",
+                    }),
+                };
+                let port = |key: &'static str, allow_zero| {
+                    ssh_route_port(fp.get(key), allow_zero, row, || format!("forwardedPorts[{index}].{key}"))
+                };
+                // A *literal* zero listen port requests ephemeral binding;
+                // absence or an invalid value may never request it by accident.
+                // A dynamic rule has no fixed target. Preserve a valid stale
+                // targetPort if present; missing, null and zero are all inert.
+                let dynamic = kind == PortForwardType::Dynamic;
+                let target_port = if dynamic && get(fp, "targetPort").is_none() {
+                    0
+                } else {
+                    port("targetPort", dynamic)?
                 };
                 forwarded_ports.push(ForwardedPort {
                     kind,
                     host: s(fp, "host").unwrap_or_else(|| "127.0.0.1".into()),
-                    port: u(fp, "port").unwrap_or(0) as u16,
+                    port: port("port", true)?,
                     target_address: s(fp, "targetAddress").unwrap_or_default(),
-                    target_port: u(fp, "targetPort").unwrap_or(0) as u16,
+                    target_port,
                     description: s(fp, "description").unwrap_or_default(),
                 });
             }
         }
-        SshOptions {
+        Ok(SshOptions {
             host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
             port: endpoint.tcp_port(self, d.port),
             user: endpoint.get("user").and_then(string_value).unwrap_or(d.user),
@@ -912,14 +959,14 @@ impl Importer {
             jump_host: s(p, "options.jumpHost").filter(|j| !j.is_empty()),
             proxy_command: s(p, "options.proxyCommand").filter(|j| !j.is_empty()),
             socks_proxy_host: s(p, "options.socksProxyHost").filter(|h| !h.is_empty()),
-            socks_proxy_port: u(p, "options.socksProxyPort").map(|x| x as u16),
+            socks_proxy_port: proxy_port("socksProxyPort")?,
             http_proxy_host: s(p, "options.httpProxyHost").filter(|h| !h.is_empty()),
-            http_proxy_port: u(p, "options.httpProxyPort").map(|x| x as u16),
+            http_proxy_port: proxy_port("httpProxyPort")?,
             forwarded_ports,
             term: s(p, "options.term").unwrap_or(d.term),
             cwd: s(p, "options.cwd").filter(|c| !c.is_empty()),
             skip_banner: b(p, "options.skipBanner").unwrap_or(false),
-        }
+        })
     }
 
     fn serial(&mut self, src: ProfileOptionFields<'_>) -> (SerialOptions, Option<SerialImportReview>) {

@@ -38,3 +38,28 @@ The upstream reference covers [directional splits and numbered navigation](https
 For a native Linux/X11 check, run `tools/check-interaction.sh` with a freshly built
 executable. Its split scenario types distinct titles into three disposable shells
 and switches to each one by number. It does not test Windows or macOS.
+
+## Resize with the keyboard / 用键盘调整窗格
+
+Press **F1** and choose **Increase pane width**, **Decrease pane width**,
+**Increase pane height**, or **Decrease pane height**. Or assign a shortcut
+in **Settings → Hotkeys**: the four Tabby actions are
+`pane-increase-horizontal`, `pane-decrease-horizontal`,
+`pane-increase-vertical`, and `pane-decrease-vertical`. None is bound by
+default. The command moves the closest enclosing divider on that axis; when
+the focused pane is in a stacked column, increasing its width grows the
+column, not the entire window. Focus, pane order, and the sessions stay put.
+A single pane, a zoomed pane, a missing axis, or an already reached size
+limit leaves the layout unchanged. Keyboard and drag share the same
+minimum visible pane size.
+
+**Settings → Terminal → Pane resize step** sets the fraction of the split
+adjusted per press (default 10%, range 10–90%). The step takes effect in
+the current window; use **Save changes** to keep it after restart. Tabby YAML
+`terminal.paneResizeStep` maps to the native `[terminal] pane_resize_step`
+fraction, e.g. `0.25` for 25%. Invalid imported values give a warning
+and retain the 10% default. Compare the upstream
+[resize commands](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/components/splitTab.component.ts)
+and [default step](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/configDefaults.yaml).
+
+按 **F1** 搜索“加宽当前窗格”“缩窄当前窗格”“增高当前窗格”或“降低当前窗格高度”，也可到**设置 → 快捷键**为上述操作指定按键。每次只调整当前窗格向上最近的同方向分隔线。调整嵌套列的宽度时，列内上下窗格一起变宽或变窄；不会切换输入焦点、启动新会话或改变其他标签页。已放大、没有相应分隔线、或达到最小尺寸时不会改变布局。在**设置 → 终端 → 窗格调整步长**可选择每次移动的比例，默认 10%，保存后重启仍有效。

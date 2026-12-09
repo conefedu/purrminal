@@ -8,7 +8,7 @@ const GROUPS: &[(Section, &[(&str, &str)])] = &[
         ("Window opacity", "alpha transparency 透明度"), ("Cursor motion", "blink caret glide 光标"),
         ("Reduce motion", "animation accessibility 动效 动画"), ("Smooth scrolling", "惯性滚动"),
         ("Tabs location", "tab bar position 标签栏 位置")]),
-    (Section::Terminal, &[("Multiline paste", "clipboard newline 粘贴 多行"), ("Bell", "sound notification 响铃"),
+    (Section::Terminal, &[("Pane resize step", "keyboard split ratio width height 窗格 分屏 比例 步长"), ("Multiline paste", "clipboard newline 粘贴 多行"), ("Bell", "sound notification 响铃"),
         ("Copy on select", "selection clipboard 复制 剪贴板"), ("Scrollback", "history buffer lines 滚动历史")]),
     (Section::ColorScheme, &[("Mode", "ansi dark light theme palette 配色方案 主题 深色 浅色")]),
     (Section::Profiles, &[("Add local profile", "shell command 环境 本地 shell"),
