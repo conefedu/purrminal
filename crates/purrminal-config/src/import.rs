@@ -495,6 +495,21 @@ impl Importer {
 
     fn appearance(&mut self, root: &Value, cfg: &mut Config) {
         let a = &mut cfg.appearance;
+        // Tabby's tab strip tests !accessibility.animations. An explicit null
+        // is therefore off, unlike a missing leaf which defaults to true.
+        if let Some(section) = get(root, "accessibility") {
+            a.reduced_motion = match section.get("animations") {
+                Some(Value::Bool(enabled)) => !enabled,
+                Some(Value::Null) => true,
+                None if section.is_mapping() && section.get("<<").is_none() => false,
+                // A malformed section/leaf or unexpanded merge could hide an
+                // opt-out. Prefer less motion and never echo the source value.
+                _ => {
+                    self.warn("accessibility.animations could not be read; enabling reduced motion. Set animations explicitly to true or false in a copy of the YAML");
+                    true
+                }
+            };
+        }
         // Original Tabby saves its interface language at the YAML root.
         a.language = get(root, "language")
             .and_then(Value::as_str)

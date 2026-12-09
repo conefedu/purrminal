@@ -104,6 +104,59 @@ fn legacy_root_language_is_preserved_as_an_explicit_string() {
 }
 
 #[test]
+fn tabby_animation_preference_is_preserved_by_the_import_command() {
+    use purrminal_config::Config;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let dest = temp.path().join("settings.toml");
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path()).args(args).output().unwrap()
+    };
+
+    for (yaml, reduced, warns) in [
+        ("accessibility: { animations: false }", true, false),
+        ("accessibility: { animations: true }", false, false),
+        ("accessibility: { animations: null }", true, false),
+        ("{}", false, false),
+        ("accessibility: {}", false, false),
+        ("accessibility: null", false, false),
+        ("appearance: { animations: false }", false, false),
+        ("accessibility: { animations: 'PRIVATE-VALUE' }", true, true),
+        ("accessibility: { animations: [PRIVATE-VALUE] }", true, true),
+        ("accessibility: PRIVATE-VALUE", true, true),
+        ("saved: &a { animations: false }\naccessibility: { <<: *a }", true, true),
+        ("saved: &a { animations: false }\naccessibility: { <<: *a, animations: true }", false, false),
+    ] {
+        fs::write(&source, yaml).unwrap();
+        let output = invoke(&["source.yaml", "-"]);
+        assert!(output.status.success(), "{yaml}: {:?}", output.stderr);
+        let diagnostic = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(diagnostic.contains("accessibility.animations"), warns, "{yaml}: {diagnostic}");
+        assert!(!diagnostic.contains("PRIVATE-VALUE"));
+        let toml = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(Config::from_toml_str(toml).unwrap().appearance.reduced_motion, reduced, "{yaml}");
+        // The normal setting is native's default and does not force animation on.
+        assert_eq!(toml.contains("reduced_motion"), reduced, "{yaml}");
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+
+    let yaml = "accessibility: { animations: false }\nterminal: { cursorBlink: true }\n";
+    fs::write(&source, yaml).unwrap();
+    let prior = b"# pre-existing destination";
+    fs::write(&dest, prior).unwrap();
+    assert!(!invoke(&["source.yaml", "settings.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), prior);
+    assert!(invoke(&["--force", "source.yaml", "settings.toml"]).status.success());
+    let saved = Config::load(&dest).unwrap();
+    assert!(saved.appearance.reduced_motion);
+    assert!(saved.appearance.cursor_blink); // Don't replace the separate blink preference.
+    assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+}
+
+#[test]
 fn serial_defaults_and_newline_directions_survive_a_read_only_import() {
     use purrminal_config::{Config, Newlines, ProfileKind};
 

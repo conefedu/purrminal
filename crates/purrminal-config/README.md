@@ -1,4 +1,20 @@
-# Importing SSH profiles from Tabby
+# Importing settings from Tabby
+
+## Reduced motion / 减少动态效果
+
+If you disabled interface animations in Tabby (`accessibility.animations: false`),
+import preserves that preference as `appearance.reduced_motion = true`.
+An explicit `null` also disables animations in [Tabby’s tab strip](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/components/appRoot.component.pug#L40-L44).
+A missing setting or `true` keeps Purrminal’s default, which still respects the
+system reduced-motion preference. An unreadable value or a YAML merge hiding
+the setting gives a warning and selects reduced motion; set a boolean explicitly
+in a copy if necessary. The separate cursor-blink setting is unchanged.
+
+在 Tabby 中关闭界面动画后，导入会开启 Purrminal 的“减少动态效果”。
+未设置或设为 `true` 时仍尊重系统的减少动态效果偏好。如果配置值无法读取，
+导入器会提示并采用减少动态效果；需要时可在 YAML 副本中明确填写布尔值。
+
+## SSH profiles
 
 `purrminal-config-import` refuses to convert a profile with an active
 `options.proxyCommand`, even with `--force`. [Tabby v1.0.238](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/session/ssh.ts#L387-L397)
