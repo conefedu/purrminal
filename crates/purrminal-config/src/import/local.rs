@@ -2,6 +2,41 @@ use super::{ConfigError, Importer, LocalOptions, ProfileOptionFields};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 
+/// A profile-level display preference, NOT a launch option. ConfigProxy
+/// exposes an explicit null leaf, and Tabby's title guard treats it as false.
+pub(super) fn fixed_title(
+    profile: &Value, group: Option<&Value>, globals: Option<&Value>, uncertain_group: bool,
+) -> Result<bool, ()> {
+    fn setting(mut map: Option<&Value>, path: &[&str]) -> Result<Option<bool>, ()> {
+        for key in path {
+            let Some(parent) = map.filter(|v| !v.is_null()) else { return Ok(None) };
+            let plain = parent.as_mapping().ok_or(())?;
+            map = plain.get(*key);
+            // serde_yaml leaves merges unexpanded. An explicit key still wins;
+            // a hidden key must not silently fall through to a lower default.
+            if map.is_none() && plain.contains_key("<<") {
+                return Err(());
+            }
+        }
+        match map {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(false)),
+            Some(Value::Bool(fixed)) => Ok(Some(*fixed)),
+            _ => Err(()),
+        }
+    }
+    if let Some(fixed) = setting(Some(profile), &["disableDynamicTitle"])? {
+        return Ok(fixed);
+    }
+    if uncertain_group {
+        return Err(());
+    }
+    if let Some(fixed) = setting(group, &["defaults", "local", "disableDynamicTitle"])? {
+        return Ok(fixed);
+    }
+    Ok(setting(globals, &["local", "disableDynamicTitle"])?.unwrap_or(false))
+}
+
 impl ProfileOptionFields<'_> {
     fn invalid_local(&self, field: &'static str, expected: &'static str) -> ConfigError {
         // Never print command strings, arguments, environment keys/values or paths.

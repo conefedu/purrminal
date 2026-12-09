@@ -873,7 +873,16 @@ impl Importer {
             if let Some(g) = s(p, "group").filter(|g| !g.is_empty()) {
                 prof.group = Some(Self::resolve_group(cfg, &g, declared_count, &mut group_ids));
             }
-            if let Some(x) = b(p, "disableDynamicTitle") {
+            if ty == "local" {
+                let group_id = p.get("group").and_then(Value::as_str).filter(|id| !id.is_empty());
+                let direct_group = group_id.and_then(|id| source_groups.get(id).copied());
+                prof.disable_dynamic_title = local::fixed_title(
+                    p, direct_group, global, group_id.is_some() && merge_hidden_group_id,
+                ).unwrap_or_else(|()| {
+                    self.warn(format!("local profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
+                    true
+                });
+            } else if let Some(x) = b(p, "disableDynamicTitle") {
                 prof.disable_dynamic_title = x;
             }
             prof.behavior_on_session_end = match s(p, "behaviorOnSessionEnd").as_deref() {

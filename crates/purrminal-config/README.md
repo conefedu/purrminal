@@ -14,6 +14,23 @@ in a copy if necessary. The separate cursor-blink setting is unchanged.
 未设置或设为 `true` 时仍尊重系统的减少动态效果偏好。如果配置值无法读取，
 导入器会提示并采用减少动态效果；需要时可在 YAML 副本中明确填写布尔值。
 
+## Local shell tab titles / 本地终端标签标题
+
+Saved local profiles keep Tabby's `disableDynamicTitle` preference. The profile's
+own flag wins, then the matching group **ID**'s local defaults, then the global
+`profileDefaults.local`. A fixed title keeps the profile name instead of a
+title sent by the shell. An explicit `false` or `null` allows shell titles
+even if a default fixes them. With no flag, titles remain dynamic. Parent groups,
+group display names and the generated fallback shell do not supply this preference.
+If the effective flag is malformed or hidden by a YAML merge, the importer warns
+and keeps the profile title; use an explicit boolean in a copy to choose otherwise.
+See Tabby's [profile defaults](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L369-L376)
+and [terminal tab creation](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L165-L173).
+
+已保存的本地终端配置会依次采用配置自身、直属分组、全局的标签标题设置。
+设为 `true` 时保留配置名称；显式设为 `false` 或 `null` 时允许 Shell 更新标题。
+父分组和自动生成的默认 Shell 不参与继承。
+
 ## SSH profiles
 
 `purrminal-config-import` refuses to convert a profile with an active

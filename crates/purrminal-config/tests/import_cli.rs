@@ -389,3 +389,80 @@ fn import_cannot_overwrite_its_own_yaml_even_with_force() {
         }
     }
 }
+
+#[test]
+fn local_shell_tab_titles_follow_the_profile_and_its_direct_group() {
+    use purrminal_config::Config;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("titles.yaml");
+    let dest = temp.path().join("settings.toml");
+    let yaml = b"version: 8
+profileDefaults: {local: {disableDynamicTitle: true}}
+groups:
+  - {id: parent, name: Parent, defaults: {local: {disableDynamicTitle: false}}}
+  - {id: child, name: Child, parentGroupId: parent}
+  - {id: direct, name: Display name, defaults: {local: {disableDynamicTitle: false}}}
+profiles:
+  - {id: inherited, type: local}
+  - {id: grouped, type: local, group: direct}
+  - {id: override, type: local, group: direct, disableDynamicTitle: true}
+  - {id: allowed, type: local, disableDynamicTitle: false}
+  - {id: reset, type: local, disableDynamicTitle: null}
+  - {id: no-ancestry, type: local, group: child}
+  - {id: name-not-id, type: local, group: Display name}
+  - {id: wrong-scope, type: local, options: {disableDynamicTitle: false}}
+";
+    fs::write(&source, yaml).unwrap();
+    let invoke = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path()).args(args).output().unwrap();
+    let printed = invoke(&["titles.yaml", "-"]);
+    assert!(printed.status.success(), "{:?}", printed.stderr);
+    assert!(printed.stderr.is_empty(), "{:?}", printed.stderr);
+    let config = Config::from_toml_str(std::str::from_utf8(&printed.stdout).unwrap()).unwrap();
+    for (id, fixed) in [
+        ("inherited", true), ("grouped", false), ("override", true), ("allowed", false),
+        ("reset", false), ("no-ancestry", true), ("name-not-id", true), ("wrong-scope", true),
+        // The application-generated shell isn't a saved Tabby profile.
+        ("local:default", false),
+    ] {
+        assert_eq!(config.profile(id).unwrap().disable_dynamic_title, fixed, "{id}");
+    }
+    assert!(!dest.exists());
+    fs::write(&dest, b"# keep existing config").unwrap();
+    assert!(!invoke(&["titles.yaml", "settings.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), b"# keep existing config");
+    assert!(invoke(&["--force", "titles.yaml", "settings.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), printed.stdout);
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+}
+
+#[test]
+fn local_title_import_masks_lower_layers_and_warns_without_printing_values() {
+    use purrminal_config::Config;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("titles.yaml");
+    for (defaults, group, profile, fixed, warned) in [
+        ("{}", "{}", "", false, false),
+        ("{local: {disableDynamicTitle: true}}", "{local: {disableDynamicTitle: null}}", "", false, false),
+        ("{local: {disableDynamicTitle: PRIVATE_VALUE}}", "{local: {disableDynamicTitle: false}}", "", false, false),
+        ("{local: {disableDynamicTitle: PRIVATE_VALUE}}", "{}", "", true, true),
+        ("{}", "{local: {<<: {disableDynamicTitle: false}}}", "", true, true),
+        ("{}", "{local: {<<: {disableDynamicTitle: true}, disableDynamicTitle: false}}", "", false, false),
+        ("{}", "{local: {disableDynamicTitle: [PRIVATE_VALUE]}}", ", disableDynamicTitle: false", false, false),
+    ] {
+        let yaml = format!("version: 8\nprofileDefaults: {defaults}\ngroups: [{{id: g, defaults: {group}}}]\nprofiles: [{{type: local, id: sample, group: g{profile}}}]\n");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path()).args(["titles.yaml", "-"]).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let diagnostic = std::str::from_utf8(&out.stderr).unwrap();
+        assert_eq!(diagnostic.contains("disableDynamicTitle"), warned);
+        let toml = std::str::from_utf8(&out.stdout).unwrap();
+        assert!(!diagnostic.contains("PRIVATE_VALUE") && !toml.contains("PRIVATE_VALUE"));
+        assert_eq!(Config::from_toml_str(toml).unwrap().profile("sample").unwrap().disable_dynamic_title, fixed);
+        assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
