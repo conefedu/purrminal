@@ -55,7 +55,42 @@ def check_image(z):
             raise ValueError("expected an AMD64 PE32+ executable, not a DLL")
 
 
-def verify(path, commit, sha256):
+# build-info is a claim made by the builder, not a signature on test execution.
+# Determine the supported receipt format from the independent, pinned source,
+# never from the candidate ZIP (and don't require older commits in a shallow clone).
+IO_OLD = "ConPTY: 1 native startup/output and child-acknowledged input test passed; resize not tested"
+IO = "ConPTY: native startup/output and child-acknowledged input test passed"
+SIZE = "ConPTY geometry: native child reported 80x16, 103x27, 43x9 with post-resize input"
+CLI = "Staged CLI: release EXE returned help and rejected an unknown profile with exit 2"
+NO_GUI = "Interactive desktop and IME: not tested by this script"
+RECEIPT_KEYS = {"conpty", "conpty geometry", "staged cli", "interactive desktop and ime"}
+FORMATS = (("io", (IO_OLD, NO_GUI)), ("geometry", (IO, SIZE, NO_GUI)),
+           ("staged-cli", (IO, SIZE, CLI, NO_GUI)))
+
+
+def receipt_lines(lines):
+    return [line for line in lines if ":" in line and
+            line.partition(":")[0].strip().casefold() in RECEIPT_KEYS]
+
+
+def check_receipts(builder, metadata, minimum):
+    # Only accept recognized literal build-info formats in the reviewed recipe.
+    # Detect missing, duplicate, upgraded, conflicting or unfamiliar assertions.
+    literals = [line[1:-1] for line in (s.strip() for s in builder.splitlines())
+                if line.startswith("'") and line.endswith("'")]
+    from_source = sorted(receipt_lines(literals))
+    for rank, (name, expected) in enumerate(FORMATS):
+        if from_source != sorted(expected):
+            continue
+        if sorted(receipt_lines(metadata)) != from_source:
+            raise ValueError("missing, ambiguous or mismatched native acceptance receipt")
+        if rank < [fmt for fmt, _ in FORMATS].index(minimum):
+            raise ValueError(f"reviewed builder does not provide requested {minimum} receipt")
+        return name
+    raise ValueError("unrecognized acceptance format in reviewed Windows builder")
+
+
+def verify(path, commit, sha256, minimum="io"):
     if not re.fullmatch("[0-9a-f]{40}", commit) or not re.fullmatch("[0-9a-f]{64}", sha256):
         raise ValueError("provide a full reviewed commit and independently trusted ZIP SHA-256")
     if git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip() != commit:
@@ -70,6 +105,8 @@ def verify(path, commit, sha256):
             if z.getinfo("build-info.txt").file_size > 65536:
                 raise ValueError("build-info.txt is too large")
             lines = z.read("build-info.txt").decode("utf-8-sig").splitlines()
+            receipt = check_receipts(git("cat-file", "blob", f"{commit}:tools/build-windows-preview.ps1")
+                                     .decode("utf-8-sig"), lines, minimum)
             check_image(z)
             with z.open("purrminal.exe") as image:
                 exe_hash = digest(image)
@@ -89,6 +126,7 @@ def verify(path, commit, sha256):
                 crlf = lf.replace(b"\n", b"\r\n")
                 if z.getinfo(name).file_size > max(len(blob), len(crlf)) or z.read(name) not in (blob, lf, crlf):
                     raise ValueError(f"{name} differs from the reviewed commit")
+            return receipt
 
 
 def main():
@@ -96,13 +134,16 @@ def main():
     parser.add_argument("zip", type=Path)
     parser.add_argument("--commit", required=True, help="reviewed full commit, present in this checkout")
     parser.add_argument("--sha256", required=True, help="trusted digest obtained independently of the ZIP")
+    parser.add_argument("--require-receipt", choices=[name for name, _ in FORMATS], default="io",
+                        help="minimum builder record: child I/O, plus geometry, or also staged release CLI")
     args = parser.parse_args()
     try:
-        verify(args.zip, args.commit.lower(), args.sha256.lower())
+        receipt = verify(args.zip, args.commit.lower(), args.sha256.lower(), args.require_receipt)
     except (OSError, ValueError, RuntimeError, struct.error, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
         print(f"Windows preview verification failed: {e}", file=sys.stderr)
         return 1
-    print(f"Windows x64 preview package checks passed for {args.commit.lower()} (not a native run).")
+    print(f"Windows x64 preview package checks passed for {args.commit.lower()}; "
+          f"pinned builder receipt level: {receipt} (not a native run).")
     return 0
 
 

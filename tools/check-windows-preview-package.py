@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the Windows preview verifier CLI using a synthetic ZIP, not Windows."""
 import hashlib
+import runpy
 from pathlib import Path
 import struct
 import subprocess
@@ -13,6 +14,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "tools" / "verify-windows-preview.py"
+
+IO_OLD = "ConPTY: 1 native startup/output and child-acknowledged input test passed; resize not tested"
+IO = "ConPTY: native startup/output and child-acknowledged input test passed"
+GEOMETRY = "ConPTY geometry: native child reported 80x16, 103x27, 43x9 with post-resize input"
+STAGED = "Staged CLI: release EXE returned help and rejected an unknown profile with exit 2"
+NO_GUI = "Interactive desktop and IME: not tested by this script"
 
 
 def git(*args):
@@ -34,6 +41,13 @@ class PreviewChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.commit = git("rev-parse", "HEAD").decode().strip()
+        builder = git("cat-file", "blob", f"{cls.commit}:tools/build-windows-preview.ps1")
+        # Emulate the receipt set for the actual pinned source. The separate
+        # cross-generation tests below also exercise formats absent in this HEAD.
+        cls.receipts = ([IO, GEOMETRY] if b"PURRMINAL_CONPTY_RESIZE_VERIFIED" in builder else [IO_OLD])
+        if b"windows-preview-cli-smoke.ps1" in builder:
+            cls.receipts.append(STAGED)
+        cls.receipts.append(NO_GUI)
         members = (
             "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES",
             "crates/purrminal-themes/README.md", "patches/LICENSE-GPUI-APACHE-2.0.txt",
@@ -50,14 +64,15 @@ class PreviewChecks(unittest.TestCase):
         self.files["purrminal.exe"] = image()
         self.files["build-info.txt"] = self.metadata()
 
-    def metadata(self, commit=None, target="x86_64-pc-windows-msvc", exe_hash=None):
+    def metadata(self, commit=None, target="x86_64-pc-windows-msvc", exe_hash=None, receipts=None):
         repo = "https://github.com/conefedu/purrminal"
         commit = commit or self.commit
         exe_hash = exe_hash or sha(self.files["purrminal.exe"])
         return (f"Repository: {repo}\r\nCommit: {commit}\r\nSource revision: {repo}/tree/{commit}\r\n"
-                f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n").encode("utf-8")
+                f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n"
+                + "\r\n".join(self.receipts if receipts is None else receipts) + "\r\n").encode("utf-8")
 
-    def run_check(self, error=None, archive_hash=None, duplicate=False):
+    def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io"):
         with zipfile.ZipFile(self.path, "w", zipfile.ZIP_DEFLATED) as z:
             for name, data in self.files.items():
                 z.writestr(name, data)
@@ -66,7 +81,8 @@ class PreviewChecks(unittest.TestCase):
                     warnings.simplefilter("ignore", UserWarning)
                     z.writestr("build-info.txt", self.files["build-info.txt"])
         result = subprocess.run([sys.executable, CHECK, self.path, "--commit", self.commit,
-                                 "--sha256", archive_hash or sha(self.path.read_bytes())],
+                                 "--sha256", archive_hash or sha(self.path.read_bytes()),
+                                 "--require-receipt", minimum],
                                 cwd=self.tmp.name, capture_output=True, text=True)
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -90,6 +106,37 @@ class PreviewChecks(unittest.TestCase):
         self.run_check("field: Commit")
         self.files["build-info.txt"] = self.metadata(target="i686-pc-windows-msvc")
         self.run_check("field: Target")
+
+    def test_missing_or_inconsistent_native_receipts(self):
+        for record in self.receipts:
+            with self.subTest(missing=record):
+                self.files["build-info.txt"] = self.metadata(receipts=[r for r in self.receipts if r != record])
+                self.run_check("native acceptance receipt")
+            with self.subTest(duplicate=record):
+                self.files["build-info.txt"] = self.metadata(receipts=self.receipts + [record])
+                self.run_check("native acceptance receipt")
+        self.files["build-info.txt"] = self.metadata(receipts=self.receipts + [" conpty GEOMETRY : GUI passed"])
+        self.run_check("native acceptance receipt")
+
+    def test_minimum_requested_evidence_at_real_pin(self):
+        for level, marker in (("geometry", GEOMETRY), ("staged-cli", STAGED)):
+            with self.subTest(level=level):
+                self.run_check(None if marker in self.receipts else "does not provide", minimum=level)
+
+    def test_recipient_keeps_old_and_new_receipt_formats_distinct(self):
+        check = runpy.run_path(str(CHECK))["check_receipts"]
+        for level, records in (("io", [IO_OLD, NO_GUI]), ("geometry", [IO, GEOMETRY, NO_GUI]),
+                               ("staged-cli", [IO, GEOMETRY, STAGED, NO_GUI])):
+            builder = "\n".join("    '" + r + "'" for r in records)
+            self.assertEqual(check(builder, list(reversed(records)), level), level)
+            for wrong in ([NO_GUI], [IO_OLD, NO_GUI, STAGED], records + ["Interactive desktop and IME: tested"]):
+                with self.subTest(level=level, wrong=wrong), self.assertRaisesRegex(ValueError, "native acceptance receipt"):
+                    check(builder, wrong, "io")
+            if level != "staged-cli":
+                with self.assertRaisesRegex(ValueError, "does not provide"):
+                    check(builder, records, "staged-cli")
+        with self.assertRaisesRegex(ValueError, "unrecognized acceptance format"):
+            check("    'ConPTY: not checked'", ["ConPTY: not checked"], "io")
 
     def test_actual_image_does_not_match_manifest(self):
         self.files["purrminal.exe"] += b"changed exe contents"

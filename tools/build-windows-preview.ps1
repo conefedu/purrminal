@@ -101,6 +101,10 @@ try {
 
     $exe = Join-Path $env:CARGO_TARGET_DIR "$target/release/purrminal.exe"
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    # Test the distribution bytes outside the Cargo target directory without
+    # dev-only PATH entries. The ZIP check below rehashes this same executable.
+    & (Join-Path $PSScriptRoot 'windows-preview-cli-smoke.ps1') -Executable $exe -ExpectedSha256 $exeHash -TemporaryParent $out
+    Write-Host 'Staged release CLI startup and isolated missing-profile check passed.'
     $buildInfo = Join-Path $out 'build-info.txt'
     # Use the project's canonical URL, never a local remote URL (which could contain credentials).
     $repository = 'https://github.com/conefedu/purrminal'
@@ -117,6 +121,7 @@ try {
         "EXE SHA-256: $exeHash"
         'ConPTY: native startup/output and child-acknowledged input test passed'
         'ConPTY geometry: native child reported 80x16, 103x27, 43x9 with post-resize input'
+        'Staged CLI: release EXE returned help and rejected an unknown profile with exit 2'
         'Interactive desktop and IME: not tested by this script'
         $cargo.Trim()
         $rust.Trim()
