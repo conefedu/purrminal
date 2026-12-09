@@ -313,6 +313,10 @@ Run `tools/check-local-profile-editor.sh [OUT_DIR]` for the native check.
 To inspect a source file before conversion, open **Settings → Profiles &
 connections → Preview Tabby YAML**. Choose a file or drop it onto the preview
 panel. It never saves, applies settings or opens any of the listed connections.
+If a local shell has an invalid `command`, `args`, `cwd` or `env` setting,
+the preview gives its profile number and the expected format, without showing
+the setting's contents. Check the profile's options as well as its group and
+global defaults: the error may be inherited.
 If an SSH route or authentication setting cannot be converted, the preview identifies its 1-based
 position in the original profile list (not a YAML line number). For an
 invalid port-forwarding rule it also gives the rule number. The diagnostic

@@ -3,7 +3,7 @@
 use purrminal_config::Config;
 
 #[cfg(feature = "settings-ui")]
-use crate::{config_file::LoadBlocker, import_preview::{ForwardField, ReadError, SshIssue}};
+use crate::{config_file::LoadBlocker, import_preview::{ForwardField, LocalIssue, ReadError, SshIssue}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Locale {
@@ -63,6 +63,7 @@ impl Locale {
             ReadError::TooLarge => "The YAML file exceeds the 1 MiB preview limit.",
             ReadError::NotUtf8 => "The selected file is not UTF-8.",
             ReadError::ExpectedMapping => "Expected a Tabby YAML configuration, not a list or value.",
+            ReadError::Local { row, issue } => return self.local_preview_error(row, issue),
             ReadError::Ssh { row, issue } => return self.ssh_preview_error(row, issue),
             ReadError::InvalidYaml => "Could not parse the selected file as Tabby YAML.",
             ReadError::TabbySource(source) => match source {
@@ -78,6 +79,25 @@ impl Locale {
             }
         };
         self.text(message).into()
+    }
+
+    #[cfg(feature = "settings-ui")]
+    fn local_preview_error(self, row: usize, issue: LocalIssue) -> String {
+        let (en, zh) = match issue {
+            LocalIssue::Command => ("Set command to an executable name or path as text, or null for the default shell.",
+                "请将 command 写为可执行程序的名称或路径（文本），或设为 null 以使用默认 shell。"),
+            LocalIssue::Arguments => ("Set args to a list of strings, one item per argument.",
+                "请将 args 写为文本列表，每个参数单列一项。"),
+            LocalIssue::WorkingDirectory => ("Set cwd to the working directory as text, or null to leave it unset.",
+                "请将 cwd 写为工作目录的文本路径，或设为 null 以留空。"),
+            LocalIssue::Environment => ("Set env to a mapping with text names and values.",
+                "请将 env 写为键值对，变量名称和值都必须是文本。"),
+            LocalIssue::Other => ("Review the local shell launch options.", "请核对本地 shell 的启动选项。"),
+        };
+        match self {
+            Self::English => format!("Source profile {row} (local): {en} Check the profile and its group or global defaults."),
+            Self::SimplifiedChinese => format!("源配置列表第 {row} 项（本地）：{zh}请检查此配置及其分组、全局默认值。"),
+        }
     }
 
     #[cfg(feature = "settings-ui")]

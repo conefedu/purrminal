@@ -132,6 +132,29 @@ impl SshIssue {
     }
 }
 
+/// Effective local launch fields may come from the row or its defaults.
+/// Preserve the field category, not a program, path, argument or env entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalIssue {
+    Command,
+    Arguments,
+    WorkingDirectory,
+    Environment,
+    Other,
+}
+
+impl LocalIssue {
+    fn option(field: &str) -> Self {
+        match field {
+            "command" => Self::Command,
+            "args" => Self::Arguments,
+            "cwd" => Self::WorkingDirectory,
+            "env" => Self::Environment,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Only display-safe facts cross from the reader to the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
@@ -142,6 +165,7 @@ pub(crate) enum ReadError {
     ExpectedMapping,
     TabbySource(TabbySourceError),
     DuplicateId { first: usize, second: usize },
+    Local { row: usize, issue: LocalIssue },
     Ssh { row: usize, issue: SshIssue },
     InvalidYaml,
 }
@@ -166,6 +190,7 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         ConfigError::TabbyYamlMustBeMapping => ReadError::ExpectedMapping,
         ConfigError::TabbySource(reason) => ReadError::TabbySource(reason),
         ConfigError::DuplicateImportedProfileId { first, second, .. } => ReadError::DuplicateId { first, second },
+        ConfigError::InvalidLocalOption { row, field, .. } => ReadError::Local { row, issue: LocalIssue::option(field) },
         ConfigError::InvalidSshRouteOption { row, field, .. } => ReadError::Ssh { row, issue: SshIssue::route(&field) },
         ConfigError::InvalidSshAuthOption { row, field, .. } => ReadError::Ssh {
             row, issue: if field == "privateKeys" { SshIssue::PrivateKeys } else { SshIssue::Auth },
@@ -485,6 +510,69 @@ profiles:
         }
         fs::write(&path, "version: 1").unwrap();
         assert_eq!(read_preview(&path).unwrap().total, 0);
+    }
+
+    #[test]
+    fn local_preview_identifies_direct_and_inherited_launch_errors_without_source_values() {
+        use crate::i18n::Locale;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_FILE.yaml");
+        for (field, invalid, en_shape, zh_shape) in [
+            ("command", "[PRIVATE_COMMAND]", "executable", "可执行"),
+            ("args", "[ok, {PRIVATE_ARG: true}]", "one item per argument", "每个参数"),
+            ("cwd", "{PRIVATE_PATH: false}", "directory", "目录"),
+            ("env", "{PRIVATE_KEY: [PRIVATE_VALUE]}", "names and values", "名称和值"),
+        ] {
+            let bad = format!("{{{field}: {invalid}}}");
+            // A failure in an inherited option identifies the affected
+            // source row, not the row of the defaults or the visible index.
+            for (global, group, options) in [
+                (bad.as_str(), "{}", "{}"),
+                ("{}", bad.as_str(), "{}"),
+                ("{}", "{}", bad.as_str()),
+            ] {
+                let source = format!("version: 8\nprofileDefaults: {{local: {{options: {global}}}}}\ngroups: [{{id: lab, defaults: {{local: {{options: {group}}}}}}}]\nprofiles:\n  - {{type: unsupported}}\n  - {{type: local, name: PRIVATE_NAME, group: lab, options: {options}}}\n");
+                fs::write(&path, &source).unwrap();
+                let error = read_preview(&path).err().expect("malformed options cannot yield a partial preview");
+                let en = Locale::English.yaml_preview_error(error);
+                let zh = Locale::SimplifiedChinese.yaml_preview_error(error);
+                assert!(en.contains("Source profile 2 (local)") && en.contains(field) && en.contains(en_shape), "{en}");
+                assert!(zh.contains("源配置列表第 2 项（本地）") && zh.contains(field) && zh.contains(zh_shape), "{zh}");
+                assert!(en.contains("defaults") && zh.contains("默认值"));
+                assert!(!format!("{en} {zh} {error:?}").contains("PRIVATE_"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn local_preview_uses_effective_values_and_distinguishes_a_parse_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.yaml");
+        // A raw YAML syntax error is not an actionable launch-field error.
+        fs::write(&path, "profiles: [").unwrap();
+        assert_eq!(read_preview(&path).err(), Some(ReadError::InvalidYaml));
+        // The corrected row masks a malformed inherited option. Do not scan
+        // raw YAML for bad shapes or block a successfully converted preview.
+        let corrected = "profileDefaults: {local: {options: {args: [{bad: default}]}}}\nprofiles: [{type: local, name: Fixed, options: {args: ['two words']}}]";
+        fs::write(&path, corrected).unwrap();
+        let preview = read_preview(&path).unwrap();
+        assert_eq!(preview.total, 1);
+        assert_eq!(preview.rows[0].name, "Fixed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrected);
+    }
+
+    #[test]
+    fn unknown_local_launch_field_cannot_become_display_text() {
+        use crate::i18n::Locale;
+        let issue = LocalIssue::option("PRIVATE_FUTURE_FIELD");
+        assert_eq!(issue, LocalIssue::Other);
+        let error = ReadError::Local { row: 3, issue };
+        let en = Locale::English.yaml_preview_error(error);
+        let zh = Locale::SimplifiedChinese.yaml_preview_error(error);
+        assert!(en.contains("local shell launch options") && zh.contains("启动选项"));
+        assert!(!format!("{en} {zh} {error:?}").contains("PRIVATE_"));
     }
 
     #[test]
