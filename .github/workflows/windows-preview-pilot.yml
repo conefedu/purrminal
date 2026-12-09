@@ -38,7 +38,7 @@ jobs:
           git checkout --quiet --detach FETCH_HEAD
           if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checkout mismatch.' }
 
-      - name: Run the native MSVC, ConPTY I/O, geometry and package gates
+      - name: Run native MSVC, ConPTY I/O and geometry, staged release CLI, and ZIP gates
         id: preview
         run: |
           $ErrorActionPreference = 'Stop'
@@ -61,9 +61,9 @@ jobs:
           $zip = @(Get-ChildItem -LiteralPath $out -File -Filter '*.zip')
           if ($zip.Count -ne 1) { throw 'Expected exactly one local preview ZIP.' }
           $digest = (Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash
-          python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest
+          python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest --require-receipt staged-cli
           if ($LASTEXITCODE) { throw 'Local ZIP verification failed.' }
-          Write-Host "Build, input/output, child geometry and local ZIP verified; SHA-256 $digest. No upload."
+          Write-Host "Build, input/output, child geometry, staged release CLI and local ZIP verified; SHA-256 $digest. No upload."
 
       - name: Check child-observed geometry independently if packaging stopped early
         # Do not retry a failed resize or let a separate pass clear a failed gate.
