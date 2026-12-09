@@ -62,10 +62,26 @@ The package was assembled and verified on that runner. ZIP SHA-256:
 **Nothing was uploaded or released.** This is not a reusable download or a
 claim of desktop/IME, clean installation, or full Windows acceptance. The
 additional [staged EXE CLI check](https://github.com/conefedu/purrminal/commit/b1166603ec9ede95a516ca6195d1fb82e038bdd3)
-postdates this run and has not been exercised here on a Windows EXE.
+postdates this third run; the fourth run below exercised it on Windows.
 
 本次在指定提交上首次验证了原生 Windows x64 发布模式构建、ConPTY 双向收发和
 子进程实际测得的尺寸变化。ZIP 仅在运行器本地核验；没有发布，也不代替下文的实机输入法测试。
+
+### Staged release EXE on Windows / 第四次云端构建
+
+[The fourth native run](https://github.com/conefedu/purrminal/actions/runs/48218716833)
+checked [faee5ca](https://github.com/conefedu/purrminal/commit/faee5cada6962fddd8b6d090ee2226c6682398a5).
+The locked MSVC release EXE was copied out of the build tree and its bytes
+checked. With only the system directories on PATH and isolated user state,
+the staged copy printed Purrminal help and rejected the nonexistent profile
+with exit 2. The offline ZIP verifier independently required the
+`staged-cli` receipt and matched the EXE digest to the packaged bytes.
+The native ConPTY child I/O, grow/shrink plus post-resize input, and
+synthetic empty SSH-agent pipe checks also passed on this commit.
+
+ZIP SHA-256: `fa823903868325ccbb2b233d649b0d031191569e7512f02216468a2b3bab5d4f`.
+No artifact was uploaded. 这次验证的是上述提交的原生 Windows 后台终端和暂存 EXE 启动；
+没有打开应用窗口，不能替代图形界面、中文输入法、干净系统安装或正式签名验收。
 
 ## 下载后的离线包核验
 

@@ -68,6 +68,8 @@ EXE 摘要与 PE32+ / AMD64 标识、该提交的说明书和已知许可文本�
 必须返回 2 并报告该名称。ZIP 中的 EXE 随后按同一摘要再次核对。这个测试不打开窗口。
 **收件人看到的是构建器记录的一致性，不是运行证明或签名**；真实窗口、IME、升级及卸载仍需各自验收。
 
+[Windows x64 实测](https://github.com/conefedu/purrminal/actions/runs/48218716833)已在 [faee5ca](https://github.com/conefedu/purrminal/commit/faee5cada6962fddd8b6d090ee2226c6682398a5) 通过：同一 release EXE 的暂存副本在隔离配置和纯系统 PATH 下返回帮助，指定不存在的配置时退出码为 2。离线 ZIP 校验要求 `staged-cli` 回执并复核 EXE 摘要；原生 ConPTY 收发、两次尺寸变化及随后输入也通过。没有上传文件或执行真实桌面/IME 验收。
+
 维护者可用 `python3 tools/check-windows-preview-package.py` 检查离线核验器，
 用 `python3 tools/check-windows-preview-cli-smoke.py` 检查启动门槛（需 PowerShell 7.2+ 和 rustc）。
 Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE 通过。
