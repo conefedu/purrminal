@@ -265,6 +265,7 @@ impl Sftp {
     }
 
     /// Uploads a local file or directory (recursively) to `remote`.
+    /// A directory merges into an existing directory, never a regular file.
     /// Returns bytes sent. File modes are copied.
     pub async fn upload(
         &self,
@@ -299,10 +300,17 @@ impl Sftp {
                 }
             }
             names.sort();
-            let exists = self.exists(remote).await?;
+            // Keep the type from the same STAT request used by exists().
+            // With an empty source there are no child writes to detect a
+            // conflicting file. As before, STAT follows a destination link.
+            let destination = self.attributes(remote).await;
             visit.report(progress)?;
-            if !exists {
-                self.mkdir(remote).await?;
+            match destination {
+                Ok(attrs) if attrs.file_type().is_dir() => {}
+                Ok(_) => return Err(SftpError::Other(format!("{remote}: expected a directory at the upload destination"))),
+                Err(SftpError::Sftp(russh_sftp::client::error::Error::Status(st)))
+                    if st.status_code == StatusCode::NoSuchFile => self.mkdir(remote).await?,
+                Err(e) => return Err(e),
             }
             let mut total = 0;
             for n in names {

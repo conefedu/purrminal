@@ -471,3 +471,64 @@ fn recursive_sftp_upload_honors_cancel_at_directories() {
 fn recursive_sftp_download_honors_cancel_at_directories() {
     check_recursive_sftp_directory_cancel(Direction::Download);
 }
+
+fn check_sftp_directory_destination(direction: Direction) {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let local = tempfile::tempdir().unwrap();
+    let remote = server.path("tree");
+    std::fs::create_dir(&remote).unwrap();
+    let (source, destination) = match direction {
+        Direction::Upload => (local.path().join("source"), remote.join("destination")),
+        Direction::Download => (remote.join("source"), local.path().join("destination")),
+    };
+    let run = || {
+        let (sf, src, dst) = (sftp.clone(), source.clone(), destination.clone());
+        block_on(async move {
+            match direction {
+                Direction::Upload => sf.upload(&src, dst.to_str().unwrap(), |_| true).await,
+                Direction::Download => sf.download(src.to_str().unwrap(), &dst, |_| true).await,
+            }
+        })
+    };
+
+    // Empty source: no child operation can incidentally catch a collision.
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(&destination, b"old file").unwrap();
+    let error = run().expect_err("cannot copy an empty directory onto a file");
+    assert!(error.to_string().contains(destination.to_str().unwrap()), "{error}");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"old file");
+
+    std::fs::rename(&destination, destination.with_file_name("saved")).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    for name in ["a-first", "b-blocked", "c-later"] {
+        std::fs::create_dir(source.join(name)).unwrap();
+    }
+    std::fs::write(source.join("a-first/file"), b"completed").unwrap();
+    let blocked = destination.join("b-blocked");
+    std::fs::write(&blocked, b"keep").unwrap();
+    let error = run().expect_err("must stop at the first directory/file collision");
+    assert!(error.to_string().contains(blocked.to_str().unwrap()), "{error}");
+    assert_eq!(std::fs::read(destination.join("a-first/file")).unwrap(), b"completed");
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"keep");
+    assert!(!destination.join("c-later").exists());
+
+    // Retry after moving the conflicting file: merge into real directories,
+    // leave unrelated files alone, and create missing empty directories.
+    std::fs::rename(&blocked, destination.join("unrelated")).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(run().unwrap(), b"completed".len() as u64);
+    assert!(blocked.is_dir() && destination.join("c-later").is_dir());
+    assert_eq!(std::fs::read(destination.join("unrelated")).unwrap(), b"keep");
+}
+
+#[test]
+fn recursive_sftp_upload_requires_a_directory_destination() {
+    check_sftp_directory_destination(Direction::Upload);
+}
+
+#[test]
+fn recursive_sftp_download_requires_a_directory_destination() {
+    check_sftp_directory_destination(Direction::Download);
+}
