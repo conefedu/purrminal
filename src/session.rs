@@ -303,9 +303,8 @@ fn pin_child_proc(pid: u32) -> Option<std::fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-fn pinned_child_cwd(proc_dir: &std::fs::File) -> Option<String> {
+fn child_cwd_handle(proc_dir: &std::fs::File) -> Option<(std::fs::File, std::path::PathBuf)> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::MetadataExt;
     // Resolve cwd exactly once through the original task's proc inode.
     // After exit, procfs fails rather than following a recycled numeric PID.
     let fd = unsafe {
@@ -314,7 +313,13 @@ fn pinned_child_cwd(proc_dir: &std::fs::File) -> Option<String> {
     if fd < 0 { return None; }
     let cwd = unsafe { std::fs::File::from_raw_fd(fd) };
     let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
-    if !path.is_absolute() { return None; }
+    path.is_absolute().then_some((cwd, path))
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_child_cwd(proc_dir: &std::fs::File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let (cwd, path) = child_cwd_handle(proc_dir)?;
     let path = path.into_os_string().into_string().ok()?;
     if path.ends_with(" (deleted)") {
         // procfs uses this display suffix for an unlinked directory. Keep a
@@ -506,13 +511,17 @@ pub(crate) struct StrictCwd {
 #[cfg(target_os = "linux")]
 impl StrictCwd {
     pub(crate) fn open(path: &std::path::Path) -> anyhow::Result<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
-
+        use std::os::unix::fs::OpenOptionsExt;
         anyhow::ensure!(path.is_absolute(), "layout directory is not absolute");
-        let mut dir = std::fs::OpenOptions::new().read(true)
+        let dir = std::fs::OpenOptions::new().read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path).context("open layout directory")?;
+        Self::from_handle(dir, path)
+    }
+
+    fn from_handle(mut dir: std::fs::File, path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         if dir.as_raw_fd() < 3 {
             // std::process installs the slave on 0, 1 and 2 before pre_exec.
             let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
@@ -637,6 +646,14 @@ impl StrictCwd {
 }
 
 impl Session {
+    /// Use the original child task and its actual open directory, never a
+    /// title/OSC URI, profile fallback, or later occupant of a numeric PID.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn duplicate_cwd(&self) -> Option<StrictCwd> {
+        let (dir, path) = child_cwd_handle(self.child_proc.as_ref()?)?;
+        StrictCwd::from_handle(dir, &path).ok()
+    }
+
     pub(crate) fn named_cwd(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
         { self.child_proc.as_ref().and_then(pinned_child_cwd) }

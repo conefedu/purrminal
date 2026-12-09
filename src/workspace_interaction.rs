@@ -414,7 +414,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn palette_items(&self, save_layout_target: Option<&(u64, String)>) -> (Vec<PaletteItem>, Vec<(usize, String)>) {
+    fn palette_items(&self, save_layout_target: Option<&(u64, String)>, cx: &App) -> (Vec<PaletteItem>, Vec<(usize, String)>) {
         use crate::i18n::Locale;
         use crate::recent::RelativeAge;
 
@@ -429,7 +429,14 @@ impl Workspace {
                 continue;
             }
             let (title, group, keywords) = a.palette_entry();
+            let duplicate = (*a == Action::DuplicateTab).then(|| self.duplicate_available(cx));
+            let detail = match duplicate {
+                Some(Ok(())) => super::workspace_duplicate::DETAIL,
+                Some(Err(reason)) => reason,
+                None => group,
+            };
             let enabled = match a {
+                Action::DuplicateTab => duplicate == Some(Ok(())),
                 Action::ReopenTab => !self.ix.closed.is_empty(),
                 Action::WidenPane | Action::NarrowPane | Action::TallerPane | Action::ShorterPane => self.pane_resize_plan(*a).is_some(),
                 Action::Copy => self.active_terminal().is_some(),
@@ -437,7 +444,7 @@ impl Workspace {
             };
             items.push(
                 PaletteItem::new(Source::Action, locale.text(title), PaletteCommand::Action(a.id()))
-                    .detail(locale.text(group))
+                    .detail(locale.text(detail))
                     .keywords(format!("{title} {keywords} {}", a.id()))
                     .shortcut(self.shortcut_label(&a.id()))
                     .enabled(enabled),
@@ -530,7 +537,7 @@ impl Workspace {
         self.dismiss_profile_picker();
         self.ix.palette_generation = self.ix.palette_generation.wrapping_add(1);
         self.seed_named_layout_catalog();
-        let (items, recent_display) = self.palette_items(save_layout_target.as_ref());
+        let (items, recent_display) = self.palette_items(save_layout_target.as_ref(), cx);
         let mut model = Palette::new(items).with_recent_display(recent_display);
         model.page = 9;
         self.ix.palette = Some(PaletteOverlay {
@@ -591,8 +598,9 @@ impl Workspace {
         let Some(p) = self.ix.palette.as_mut() else { return };
         if p.presence.is_exiting() || p.entry.composition.active() || !self.ix.palette_focus.is_focused(window) { return; }
         let Some(cmd) = p.model.accept() else { return };
-        if cmd.is_named_layout() && (p.composition_accept_guard
-            || !self.tabs.active().is_some_and(|tab| tab.focused == p.pane)) { return; }
+        if cmd.is_named_layout() && p.composition_accept_guard { return; }
+        if (cmd.is_named_layout() || matches!(&cmd, PaletteCommand::Action(id) if id == "duplicate-tab"))
+            && !self.tabs.active().is_some_and(|tab| tab.focused == p.pane) { return; }
         // Accepting keeps whatever theme is previewed.
         p.theme_before = None;
         self.close_palette(false, window, cx);
@@ -917,7 +925,8 @@ impl Workspace {
         let total = hits.len();
         let hint = |k: &str, label: &str| div().flex().flex_row().items_center().gap(px(5.))
             .child(dc::keys(k)).child(locale.text(label).to_string());
-        let accept_key = if p.model.selected().is_some_and(|item| item.command.is_named_layout()) { Some("Ctrl+F2") }
+        let accept_key = if p.model.selected().is_none_or(|item| !item.enabled) { None }
+            else if p.model.selected().is_some_and(|item| item.command.is_named_layout()) { Some("Ctrl+F2") }
             else if p.enter_after_layout_revocation { None } else { Some("Enter") };
         let footer = dc::text_style(div(), typ::SMALL).flex().flex_row().items_center().justify_between().px(px(12.)).h(px(30.))
             .border_t_1().border_color(rgb(c.line)).bg(rgb(c.sunken)).text_color(rgb(c.text_faint))

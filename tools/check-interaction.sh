@@ -343,9 +343,22 @@ else bad "closing the last tab changed or removed the opted-out checkpoint"; fi
 # isolation or read/write the two-tab checkpoint sitting on disk.
 sed -i 's/^recover_tabs = false$/recover_tabs = true/' "$PURRMINAL_CONFIG"
 unset PURR_NEW_WINDOW_FIXTURE
+export SHELL=/bin/bash  # The Duplicate tab check expects a POSIX system shell.
 launch -e /bin/bash -c 'export PURR_NEW_WINDOW_FIXTURE=source; exec /bin/bash --noprofile --norc -i'
 type_ 'test "$PURR_NEW_WINDOW_FIXTURE" = source && printf "\033]2;Window-Source\007"'; key Return
 expect "explicit source shell is live" 'len(p["tabs"]) == 1 and p["tabs"][0]["title"] == "Window-Source" and p["restore_session"]'
+# A live source shell changes directory after --exec; a duplicate must see
+# that directory, but not the one-shot environment or the source's session.
+mkdir -p "$HOME/duplicate & folder"
+type_ 'cd -- "$HOME/duplicate & folder" && printf "\033]2;Duplicate-Source\007"'; key Return
+expect "explicit source changed its working directory" 'p["tabs"][0]["title"] == "Duplicate-Source"'
+pane_command 'Duplicate tab'
+expect "duplicate opens an independent tab after the source" 'len(p["tabs"]) == 2 and p["active_tab"] == 1'
+type_ 'test "$PWD" = "$HOME/duplicate & folder" && test -z "${PURR_NEW_WINDOW_FIXTURE+x}" && printf "\033]2;Duplicate-Child\007"'; key Return
+expect "fresh duplicate uses the live CWD without the source environment" 'p["tabs"][1]["title"] == "Duplicate-Child" and p["tabs"][0]["title"] == "Duplicate-Source"'
+key ctrl+shift+w
+type_ 'test "$PURR_NEW_WINDOW_FIXTURE" = source && printf "\033]2;Duplicate-Survived\007"'; key Return
+expect "closing the duplicate leaves the source running" 'len(p["tabs"]) == 1 and p["tabs"][0]["title"] == "Duplicate-Survived"'
 for via in shortcut palette; do
     if [[ "$via" == shortcut ]]; then key ctrl+shift+n
     else

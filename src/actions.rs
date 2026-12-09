@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
+    DuplicateTab,
     /// Tabby's fresh window, distinct from moving an existing tab.
     NewWindow,
     ProfileSelector,
@@ -74,6 +75,7 @@ impl Action {
     pub fn id(&self) -> String {
         match self {
             Action::NewTab => "new-tab".into(),
+            Action::DuplicateTab => "duplicate-tab".into(),
             Action::NewWindow => "new-window".into(),
             Action::ProfileSelector => "profile-selector".into(),
             Action::Workbench => "command-selector".into(),
@@ -147,6 +149,7 @@ pub const CONNECTIONS_ID: &str = "purrminal-connections";
 /// All actions except the numbered tab and pane targets.
 pub const ALL: &[Action] = &[
     Action::NewTab,
+    Action::DuplicateTab,
     Action::NewWindow,
     Action::ProfileSelector,
     Action::Workbench,
@@ -220,7 +223,9 @@ pub fn effective_keymap(config: &purrminal_config::Config) -> purrminal_keymap::
     // Imported bindings stay in Config, but an action we cannot run must
     // not reserve a chord prefix or win a duplicate match over a live one.
     km.bindings.retain(|id, _| {
-        Action::from_id(id).is_some_and(|action| action != Action::Settings || cfg!(feature = "settings-ui"))
+        Action::from_id(id).is_some_and(|action|
+            (action != Action::Settings || cfg!(feature = "settings-ui"))
+            && (action != Action::DuplicateTab || cfg!(target_os = "linux")))
     });
     km
 }
@@ -259,6 +264,7 @@ impl Action {
         // (title, group, keywords)
         match self {
             Action::NewTab => ("New tab", "Tabs", "create open terminal 新建 标签 终端"),
+            Action::DuplicateTab => ("Duplicate tab", "Tabs", "fresh local shell here duplicate cwd directory 复制 标签页 相同目录 本地终端"),
             Action::NewWindow => ("New window", "Windows", "open fresh terminal default profile independent 新建窗口 新窗口 默认配置"),
             Action::Connections => ("Connections…", "Connections", "ssh serial telnet hosts manager quick connect 连接 管理 主机 远程"),
             Action::SerialConnections => ("Serial connections", "Connections", "serial uart tty baud com 串口 连接"),

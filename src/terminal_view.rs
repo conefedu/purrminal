@@ -291,15 +291,19 @@ fn terminal_palette(config: &Config, profile_scheme: Option<&str>) -> Palette {
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
+pub(crate) fn session_options(config: &Config) -> TermConfig {
+    let mut options = TermConfig {
+        scrolling_history: config.terminal.effective_scrollback_lines() as usize,
+        ..Default::default()
+    };
+    options.default_cursor_style.shape = preferred_cursor_shape(config);
+    options
+}
+
 impl TerminalView {
     pub fn spawn_session(profile: &Profile, config: &Config, vault: &SharedVault) -> anyhow::Result<Session> {
         let target = Target::for_profile(profile, config, vault)?;
-        let mut options = TermConfig {
-            scrolling_history: config.terminal.effective_scrollback_lines() as usize,
-            ..Default::default()
-        };
-        options.default_cursor_style.shape = preferred_cursor_shape(config);
-        Session::spawn_target_owned(target, GridSize { cols: 80, rows: 24 }, options)
+        Session::spawn_target_owned(target, GridSize { cols: 80, rows: 24 }, session_options(config))
     }
 
     pub fn new(
@@ -647,6 +651,11 @@ impl TerminalView {
 
     /// Current working directory of a local shell (session restore).
     pub fn cwd(&self) -> Option<String> { self.session.cwd() }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn duplicate_cwd(&self) -> Option<crate::session::StrictCwd> {
+        (!self.exited).then(|| self.session.duplicate_cwd()).flatten()
+    }
 
     pub(crate) fn named_cwd(&self) -> Option<String> {
         (!self.exited).then(|| self.session.named_cwd()).flatten()

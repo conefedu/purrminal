@@ -43,6 +43,26 @@ Hotkeys → Windows. Use **Move tab to new window** instead to detach a live tab
 也可在**设置 → 快捷键 → 窗口**中重新绑定。想保留同一个会话并移出标签时，请选
 **将标签页移到新窗口**。
 
+**Duplicate tab** (F1, or bind `duplicate-tab` in Settings → Hotkeys → Tabs)
+opens a fresh system shell in the current directory of one live local tab on
+Linux. For example, after `cd` into your project, duplicate the tab to get
+a second shell there without disturbing the first. No source command,
+arguments, profile environment overrides, or terminal buffer are replayed.
+This works even in a local `--exec` tab. Split and remote tabs are not copied;
+if the live directory cannot be verified, no tab opens. There is no default
+shortcut. The copy opens beside the original, or after the pinned group if
+the original is pinned.
+
+**复制标签页**（F1，或在**设置 → 快捷键 → 标签页**中绑定）会在当前工作目录打开
+一个新的系统 shell。例如，在 Linux 本地标签页中进入项目目录后，可复制出第二个
+shell，两个会话互不影响。即使从 `--exec` 启动，也不会重跑命令、复制参数、
+配置环境变量或终端缓冲。暂不支持分屏、远程标签页及其他平台；无法核对当前目录时，
+不会退回主目录或打开新标签。此操作默认不绑定快捷键。
+
+This is narrower than Tabby v1.0.238's [recovery-based duplication](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/tabs.service.ts#L42-L54)
+and [local directory selection](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-local/src/components/terminalTab.component.ts#L71-L84);
+it does not duplicate configured programs or split/connection recovery tokens.
+
 Turning off **Settings → Windows & session → Restore session**, or importing
 Tabby's `recoverTabs: false`, starts the app fresh without replacing or deleting
 the previous checkpoint. Either `appearance.restore_session = false` or

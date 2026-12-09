@@ -42,6 +42,8 @@ use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
+#[path = "workspace_duplicate.rs"]
+mod workspace_duplicate;
 #[path = "workspace_named_layout.rs"]
 mod workspace_named_layout;
 #[path = "workspace_probe.rs"]
@@ -692,11 +694,15 @@ impl Workspace {
 
     fn create_tab(&mut self, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.spawn_terminal(profile, recent, window, cx) else { return false };
+        self.open_single_pane_tab(id);
+        true
+    }
+
+    fn open_single_pane_tab(&mut self, id: u64) {
         self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None, named_template: false });
         if self.tabs.len() > 1 {
             self.ix.tab_born.insert(id, Instant::now());
         }
-        true
     }
 
     fn new_tab(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1324,7 +1330,7 @@ impl Workspace {
         }
         // The review is inspection only, including top-bar session actions.
         if self.picker_preview.is_some()
-            && matches!(action, Action::NewTab | Action::NewWindow | Action::SplitRight | Action::SplitBottom | Action::SplitLeft | Action::SplitTop)
+            && matches!(action, Action::NewTab | Action::DuplicateTab | Action::NewWindow | Action::SplitRight | Action::SplitBottom | Action::SplitLeft | Action::SplitTop)
         {
             return;
         }
@@ -1357,6 +1363,7 @@ impl Workspace {
         let rows = term.as_ref().map(|t| t.read(cx).screen_rows()).unwrap_or(24) as i32;
         match action {
             Action::NewTab => self.new_tab(self.config.default_profile(), window, cx),
+            Action::DuplicateTab => self.duplicate_tab(window, cx),
             Action::NewWindow => self.open_fresh_window(cx),
             Action::ProfileSelector => self.toggle_profile_picker(window, cx),
             Action::Workbench => self.toggle_deck(window, cx),
@@ -1883,7 +1890,7 @@ impl Workspace {
             MatchResult::Action(id) => match Action::from_id(&id) {
                 Some(action) => {
                     cx.stop_propagation();
-                    let moves_focus = matches!(action, Action::NewWindow | Action::Settings | Action::ProfileSelector | Action::Search
+                    let moves_focus = matches!(action, Action::NewWindow | Action::DuplicateTab | Action::Settings | Action::ProfileSelector | Action::Search
                         | Action::Workbench | Action::CommandPalette | Action::RenameTab);
                     // Settings holds focus while the PTY is hidden. Do not
                     // activate terminal shortcuts in a pane the user cannot see.
@@ -3251,6 +3258,30 @@ mod keymap_tests {
 
     fn chord(keys: &[&str]) -> Vec<Hotkey> {
         vec![Hotkey::Sequence(keys.iter().map(|key| (*key).into()).collect())]
+    }
+
+    #[test]
+    fn duplicate_tab_has_no_default_key_and_can_use_a_custom_linux_binding() {
+        use super::Action;
+        use crate::i18n::Locale;
+        use purrminal_keymap::Platform;
+        let mut config = Config::default();
+        let id = "duplicate-tab";
+        let duplicate = Action::from_id(id).expect("duplicate-tab must reach workspace dispatch");
+        assert_ne!(duplicate, Action::NewTab);
+        assert_eq!(duplicate.id(), id);
+        assert_eq!(Locale::SimplifiedChinese.text(duplicate.palette_entry().0), "复制标签页");
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOS] {
+            assert!(config.keymap(platform).bindings.get(id).is_none_or(Vec::is_empty));
+        }
+        config.hotkeys.insert(id.into(), chord(&["F6", "F7"]));
+        let mut matcher = Matcher::new(Workspace::keymap_for(&config));
+        if cfg!(target_os = "linux") {
+            assert_eq!(press(&mut matcher, "F6"), MatchResult::Pending);
+            assert_eq!(press(&mut matcher, "F7"), MatchResult::Action(id.into()));
+        } else {
+            assert_eq!(press(&mut matcher, "F6"), MatchResult::NoMatch);
+        }
     }
 
     #[test]
