@@ -107,7 +107,8 @@ fn locked_key_routes_to_passphrase_prompt_then_connects() {
 #[test]
 fn refused_port_is_a_network_error() {
     let endpoint = reserved_refused_port();
-    let mut c = SshConfig::new("127.0.0.1", endpoint.port, "nobody");
+    let mut c = SshConfig::new("127.0.0.1", endpoint.port(), "nobody");
+    endpoint.assert_refused_within(c.connect_timeout);
     c.host_key_policy = HostKeyPolicy::AcceptAny;
     let fe = classify(&connect_blocking(c).err().unwrap());
     assert_eq!((fe.class, fe.title.as_str()), (ErrorClass::Network, "Connection refused"));

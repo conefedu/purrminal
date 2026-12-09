@@ -51,37 +51,51 @@ fn keygen(path: &Path, kind: &str, pass: &str) {
 /// no listener for a fresh connection. A bound-only socket is not equivalent:
 /// Darwin can silently drop packets matching a socket in the CLOSED state.
 pub struct RefusedPort {
-    pub port: u16,
+    addr: std::net::SocketAddr,
     _client: socket2::Socket,
     _peer: std::net::TcpStream,
 }
 
+impl RefusedPort {
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// Observe a real OS refusal while the guard is live. Give the TCP stack
+    /// the same budget as the tested SSH connection: a short fixture deadline
+    /// can expire before Winsock reports the negative connect result.
+    pub fn assert_refused_within(&self, timeout: Duration) {
+        let error = std::net::TcpStream::connect_timeout(&self.addr, timeout)
+            .expect_err("client port was listening");
+        assert!(
+            error.raw_os_error().is_some(),
+            "no OS refusal within {timeout:?}: {error}"
+        );
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{error:?}"
+        );
+    }
+}
+
 pub fn reserved_refused_port() -> RefusedPort {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddrV4};
 
     let any = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let listener = TcpListener::bind(any).unwrap();
     let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     client.bind(&SockAddr::from(any)).unwrap();
-    let timeout = Duration::from_secs(2);
+    let setup_timeout = Duration::from_secs(2);
     client
-        .connect_timeout(&listener.local_addr().unwrap().into(), timeout)
+        .connect_timeout(&listener.local_addr().unwrap().into(), setup_timeout)
         .unwrap();
     let (peer, addr) = listener.accept().unwrap();
     assert_eq!(Some(addr), client.local_addr().unwrap().as_socket());
 
-    // Require a real kernel refusal, not a timeout/reset or a successful
-    // connection to a parallel test's listener. The guard outlives the probe.
-    let error = TcpStream::connect_timeout(&addr, timeout).expect_err("client port was listening");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionRefused,
-        "raw OS error: {:?}",
-        error.raw_os_error()
-    );
     RefusedPort {
-        port: addr.port(),
+        addr,
         _client: client,
         _peer: peer,
     }

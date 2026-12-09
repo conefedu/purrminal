@@ -313,7 +313,8 @@ fn connection_refused_and_async_api() {
         }
     }
     let endpoint = reserved_refused_port();
-    let mut cfg = SshConfig::new("127.0.0.1", endpoint.port, "nobody");
+    let mut cfg = SshConfig::new("127.0.0.1", endpoint.port(), "nobody");
+    endpoint.assert_refused_within(cfg.connect_timeout);
     cfg.host_key_policy = HostKeyPolicy::AcceptAny;
     assert_refused(connect_blocking(cfg.clone()));
     // The async entry point works from a foreign runtime too.
