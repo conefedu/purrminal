@@ -2,12 +2,13 @@
 //! Only the final local component becomes a remote name; parent paths remain OS-native.
 
 use super::Translator;
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SelectionError {
     MissingName(usize),
     NonUnicodeName(usize),
+    DuplicateName { first: usize, second: usize },
 }
 
 impl SelectionError {
@@ -15,20 +16,30 @@ impl SelectionError {
         match self {
             Self::MissingName(item) => tr.tf("No uploads started: item {} has no name. Select a named file or folder.", &[&item]),
             Self::NonUnicodeName(item) => tr.tf("No uploads started: item {} has a name that isn't valid Unicode. Rename it locally and select it again.", &[&item]),
+            Self::DuplicateName { first, second } => tr.tf("No uploads started: items {} and {} have the same destination name. Select only one or rename one locally.", &[&first, &second]),
         }
     }
 }
 
 /// Plan the whole selection before the panel queues even its first transfer.
 /// Lossy conversion would alias distinct OS names to a legitimate literal U+FFFD.
+/// Every selected root joins the same remote directory, so equal basenames
+/// would queue concurrent writes to the same destination. Compare the literal
+/// wire names: a remote server's case/normalization rules aren't known here.
 pub(super) fn plan<'a>(
     cwd: &str,
     paths: &'a [PathBuf],
 ) -> Result<Vec<(&'a PathBuf, String)>, SelectionError> {
+    let mut first_by_name = HashMap::new();
     paths.iter().enumerate().map(|(index, local)| {
         let item = index + 1;
         let name = local.file_name().ok_or(SelectionError::MissingName(item))?;
         let name = name.to_str().ok_or(SelectionError::NonUnicodeName(item))?;
+        if paths.len() > 1 {
+            if let Some(first) = first_by_name.insert(name, item) {
+                return Err(SelectionError::DuplicateName { first, second: item });
+            }
+        }
         Ok((local, purrminal_sftp::join(cwd, name)))
     }).collect()
 }
@@ -64,6 +75,57 @@ mod tests {
         assert!(SelectionError::MissingName(2).message(Translator(Locale::SimplifiedChinese)).contains("第 2 项"));
         assert!(SelectionError::NonUnicodeName(2).message(Translator(Locale::English)).contains("Rename it locally"));
         assert!(SelectionError::NonUnicodeName(2).message(Translator(Locale::SimplifiedChinese)).contains("本地重命名"));
+    }
+
+    #[test]
+    fn upload_selection_rejects_duplicate_targets_before_any_transfer() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = ["one", "two", "three", "four"].map(|dir| {
+            let parent = temp.path().join(dir);
+            fs::create_dir(&parent).unwrap();
+            parent.join("same-报告")
+        });
+        fs::write(&roots[0], b"first file").unwrap();
+        fs::write(&roots[1], b"second file").unwrap();
+        fs::create_dir(&roots[2]).unwrap();
+        fs::create_dir(&roots[3]).unwrap();
+        let unique = temp.path().join("other");
+        fs::write(&unique, b"another file").unwrap();
+        let between = temp.path().join("in between");
+        fs::write(&between, b"yet another file").unwrap();
+
+        // Files, folders, a file vs a folder, and duplicate picks all address
+        // the same remote child. Do not return even the non-conflicting prefix.
+        for (a, b) in [(0, 1), (0, 2), (2, 0), (2, 3), (0, 0)] {
+            let selected = [unique.clone(), roots[a].clone(), between.clone(), roots[b].clone()];
+            let err = plan("/目标/", &selected).expect_err("duplicate remote destination");
+            assert_eq!(err.message(Translator(Locale::English)),
+                "No uploads started: items 2 and 4 have the same destination name. Select only one or rename one locally.");
+            let err = plan("/目标/", &selected).unwrap_err();
+            assert_eq!(err.message(Translator(Locale::SimplifiedChinese)),
+                "未开始本次上传：第 2 项和第 4 项的目标名称相同。请只选一项，或先在本地重命名其中一项。");
+        }
+    }
+
+    #[test]
+    fn upload_selection_compares_literal_names_without_case_or_unicode_folding() {
+        let temp = tempfile::tempdir().unwrap();
+        // Separate parents keep this test meaningful on case-insensitive and
+        // normalization-insensitive local filesystems too.
+        let names = ["Readme", "README", "café", "cafe\u{301}"];
+        let paths: Vec<_> = names.iter().enumerate().map(|(i, name)| {
+            let parent = temp.path().join(i.to_string());
+            fs::create_dir(&parent).unwrap();
+            let path = parent.join(name);
+            fs::write(&path, b"literal").unwrap();
+            path
+        }).collect();
+        let uploads = plan("/dst", &paths).unwrap();
+        assert_eq!(uploads.len(), names.len());
+        for (i, (path, remote)) in uploads.into_iter().enumerate() {
+            assert_eq!(path, &paths[i]);
+            assert_eq!(remote, format!("/dst/{}", names[i]));
+        }
     }
 
     #[cfg(unix)]
