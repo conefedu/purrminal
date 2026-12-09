@@ -268,8 +268,9 @@ pub enum RightClick {
 #[serde(default)]
 pub struct TerminalOptions {
     pub scrollback_lines: u32,
-    /// Fraction of the enclosing split used by keyboard resizing.
-    pub pane_resize_step: f32,
+    /// Fraction of the enclosing split used by keyboard resizing. Keep TOML's
+    /// native precision so direct writes and opaque-field merges agree.
+    pub pane_resize_step: f64,
     pub bell: Bell,
     pub right_click: RightClick,
     pub paste_on_middle_click: bool,
@@ -287,12 +288,12 @@ pub struct TerminalOptions {
 }
 
 /// The slider range and default in Tabby v1.0.238.
-pub const DEFAULT_PANE_RESIZE_STEP: f32 = 0.1;
-pub fn valid_pane_resize_step(value: f32) -> bool {
+pub const DEFAULT_PANE_RESIZE_STEP: f64 = 0.1;
+pub fn valid_pane_resize_step(value: f64) -> bool {
     (0.1..=0.9).contains(&value)
 }
 impl TerminalOptions {
-    pub fn effective_pane_resize_step(&self) -> f32 {
+    pub fn effective_pane_resize_step(&self) -> f64 {
         if valid_pane_resize_step(self.pane_resize_step) { self.pane_resize_step } else { DEFAULT_PANE_RESIZE_STEP }
     }
     pub fn adjust_pane_resize_step(&mut self, increase: bool) {

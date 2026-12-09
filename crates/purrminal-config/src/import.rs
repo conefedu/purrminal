@@ -582,7 +582,7 @@ impl Importer {
 
         let o = &mut cfg.terminal;
         if let Some(raw) = get(&t, "paneResizeStep") {
-            match number_value(raw).map(|n| n as f32).filter(|n| crate::valid_pane_resize_step(*n)) {
+            match number_value(raw).filter(|n| crate::valid_pane_resize_step(*n)) {
                 Some(step) => o.pane_resize_step = step,
                 None => self.warnings.push("invalid terminal.paneResizeStep; using the default step".into()),
             }

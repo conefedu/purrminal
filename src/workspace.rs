@@ -65,7 +65,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    fn keyboard_resize(&self, action: Action, step: f32, extent: impl FnOnce(u64) -> Option<f32>) -> Option<(u64, f32)> {
+    fn keyboard_resize(&self, action: Action, step: f64, extent: impl FnOnce(u64) -> Option<f32>) -> Option<(u64, f32)> {
         if self.maximized { return None; }
         let (axis, delta) = match action {
             Action::WidenPane => (Axis::Horizontal, step),
@@ -74,7 +74,7 @@ impl Tab {
             Action::ShorterPane => (Axis::Vertical, -step),
             _ => return None,
         };
-        self.panes.resize_plan(self.focused, axis, delta, extent)
+        self.panes.resize_plan(self.focused, axis, delta as f32, extent)
     }
 
     /// Returning to a different pane from zoom restores its layout first.
