@@ -5196,6 +5196,9 @@ dependencies = [
 name = "purrminal-telnet"
 version = "0.1.0"
 dependencies = [
+ "async-io",
+ "event-listener 5.4.2",
+ "futures-lite 2.6.1",
  "purrminal-config",
  "purrminal-session",
  "unicode-segmentation",

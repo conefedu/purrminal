@@ -10,13 +10,14 @@
 mod protocol;
 mod readline;
 mod receive_hex;
+mod wire;
 
 pub use protocol::{Event, Parser};
 
 use protocol::*;
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use purrminal_session::{
@@ -84,10 +85,9 @@ impl TelnetConfig {
 }
 
 struct Shared {
-    sock: TcpStream,
+    sock: wire::Wire,
     // Serialize whole application and negotiation frames, not shutdown.
     wire_writer: Mutex<()>,
-    closing: AtomicBool,
     // Negotiation and size updates share one ordering: no size frame may
     // precede WILL, follow WONT, or overtake a later resize.
     window: Mutex<WindowSize>,
@@ -112,16 +112,13 @@ struct WindowSize {
 impl Shared {
     fn send_raw(&self, bytes: &[u8]) -> io::Result<()> {
         let _writer = self.wire_writer.lock().unwrap();
-        (&self.sock).write_all(bytes)
+        self.sock.write_all(bytes)
     }
     fn request_close(&self) {
-        self.closing.store(true, Ordering::Release);
-        // Interrupt an active write even if the peer never drains its input.
-        // The reader owns EOF publication and draft cleanup.
-        let _ = self.sock.shutdown(Shutdown::Both);
+        self.sock.close(); // independent of sender/editor locks and peer I/O
     }
     fn checked_open(&self) -> io::Result<()> {
-        if self.closing.load(Ordering::Acquire) || self.state.is_closed() {
+        if self.sock.is_closing() || self.state.is_closed() {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "telnet connection closed"))
         } else { Ok(()) }
     }
@@ -250,12 +247,10 @@ impl TelnetSession {
         let addresses = (cfg.host.as_str(), cfg.port).to_socket_addrs()?;
         let sock = connect_resolved(addresses, cfg.connect_timeout, TcpStream::connect_timeout)?;
         let _ = sock.set_nodelay(true);
-        let read_sock = sock.try_clone()?;
         let buffered = cfg.readline || cfg.readline_hex;
         let shared = Arc::new(Shared {
-            sock,
+            sock: wire::Wire::new(sock)?,
             wire_writer: Mutex::new(()),
-            closing: AtomicBool::new(false),
             window: Mutex::new(WindowSize { size: (cfg.cols, cfg.rows), enabled: false }),
             echo_revision: AtomicU64::new(0),
             local_echo: cfg.local_echo,
@@ -270,7 +265,7 @@ impl TelnetSession {
         let term = cfg.term.clone();
         std::thread::Builder::new()
             .name("telnet-read".into())
-            .spawn(move || read_loop(read_sock, t_shared, tx, term, cfg.input_newlines, cfg.output_mode))?;
+            .spawn(move || read_loop(t_shared, tx, term, cfg.input_newlines, cfg.output_mode))?;
         let shared = Arc::new(ClientHandles(shared));
         Ok(Self {
             reader: Some(reader),
@@ -366,7 +361,6 @@ impl Options {
 }
 
 fn read_loop(
-    mut sock: TcpStream,
     shared: Arc<Shared>,
     tx: mpsc::Sender<Vec<u8>>,
     term: String,
@@ -381,12 +375,14 @@ fn read_loop(
         .then(|| NewlineTranslator::new(input_newlines));
     let mut buf = [0u8; 8192];
     'receive: loop {
-        let n = match sock.read(&mut buf) {
+        let n = match shared.sock.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                shared.state.set_error(e.to_string());
+                if !shared.sock.is_closing() {
+                    shared.state.set_error(e.to_string());
+                }
                 break;
             }
         };
@@ -421,14 +417,18 @@ fn read_loop(
                 Event::Subnegotiation(..) | Event::Command(_) => Ok(()),
             };
             if let Err(error) = result {
-                if !shared.closing.load(Ordering::Acquire) {
+                if !shared.sock.is_closing() {
                     shared.state.set_error(error.to_string());
                 }
                 break 'receive;
             }
         }
     }
+    // A peer disconnect also ends the session. Wake any backpressured writer
+    // and drop both output senders before trying to clean up the draft editor.
+    shared.sock.close();
     shared.echo.lock().unwrap().take();
+    drop(tx);
     shared.state.mark_closed();
     shared.discard_readline();
 }
@@ -518,7 +518,7 @@ impl SessionControl for TelnetControl {
     fn readline_draft_with_cursor(&self) -> Option<(String, usize)> {
         self.shared.draft_notify.get()?;
         // A negotiated hide must not wait behind an in-flight socket write.
-        if !self.shared.echo_on() || self.shared.closing.load(Ordering::Acquire) { return None; }
+        if !self.shared.echo_on() || self.shared.sock.is_closing() { return None; }
         self.shared.with_editor(|edit, rev| {
             if !self.shared.echo_on_at(rev) { return Ok(None); }
             let visible = edit.visible_draft().map(|text| (text.to_owned(), edit.visible_cursor()));
@@ -563,6 +563,7 @@ impl SessionControl for TelnetControl {
 #[cfg(test)]
 mod draft_concurrency_tests {
     use super::*;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::TryLockError;
     use std::time::Instant;
@@ -573,11 +574,17 @@ mod draft_concurrency_tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut cfg = TelnetConfig::new("127.0.0.1", listener.local_addr().unwrap().port());
         cfg.readline = true;
-        let client = TelnetSession::connect(cfg).unwrap();
+        let mut client = TelnetSession::connect(cfg).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(wait)).unwrap();
         let ctl = client.control();
+        ctl.use_readline_draft_view(Arc::new(|| {}));
         client.writer().write_all(b"not submitted").unwrap();
+        let mut terminal = client.take_reader().unwrap();
+        let (eof_tx, eof_rx) = mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let _ = eof_tx.send(terminal.read(&mut [0; 1]));
+        });
 
         // Model a sender that owns both locks while waiting on a full TCP
         // buffer. No sleeps, buffer-size assumptions, or flood of test data.
@@ -587,11 +594,45 @@ mod draft_concurrency_tests {
         let (done, result) = mpsc::channel();
         let worker = std::thread::spawn(move || { closer.close(); let _ = done.send(()); });
         let independent = result.recv_timeout(wait).is_ok();
+        // A stalled draft editor may delay its own cleanup, not the terminal
+        // reader's EOF or notification of the completed socket disconnect.
+        let closed = ctl.wait_closed(wait);
+        let eof = eof_rx.recv_timeout(wait);
         drop((wire, editor));
         worker.join().unwrap();
         assert!(independent, "close waited for a sender lock");
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0, "pending draft was sent");
+        assert!(closed, "connection closure waited for a sender lock");
+        assert_eq!(eof.expect("reader EOF waited for a sender lock").unwrap(), 0);
+        reading.join().unwrap();
+        assert!(client.writer().write_all(b"late").is_err());
+    }
+
+
+    #[test]
+    fn concurrent_peer_eof_and_local_close_release_the_reader() {
+        use std::sync::Barrier;
+        let wait = Duration::from_secs(3);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TelnetSession::connect(TelnetConfig::new(
+            "127.0.0.1", listener.local_addr().unwrap().port(),
+        )).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let ctl = client.control();
+        let mut reader = client.take_reader().unwrap();
+        let (done, rx) = mpsc::channel();
+        let reading = std::thread::spawn(move || { let _ = done.send(reader.read(&mut [0; 1])); });
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let barrier = &start;
+            scope.spawn(move || { barrier.wait(); drop(peer); });
+            start.wait();
+            ctl.close();
+            ctl.close();
+        });
         assert!(ctl.wait_closed(wait));
+        assert_eq!(rx.recv_timeout(wait).unwrap().unwrap(), 0);
+        reading.join().unwrap();
         assert!(client.writer().write_all(b"late").is_err());
     }
 
