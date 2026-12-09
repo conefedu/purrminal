@@ -38,7 +38,8 @@ jobs:
           git checkout --quiet --detach FETCH_HEAD
           if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checkout mismatch.' }
 
-      - name: Run the native MSVC build and child-acknowledged ConPTY test
+      - name: Run the native MSVC, ConPTY I/O, geometry and package gates
+        id: preview
         run: |
           $ErrorActionPreference = 'Stop'
           $out = Join-Path $env:RUNNER_TEMP 'purrminal-preview'
@@ -48,10 +49,10 @@ jobs:
           } catch {
             # Only selected compiler/test diagnostics, not environment dumps or
             # artifacts. The temporary machine and local output are discarded.
-            foreach ($name in @('conpty.log', 'build.log')) {
+            foreach ($name in @('conpty.log', 'build.log', 'conpty-resize.log')) {
               $log = Join-Path $out $name
               if (Test-Path -LiteralPath $log -PathType Leaf) {
-                Select-String -LiteralPath $log -Pattern '(?i)^error|error LNK\d+|fatal error C\d+|^test result:|^---- .* stdout ----|panicked at|^\s*-->' |
+                Select-String -LiteralPath $log -Pattern '(?i)^error|error LNK\d+|fatal error C\d+|^test result:|^---- .* stdout ----|panicked at|^\s*-->|^PURRMINAL_PTY_PHASE=[a-z-]+ result=(matched|timeout|exited|disconnected|input-failed|reply-failed) wakeups=\d+ replies=\d+ revisions=\d+ nonblank=\d+$' |
                   Select-Object -First 30 | ForEach-Object { Write-Host "diagnostic: $($_.Line)" }
               }
             }
@@ -62,7 +63,45 @@ jobs:
           $digest = (Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash
           python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest
           if ($LASTEXITCODE) { throw 'Local ZIP verification failed.' }
-          Write-Host "Build, input/output and local ZIP verified; SHA-256 $digest. No upload."
+          Write-Host "Build, input/output, child geometry and local ZIP verified; SHA-256 $digest. No upload."
+
+      - name: Check child-observed geometry independently if packaging stopped early
+        # Do not retry a failed resize or let a separate pass clear a failed gate.
+        if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'purrminal-preview'
+          $ioLog = Join-Path $out 'conpty.log'
+          if (Test-Path -LiteralPath (Join-Path $out 'conpty-resize.log')) {
+            Write-Host 'The package gate already attempted geometry. No retry.'
+            return
+          }
+          if (!(Test-Path -LiteralPath $ioLog -PathType Leaf) -or
+              !(Select-String -LiteralPath $ioLog -CaseSensitive -Quiet -Pattern '^running 1 test$')) {
+            Write-Host 'No native app test execution: independent geometry was not checked.'
+            return
+          }
+          # This fresh, non-cached target contains the app test executable built
+          # by the exact-commit package step. Do not select a stale or ambiguous file.
+          $deps = Join-Path $out 'target/x86_64-pc-windows-msvc/debug/deps'
+          $bins = @(Get-ChildItem -LiteralPath $deps -File -Filter 'purrminal-*.exe' |
+            Where-Object { $_.Name -cmatch '^purrminal-[0-9a-f]+\.exe$' })
+          if ($bins.Count -ne 1) { throw 'Expected one exact-commit app test executable.' }
+          $case = 'session::tests::windows_conpty_geometry_reaches_the_child_after_grow_and_shrink'
+          $log = Join-Path $out 'geometry-diagnostic.log'
+          $exe = $bins[0].FullName
+          & $exe $case --exact --show-output --color never *> $log
+          $exitCode = $LASTEXITCODE
+          Select-String -LiteralPath $log -CaseSensitive -Pattern '^test result:|panicked at|^PURRMINAL_PTY_PHASE=[a-z-]+ result=(matched|timeout|exited|disconnected|input-failed|reply-failed) wakeups=\d+ replies=\d+ revisions=\d+ nonblank=\d+$' |
+            Select-Object -First 20 | ForEach-Object { Write-Host "diagnostic: $($_.Line)" }
+          if ($exitCode -ne 0 -or
+              !(Select-String -LiteralPath $log -CaseSensitive -Quiet -Pattern ('^test ' + [regex]::Escape($case) + ' \.\.\. ok$')) -or
+              !(Select-String -LiteralPath $log -CaseSensitive -Quiet -Pattern '^PURRMINAL_CONPTY_RESIZE_VERIFIED$') -or
+              !(Select-String -LiteralPath $log -CaseSensitive -Quiet -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Independent child-observed ConPTY geometry check failed; no receipt.'
+          }
+          Write-Host 'Independent ConPTY geometry passed; the earlier package failure still stands.'
 
       - name: Verify the Windows agent transport using an empty test-only named pipe
         # Keep a separate receipt even if an unrelated app/preview gate fails.

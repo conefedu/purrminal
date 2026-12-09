@@ -69,24 +69,9 @@ fn check_child(s: &mut Session, phase: &str, cols: usize, rows: usize, deadline:
         assert!(Instant::now() < deadline, "missing {phase} child geometry {cols}x{rows}, last: {last:?}");
         let tag = format!("{phase}{sequence}");
         assert!(matches!(s.write(format!("{tag}{ending}").as_bytes()), InputAdmission::Accepted));
-        loop {
-            let text = screen_text(&s.term);
-            if let Some(observed) = report(&text, &tag) {
-                if observed == (rows, cols) { return; }
-                last = Some(observed);
-                break;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "no complete child report for {tag} (last {last:?}): {text}");
-            match s.events.recv_timeout(left) {
-                Ok(SessionEvent::Exited | SessionEvent::InputFailed) | Err(_) => {
-                    // The reader may have delivered the final complete line just before EOF.
-                    assert_eq!(report(&screen_text(&s.term), &tag), Some((rows, cols)), "missing child report for {tag}");
-                    return;
-                }
-                Ok(_) => {}
-            }
-        }
+        let observed = await_pty_output(s, "geometry-report", deadline, |text| report(text, &tag));
+        if observed == (rows, cols) { return; }
+        last = Some(observed);
         std::thread::sleep(Duration::from_millis(15));
     }
     unreachable!("exhausted query tags");
@@ -95,7 +80,7 @@ fn check_child(s: &mut Session, phase: &str, cols: usize, rows: usize, deadline:
 fn drive() {
     let deadline = Instant::now() + INPUT_PROBE_TIMEOUT;
     let mut s = Session::spawn(&probe(), GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
-    wait_for_pty_line(&s, READY, deadline);
+    wait_for_pty_line(&mut s, "geometry-ready", READY, deadline);
     check_child(&mut s, "start", 80, 16, deadline);
     for (tag, cols, rows) in [("grow", 103, 27), ("shrink", 43, 9)] {
         s.resize(GridSize { cols, rows }, 8, 16);

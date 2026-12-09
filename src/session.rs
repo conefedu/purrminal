@@ -1434,21 +1434,85 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
         out.flush().unwrap();
     }
 
-    fn wait_for_pty_line(s: &Session, expected: &str, deadline: Instant) {
-        let mut stopped = false;
+    // Headless consumers must do what TerminalView::handle_session_event
+    // does with parser-generated replies. In particular, portable-pty
+    // requests PSEUDOCONSOLE_INHERIT_CURSOR; ConPTY can withhold output
+    // until it receives the cursor position requested on its output pipe.
+    fn await_pty_output<T>(
+        s: &mut Session, phase: &'static str, deadline: Instant,
+        recognize: impl Fn(&str) -> Option<T>,
+    ) -> T {
+        let (mut wakeups, mut replies) = (0u64, 0u64);
+        let mut stopped = None;
         loop {
             let text = screen_text(&s.term);
-            if text.lines().any(|line| line.trim_end_matches(' ') == expected) {
-                return;
+            // Safe for a public build log: fixed phase/result and counts
+            // only; no terminal text, arguments, environment or tokens.
+            let summarize = |result: &str| {
+                let revisions = s.term.lock().unwrap().content_revision();
+                let nonblank = text.chars().filter(|c| !c.is_whitespace()).count();
+                eprintln!("PURRMINAL_PTY_PHASE={phase} result={result} wakeups={wakeups} replies={replies} revisions={revisions} nonblank={nonblank}");
+            };
+            if let Some(reason @ ("input-failed" | "reply-failed")) = stopped {
+                summarize(reason);
+                panic!("local PTY delivery failed during {phase}: {reason}");
+            }
+            if let Some(value) = recognize(&text) {
+                summarize("matched");
+                return value;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!stopped && !left.is_zero(), "missing child line {expected:?}: {text}");
+            if let Some(reason) = stopped.or_else(|| left.is_zero().then_some("timeout")) {
+                summarize(reason);
+                panic!("missing child acknowledgement during {phase}: {reason}");
+            }
             match s.events.recv_timeout(left) {
-                Ok(SessionEvent::InputFailed) => panic!("local PTY delivery failed"),
-                Ok(SessionEvent::Exited) | Err(_) => stopped = true, // check final grid once
+                Ok(SessionEvent::PtyWrite(reply)) => {
+                    if s.write_protocol_reply(reply.as_bytes()) == InputAdmission::Accepted {
+                        replies += 1;
+                    } else {
+                        stopped = Some("reply-failed");
+                    }
+                }
+                Ok(SessionEvent::Wakeup) => wakeups += 1,
+                Ok(SessionEvent::InputFailed) => stopped = Some("input-failed"),
+                Ok(SessionEvent::Exited) => stopped = Some("exited"), // check final grid once
+                Err(flume::RecvTimeoutError::Timeout) => stopped = Some("timeout"),
+                Err(flume::RecvTimeoutError::Disconnected) => stopped = Some("disconnected"),
                 Ok(_) => {}
             }
         }
+    }
+
+    fn wait_for_pty_line(s: &mut Session, phase: &'static str, expected: &str, deadline: Instant) {
+        await_pty_output(s, phase, deadline, |text| {
+            text.lines().any(|line| line.trim_end_matches(' ') == expected).then_some(())
+        });
+    }
+
+    // Model a child which cannot print its completion marker until the host
+    // answers a real parser-generated cursor-position request.
+    #[cfg(unix)]
+    #[test]
+    fn headless_pty_services_cursor_query_before_child_output() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: ["-c", r#"
+set -eu
+stty raw -echo
+for pos in '4;13' '2;11'; do
+    printf '\033[%sH\033[6n' "$pos"
+    expected=$(printf '\033[%sR' "$pos")
+    received=$(dd bs=1 count=7 2>/dev/null)
+    test "$received" = "$expected"
+done
+printf '\r\nPTY-CURSOR-REPLY-VERIFIED\r\n'
+"#].map(str::to_owned).to_vec(),
+            cwd: None,
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        };
+        let mut session = Session::spawn(&spec, GridSize { cols: 80, rows: 8 }, test_options(100)).unwrap();
+        wait_for_pty_line(&mut session, "cursor-query", "PTY-CURSOR-REPLY-VERIFIED", Instant::now() + Duration::from_secs(5));
     }
 
     mod pty_geometry;
@@ -1480,33 +1544,37 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
             env: BTreeMap::from([(INPUT_PROBE_FLAG.into(), "1".into())]),
         };
         let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
-        wait_for_pty_line(&s, INPUT_PROBE_READY, deadline);
+        wait_for_pty_line(&mut s, "input-ready", INPUT_PROBE_READY, deadline);
 
         // Generated after READY; never present in child args, environment or plain echo as an ACK.
         let token = format!("{:08X}{:016x}", std::process::id(), RandomState::new().hash_one(0u8));
         let mut input = token.as_bytes().to_vec();
         input.push(if cfg!(windows) { b'\r' } else { b'\n' });
         assert!(matches!(s.write(&input), InputAdmission::Accepted), "PTY rejected input");
-        wait_for_pty_line(&s, &format!("PURRMINAL_INPUT_ACK:{token}"), deadline);
+        wait_for_pty_line(&mut s, "input-ack", &format!("PURRMINAL_INPUT_ACK:{token}"), deadline);
     }
 
-    fn exercise_local_pty_input() {
+    fn run_pty_driver(probe: fn(), timeout: Duration, phase: &'static str) {
         use std::sync::mpsc;
-        // Windows' production write/flush is synchronous: the test runner itself
-        // must still be able to fail if an OS call stalls. Normal completion includes Drop.
+        // Writes of both terminal replies and plain input can block on a
+        // Windows pipe; bound the driver, including Session teardown.
         let (done, rx) = mpsc::channel();
         let driver = std::thread::spawn(move || {
-            drive_local_pty_input();
+            probe();
             let _ = done.send(());
         });
         if let Err(mpsc::RecvTimeoutError::Timeout) =
-            rx.recv_timeout(INPUT_PROBE_TIMEOUT + Duration::from_secs(5))
+            rx.recv_timeout(timeout + Duration::from_secs(5))
         {
-            panic!("local PTY round-trip driver did not finish");
+            panic!("local PTY driver did not finish during {phase}");
         }
         if let Err(panic) = driver.join() {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    fn exercise_local_pty_input() {
+        run_pty_driver(drive_local_pty_input, INPUT_PROBE_TIMEOUT, "input");
     }
 
     #[cfg(unix)]
@@ -1516,8 +1584,7 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
     }
 
     #[cfg(windows)]
-    #[test]
-    fn windows_default_shell_runs_in_the_pty() {
+    fn drive_windows_shell_output() {
         let mut spec = match Target::for_profile(
             &Config::default().default_profile(),
             &Config::default(),
@@ -1529,18 +1596,16 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
             Target::Remote { .. } => panic!("default profile must be local"),
         };
         let marker = "PURRMINAL_WINDOWS_DEFAULT_SHELL";
-        spec.args = vec!["/D".into(), "/C".into(), format!("echo {marker}")];
-        let s = Session::spawn(&spec, GridSize { cols: 80, rows: 8 }, test_options(100)).unwrap();
+        spec.args = ["/D", "/C", "echo", marker].map(str::to_owned).to_vec();
+        let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 8 }, test_options(100)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let text = screen_text(&s.term);
-            if text.contains(marker) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "shell output not received: {text}");
-            let _ = s.events.recv_timeout(Duration::from_millis(100));
-        }
-        drop(s);
+        wait_for_pty_line(&mut s, "shell-output", marker, deadline);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_shell_runs_in_the_pty() {
+        run_pty_driver(drive_windows_shell_output, Duration::from_secs(10), "shell-output");
         exercise_local_pty_input();
         println!("PURRMINAL_CONPTY_INPUT_VERIFIED");
     }
