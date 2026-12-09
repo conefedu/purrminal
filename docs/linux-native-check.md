@@ -435,3 +435,9 @@ On a fresh archive of that fix, the locked, offline Debian x86-64 workspace comp
 All four palette import CLI regressions passed, including distinct same-named palettes and refusal of unknown or ambiguous references. Both English and Chinese preview diagnostics, the portable SFTP upload planner, Linux real byte-name file/directory tests, and Telnet parser equivalence across read boundaries also passed. These runs opened no GUI. The [Mac installation and rollback checks](macos-preview.md#第十七轮apple-silicon-临时安装与回滚) tested an earlier commit, before the palette import changes.
 
 In a separate optimized Linux run of the frozen Telnet parser, a plain 8 KiB read took a median of **0.698 µs instead of 10.396 µs**; an 8 KiB read containing a negotiation was slower in that run (**12.375 µs instead of 10.351 µs**). This times parsing and event allocation/drop over nine alternating samples, not network throughput or UI latency.
+
+### Integrated R18 candidate
+
+On a clean archive of [75c74a9](https://github.com/conefedu/purrminal/commit/75c74a9228996d074bb331cb2edd6e9d90bcd170), the locked, offline Debian x86-64 run reached all 46 expected workspace targets: **779 passed, 12 failed, 21 ignored** (exit 101). The count excludes the filtered child test; no optional SSH or serial fixture reported an early return. The same twelve OpenSSH tests failed by name as in R16/R17: ten reported a PTY ownership error and two could not obtain a test SSH-agent PID. The separate no-default-features app run passed **407, with zero failures and 14 ignored**, across its three targets; the coverage overlaps.
+
+The new SFTP panel test exercised directory creation, rename, permissions, preview and deletion against a loopback OpenSSH server without requesting a terminal. The original variant that requests a PTY still failed on this host. Tests for SSH username import and the Sessions search model also passed. Neither suite opened a desktop window or measured rendering latency.
