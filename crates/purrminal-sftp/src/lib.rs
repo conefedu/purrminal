@@ -6,7 +6,9 @@
 //! (`Sftp` is cheap to clone, so move a clone into the future).
 //! Transfers report [`Progress`] through a callback that can cancel them by
 //! returning `false`. Each file is staged in its destination directory before
-//! publication. Cancellation does not remove or truncate an existing target.
+//! publication. Cancellation or a mismatch with a known regular file size
+//! does not remove or truncate an existing target. A byte count is not a
+//! snapshot: same-length edits are not detected.
 //! Remote cleanup is best effort if the server disconnects. A recursive
 //! transfer commits individual files, not the entire directory atomically.
 
@@ -30,6 +32,8 @@ pub enum SftpError {
     Local { path: PathBuf, source: std::io::Error },
     #[error("transfer cancelled")]
     Cancelled,
+    #[error("source size mismatch (expected {expected} bytes, observed {observed}); retry when the source is stable")]
+    SourceSizeMismatch { expected: u64, observed: u64 },
     #[error("{0}")]
     Other(String),
 }
@@ -82,6 +86,17 @@ fn kind(a: &FileAttributes) -> EntryKind {
     }
 }
 
+fn expected_download_size(a: &FileAttributes) -> Option<u64> {
+    // Some servers report SIZE without Unix file type bits. For them the
+    // advertised size still matters. Special devices, on the other hand,
+    // are streams; a size of zero does not imply EOF.
+    if a.file_type().is_file() || a.permissions.unwrap_or(0) & 0o170000 == 0 {
+        a.size
+    } else {
+        None
+    }
+}
+
 /// Joins remote (always `/`-separated) paths.
 pub fn join(dir: &str, name: &str) -> String {
     if name.starts_with('/') {
@@ -120,6 +135,21 @@ pub struct Progress {
     pub files_done: usize,
 }
 
+impl Progress {
+    // Reject the first oversized read *before* writing or announcing it.
+    // EOF is successful only if all advertised bytes actually arrived.
+    fn after_read(&self, n: usize, expected: Option<u64>) -> Result<u64> {
+        let observed = self.transferred.checked_add(n as u64)
+            .ok_or_else(|| SftpError::Other("transfer byte count overflow".into()))?;
+        if let Some(expected) = expected {
+            if observed > expected || (n == 0 && observed < expected) {
+                return Err(SftpError::SourceSizeMismatch { expected, observed });
+            }
+        }
+        Ok(observed)
+    }
+}
+
 #[derive(Clone)]
 pub struct Sftp {
     s: Arc<SftpSession>,
@@ -155,9 +185,13 @@ impl Sftp {
         Ok(v)
     }
 
-    pub async fn stat(&self, path: &str) -> Result<Entry> {
+    async fn attributes(&self, path: &str) -> Result<FileAttributes> {
         let (s, p) = (self.s.clone(), path.to_string());
-        let a = run(async move { s.metadata(p).await }).await?;
+        Ok(run(async move { s.metadata(p).await }).await?)
+    }
+
+    pub async fn stat(&self, path: &str) -> Result<Entry> {
+        let a = self.attributes(path).await?;
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string();
         let mut e = Entry::new(&parent(path), name, &a);
         e.path = path.to_string();
@@ -259,6 +293,7 @@ impl Sftp {
         }
         let mut f = tokio::fs::File::open(local).await.map_err(lerr)?;
         let total = meta.len();
+        let expected = meta.is_file().then_some(total);
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| SftpError::Other(format!("upload staging name: {e}")))?;
         let stage = staging_name(remote, u128::from_be_bytes(nonce));
@@ -281,11 +316,12 @@ impl Sftp {
             }
             loop {
                 let n = f.read(&mut buf).await.map_err(lerr)?;
+                let transferred = p.after_read(n, expected)?;
                 if n == 0 {
                     break;
                 }
                 out.write_all(&buf[..n]).await.map_err(|e| SftpError::Other(format!("{remote}: {e}")))?;
-                p.transferred += n as u64;
+                p.transferred = transferred;
                 if !progress(&p) {
                     return Err(SftpError::Cancelled);
                 }
@@ -362,8 +398,10 @@ impl Sftp {
         done: &mut usize,
     ) -> Result<u64> {
         let lerr = |source| SftpError::Local { path: local.to_path_buf(), source };
-        let st = self.stat(remote).await?;
-        if st.is_dir() {
+        // Keep the optional size from the existing STAT round trip: the
+        // browser's display-oriented Entry maps an absent size to zero.
+        let attrs = self.attributes(remote).await?;
+        if attrs.file_type().is_dir() {
             tokio::fs::create_dir_all(local).await.map_err(lerr)?;
             let mut total = 0;
             for e in self.list(remote).await? {
@@ -378,7 +416,8 @@ impl Sftp {
         let dir = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let (file, tmp) = tempfile::NamedTempFile::new_in(dir).map_err(lerr)?.into_parts();
         let mut out = tokio::fs::File::from_std(file);
-        let mut p = Progress { path: remote.into(), transferred: 0, total: st.size, files_done: *done };
+        let expected = expected_download_size(&attrs);
+        let mut p = Progress { path: remote.into(), transferred: 0, total: attrs.size.unwrap_or(0), files_done: *done };
         let mut buf = vec![0u8; CHUNK];
         let res: Result<()> = async {
             if !progress(&p) {
@@ -386,11 +425,12 @@ impl Sftp {
             }
             loop {
                 let n = inp.read(&mut buf).await.map_err(|e| SftpError::Other(format!("{remote}: {e}")))?;
+                let transferred = p.after_read(n, expected)?;
                 if n == 0 {
                     break;
                 }
                 out.write_all(&buf[..n]).await.map_err(lerr)?;
-                p.transferred += n as u64;
+                p.transferred = transferred;
                 if !progress(&p) {
                     return Err(SftpError::Cancelled);
                 }
@@ -402,9 +442,9 @@ impl Sftp {
         drop(out);
         res?;
         #[cfg(unix)]
-        if st.mode != 0 {
+        if let Some(mode) = attrs.permissions.filter(|m| *m != 0) {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(st.mode & 0o7777));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o7777));
         }
         tmp.persist(local).map_err(|e| lerr(e.error))?;
         *done += 1;
@@ -426,6 +466,23 @@ async fn run<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_size_is_optional_and_zero_is_a_known_size() {
+        let attrs = |size, permissions| FileAttributes { size, permissions, ..FileAttributes::empty() };
+        for permissions in [None, Some(0o644), Some(0o100644)] {
+            assert_eq!(expected_download_size(&attrs(None, permissions)), None);
+            assert_eq!(expected_download_size(&attrs(Some(0), permissions)), Some(0));
+            assert_eq!(expected_download_size(&attrs(Some(19), permissions)), Some(19));
+        }
+        assert_eq!(expected_download_size(&attrs(Some(0), Some(0o020600))), None);
+        let mut progress = Progress { path: "fixture".into(), transferred: 0, total: 0, files_done: 0 };
+        assert_eq!(progress.after_read(3, None).unwrap(), 3);
+        progress.transferred = 3;
+        assert_eq!(progress.after_read(0, None).unwrap(), 3);
+        assert_eq!(progress.after_read(0, Some(3)).unwrap(), 3);
+    }
+
     #[test]
     fn upload_staging_preserves_the_destination_directory() {
         for (dest, prefix) in [("a.txt", ""), ("./a", "./"), ("文件/a", "文件/"), ("/a", "/"), ("/dir/a", "/dir/")] {

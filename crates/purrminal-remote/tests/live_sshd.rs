@@ -327,3 +327,70 @@ fn staged_sftp_download_does_not_use_someone_elses_partial_file() {
     assert_eq!(std::fs::read(dir.path().join("folder/keep")).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
 }
+
+fn check_changing_sftp_source(direction: Direction) {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let local = tempfile::tempdir().unwrap();
+    let remote = server.path("transfer");
+    std::fs::create_dir(&remote).unwrap();
+    let (source, destination) = match direction {
+        Direction::Upload => (local.path().join("source"), remote.join("destination")),
+        Direction::Download => (remote.join("source"), local.path().join("destination")),
+    };
+    for (before, after) in [(100_000, 71), (9, 150_000), (0, 1), (0, 0)] {
+        std::fs::write(&source, vec![0x42; before]).unwrap();
+        std::fs::write(&destination, b"keep my prior file").unwrap();
+        let (sf, src, dst) = (sftp.clone(), source.clone(), destination.clone());
+        let (result, started) = block_on(async move {
+            let mut started = false;
+            let on_progress = |p: &purrminal_sftp::Progress| {
+                if !started {
+                    assert_eq!((p.transferred, p.total), (0, before as u64));
+                    // The real source is already open and the transfer size
+                    // is known. Change it before its first read, without races.
+                    std::fs::OpenOptions::new().write(true).open(&src).unwrap()
+                        .set_len(after).unwrap();
+                    started = true;
+                } else {
+                    assert!(p.transferred <= p.total, "reported progress beyond announced size");
+                }
+                true
+            };
+            let result = match direction {
+                Direction::Upload => sf.upload(&src, dst.to_str().unwrap(), on_progress).await,
+                Direction::Download => sf.download(src.to_str().unwrap(), &dst, on_progress).await,
+            };
+            (result, started)
+        });
+        assert!(started, "must run the real transfer");
+        if before == 0 && after == 0 {
+            assert_eq!(result.unwrap(), 0, "a genuinely empty file must still succeed");
+            assert!(std::fs::read(&destination).unwrap().is_empty());
+        } else {
+            let Err(purrminal_sftp::SftpError::SourceSizeMismatch { expected, observed }) = result else {
+                panic!("{direction:?} did not report a size change from {before} to {after}: {result:?}");
+            };
+            assert_eq!(expected, before as u64);
+            if after < expected {
+                assert_eq!(observed, after);
+            } else {
+                assert!(observed > expected && observed <= after);
+            }
+            assert_eq!(std::fs::read(&destination).unwrap(), b"keep my prior file");
+        }
+        assert_eq!(std::fs::read_dir(destination.parent().unwrap()).unwrap().count(), 1,
+            "only the destination may remain after {direction:?}");
+    }
+}
+
+#[test]
+fn staged_sftp_upload_rejects_source_size_changes() {
+    check_changing_sftp_source(Direction::Upload);
+}
+
+#[test]
+fn staged_sftp_download_rejects_source_size_changes() {
+    check_changing_sftp_source(Direction::Download);
+}
