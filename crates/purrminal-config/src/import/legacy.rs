@@ -1,9 +1,11 @@
 //! Pre-v2 Tabby kept custom shells and recovery under terminal; pre-v3
-//! stored serial profiles in serial.connections. Normalize a parsed copy only.
+//! stored connection profiles in provider tables. Normalize a parsed copy only.
 //! Upstream:
 //! https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/config.service.ts#L302-L373
 use super::{option_uint, ConfigError, Importer};
 use serde_yaml::Value;
+
+mod ssh;
 
 /// Do not accept a partially converted configuration as successful when it
 /// would lose a legacy connection list. Recent connections are not profiles.
@@ -25,7 +27,13 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer) -> Result<(),
             || (root.get("version").is_some_and(|v| !v.is_null())
                 && t.get("recoverTabs").is_some())
     });
-    if !ssh && !serial && !has_legacy_terminal {
+    // A versionless fragment with only modern rows uses modern literal IDs.
+    // A declared old version, or an actual old table, identifies name-based jumps.
+    let old_jump_candidates = root.get("profiles").and_then(Value::as_sequence)
+        .is_some_and(|rows| rows.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("ssh")
+            && p.get("options").and_then(|o| o.get("jumpHost")).is_some_and(|v| !v.is_null())));
+    if !ssh && !serial && !has_legacy_terminal
+        && !(root.get("version").is_some_and(|v| !v.is_null()) && old_jump_candidates) {
         return Ok(());
     }
     let version = match root.get("version") {
@@ -34,13 +42,11 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer) -> Result<(),
             "a non-negative integer version is required to interpret legacy fields",
         ))?,
     };
-    if version < 3 && ssh {
-        // SSH additionally requires reminting IDs and remapping by-name jump
-        // hosts. Never discard or partly migrate those routes.
-        return Err(Error("ssh.connections is an older connection list; upgrade a copy in Tabby before importing"));
-    }
     if version < 2 && has_legacy_terminal {
         normalize_terminal(root, importer)?;
+    }
+    if version < 3 && (ssh || old_jump_candidates) {
+        ssh::normalize(root, importer, version, ssh)?;
     }
     if version < 3 && serial {
         normalize_serial(root)?;
