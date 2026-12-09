@@ -32,6 +32,7 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 - **Telnet 配置继承（离线导入）。** 导入按全局默认、直属组、连接自身设置叠加主机和端口，保留显式设置；不再把设备到屏幕的换行规则套到发送方向。Purrminal 原生 TOML 的 `output_newlines` 仍表示终端到设备，不自动重写已有文件。Linux/X11 回环已验证仅凭继承的地址和端口可连接，发送规则和接收规则分别转换；原生配置未指定接收规则时保留原始接收字节。[Tabby Telnet 配置](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-telnet/src/profiles.ts)
 - **Telnet 基础整行输入与接收换行。** Readline 在本地缓冲单行文本，支持退格，按回车才发送；终端协议回复不进入草稿。接收方向单独支持保留、CR、LF、CRLF。Linux/X11 回环已验证按回车之前没有草稿字节、退格后的内容准确发送、独立的终端协议回复、关闭不发送草稿以及接收换行。本地草稿独立显示，不覆盖远端内容；Linux/X11 回环验证了逐键擦除、远端回显切换、配置不变及实际发送字节。导入后的 Strip、Implicit CR、Implicit LF 经原生 IPv4 Telnet 回环验证，键盘到设备及设备到屏幕方向分别验证，不含 GUI。每个会话最多在内存中保留 30 条／32 KiB 已发送历史，可用上下键或 Ctrl-P/N 调回并返回未发送的草稿；回显协商变更会清空历史，隐藏、失败或空格开头的输入不记入。新增原生 IPv4 回环测试，不是窗口交互验收。左右键、Home/End、Delete 和退格按字素边界编辑；可在行中插入或粘贴，回环测试确认按回车前不发送草稿。39 项 Telnet 测试通过；这是协议与输入路径验证，不是图形界面验收。[Tabby 流处理](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/middleware/streamProcessing.ts#L43-L139)
 - **Telnet 十六进制整行输入（收发字节实测）。** [c5810cd](https://github.com/conefedu/purrminal/commit/c5810cdbdd469b9d54161c4ceb601720e27d5300) 的 Linux 回环测试验证：`readline-hex` 在回车时解码整行，再应用发送方向换行规则；回车本身不追加换行。非十六进制字符或不完整字节使整行不发送。全部 256 个字节值（含 Telnet IAC 转义）、隐藏输入不回显／不记入历史、关闭不发送草稿及连续提交的换行边界均已验证。此项只对齐输入，不包含接收端十六进制显示或窗口交互验收。
+- **Telnet 接收端十六进制视图（协议与保存配置预览）。** [dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9) 的 Linux 回环测试覆盖全部 256 种数据字节：先去除协议命令并应用接收换行规则，再逐块生成十六进制与可打印字符列；本地回显不经过该转换。保存配置的预览模型和实际输入模式独立性已验证，未验证原生窗口呈现。
 - **Telnet 输入模式入口（Linux/X11 回环）。** 连接中心可为保存的配置选择逐键发送、本地回显或回车发送；临时连接可用单独按钮或 Shift+Enter 启用回车发送。普通连接不改默认值，修改端点也不改模式与收发换行规则。真实界面验证了重启后仍使用保存的模式、按回车前无草稿字节、逐键模式仍立即发送，以及快速连接不会改写保存的配置。
 - **显式启动与原有布局隔离（Linux/X11）。** `--profile` 和 `--exec` 跳过会话恢复，也不会替换或删除原布局。已用临时双窗口存档验收定时保存、快捷键关闭末尾标签、原生窗口关闭，以及两进程同时运行时普通实例仍能维护自己的布局。这不代表多个普通启动进程已共享布局或实现实例间交接。
 - **分屏比例恢复（Linux/X11）。** 实际拖到接近四个边缘，关闭后重启，分隔线位置、PTY 行列数和输入焦点一致。会话文件中的非有限比例恢复为等分，不因此丢弃窗格。此项为自动会话恢复；手动保存和重开命名布局见下方的「Purrminal 本地命名分屏」。
@@ -75,13 +76,15 @@ EXE 摘要与 PE32+ / AMD64 标识、该提交的说明书和已知许可文本�
 用 `python3 tools/check-windows-preview-cli-smoke.py` 检查启动门槛（需 PowerShell 7.2+ 和 rustc）。
 Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE 通过。
 
-### macOS Apple Silicon：原生构建和 PTY 已通过，预览包未通过
+### macOS Apple Silicon：原生构建、PTY 和本地预览包已通过
 
 [首次原生运行](https://github.com/conefedu/purrminal/actions/runs/48233914431)在 [33282e4](https://github.com/conefedu/purrminal/commit/33282e443e756066588735dbdbcdd41ce6ce87f0) 构建了只链接系统库的 ARM64 release 可执行文件，三个子进程 PTY 测试通过。工作区命令随后在应用测试目标遇到快捷键回归（398 通过、1 失败、10 忽略），未进入本地签名、解包 CLI 或 ZIP 阶段。[macOS 预览说明](macos-preview.md#首次原生结果)列出具体用例。Intel、原生窗口、IME 和正式签名／公证仍未验收。
 
 [第十二轮 ARM64 原生运行](https://github.com/conefedu/purrminal/actions/runs/48243658882)在 [c5810cd](https://github.com/conefedu/purrminal/commit/c5810cdbdd469b9d54161c4ceb601720e27d5300) 上通过 release 构建、三个 PTY 测试和两项快捷键回归。应用单元测试 407 通过、0 失败、11 忽略。新的阻塞在配置单元测试：60 通过、1 失败（`imports_tabby_yaml` 的复制快捷键默认值断言）。未进入预览包签名阶段，也未生成或上传 ZIP；详见[本轮原生结果](macos-preview.md#第十二轮原生结果)。
 
 [第十三轮 ARM64 实测](https://github.com/conefedu/purrminal/actions/runs/48279557407)已在 [c425e05](https://github.com/conefedu/purrminal/commit/c425e05f22ed9011d06a414b21f7b682bd9e8e35) 通过原生 release 构建、三个 PTY 用例、两项快捷键和两项配置导入回归。继续运行所有工作区目标后，两个连接拒绝测试失败；其中一个明确停在回环测试环境的前置断言，未进入产品错误分类。打包停止，未生成或上传 ZIP。详见[本轮原生结果](macos-preview.md#第十三轮原生结果)。
+
+[第十四轮 ARM64 验收](https://github.com/conefedu/purrminal/actions/runs/48288436341)在 [dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9) 通过了两个原生连接拒绝回归和锁定依赖的 release 工作区测试命令。运行器生成预览 ZIP；系统解包后的应用通过 ad hoc 签名校验、隔离环境中的帮助输出和不存在配置退出码检查。摘要与范围见[预览核验记录](macos-preview.md#第十四轮apple-silicon-预览包通过)。未上传文件；Intel、GUI/IME、干净安装、升级、正式签名和公证须另行验收。
 
 ### Ubuntu 24.04：OpenSSH 与 X11 分屏实测
 

@@ -45,6 +45,21 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 
 本次命令在某个测试目标失败后仍运行其余目标。剩余两项失败分别是远程连接目标的 `refused_port_is_a_network_error`（该目标 12 通过、1 失败），以及 OpenSSH 目标的 `connection_refused_and_async_api`（9 通过、1 失败）。它们都调用同一个本地回环测试辅助函数。OpenSSH 用例的日志明确指向 `crates/purrminal-ssh/tests/common/mod.rs:64`：测试先要求系统报告连接被拒绝，再检查客户端的错误处理，失败发生在这项前置检查。日志没有给出实际系统错误，也没有给出另一用例的断言位置，不能据此断定两者完全同因或产品连接有错。工作区命令未通过，未生成或上传 ZIP，不算签名、安装或 GUI 验收。
 
+### 第十四轮：Apple Silicon 预览包通过
+
+[原生运行](https://github.com/conefedu/purrminal/actions/runs/48288436341)在 [dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9) 上完成。ARM64 release 可执行文件通过架构与系统动态库检查；三个 PTY 子进程用例均通过。锁定依赖的 release 工作区测试命令也通过了。日志记录的部分测试目标如下（不是工作区总数）：
+
+| 测试目标 | 通过 / 失败 / 忽略 | 单独核对的回归 |
+| --- | --- | --- |
+| 应用单元测试 | 410 / 0 / 12 | 两项键位与用户覆盖规则 |
+| 配置单元测试 | 63 / 0 / 0 | Tabby YAML 导入与平台复制默认键 |
+| SSH 的 `openssh` 目标 | 10 / 0 / 0 | `connection_refused_and_async_api` |
+| 远程连接的 `live_sshd` 目标 | 13 / 0 / 0 | `refused_port_is_a_network_error` |
+
+两个连接拒绝用例均在原生 Mac 上运行并通过；它们不依赖可选的 sshd 工具。这解除上一轮的打包阻塞，但不证明其余每项可选外部工具用例都实际运行。
+
+构建机生成本地预览 ZIP，以系统工具解包，验证应用的 ad hoc 签名，再在隔离配置中运行包内可执行文件：帮助输出正确，不存在的配置返回 2。工作流最后按提交与架构独立复核 ZIP；本次 SHA-256 为 `09ca6967cbada2c82fa0e7f0421bd3cbf06b70349e33565bc306c2e3cd6a3ace`。没有上传任何文件，摘要不是下载地址。此结果不覆盖 Intel、Finder 启动、GUI/IME、干净系统升降级，也没有使用 Developer ID、申请公证或发布 V1.0.0。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。
