@@ -349,3 +349,20 @@ The separate no-default-features app suite recorded **384 passed, zero
 failed and eight ignored** (overlapping coverage). Neither run opened a
 window. The [Ubuntu pilot](linux-native-pilot.md) exercises its SSH and X11
 targets separately; its results do not change this workspace total.
+
+### Integrated R11 candidate
+
+On a fresh archive of [e74b11a](https://github.com/conefedu/purrminal/commit/e74b11aa7d2ae1dd11739e73f560f8964895bd86),
+the locked, offline Debian x86-64 workspace recorded **717 passed, 12 failed,
+14 ignored**. All twelve failing names match the preceding run; the local
+OpenSSH PTY and SSH-agent restrictions remain. No fixture reported a missing
+prerequisite. The separate `--no-default-features -p purrminal` run had
+**385 passed, zero failed, nine ignored**; it overlaps the full run.
+
+Six SFTP cases ran against a private loopback OpenSSH server, including
+cancelling a recursive upload and download at an empty directory. The
+desktop preview tests covered SSH authentication/route diagnostics and stale
+file-selection results; these do not exercise a displayed settings window.
+The 106 config/CLI tests exercised authentication inheritance and literal key
+path selection without reading the referenced files. These are Linux results,
+not a repeat of the hosted Ubuntu X11 pilot or a cross-platform release pass.
