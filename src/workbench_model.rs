@@ -1,4 +1,6 @@
 //! Typed workspace actions and a fixed snapshot of already-open destinations.
+use std::cell::{Ref, RefCell};
+
 use crate::i18n::Locale;
 use crate::line_edit::Entry;
 
@@ -191,13 +193,18 @@ pub(crate) struct Deck {
     pub scope: Scope,
     locale: Locale,
     destinations: Vec<Destination>,
+    // The locale and destination snapshot are fixed for this scope. The entry
+    // may be edited directly (including by the IME); key the single cached
+    // ordering on committed text, never on selection or a preedit string.
+    destination_order: RefCell<Option<(String, Vec<usize>)>>,
     selected: usize,
     swap_destination: Option<u64>,
 }
 
 impl Deck {
     pub fn new(pane: u64, locale: Locale) -> Self {
-        Self { search: Entry::default(), pane, scope: Scope::Actions, locale, destinations: Vec::new(), selected: 0, swap_destination: None }
+        Self { search: Entry::default(), pane, scope: Scope::Actions, locale, destinations: Vec::new(),
+            destination_order: RefCell::default(), selected: 0, swap_destination: None }
     }
 
     fn matching(&self) -> Vec<&'static Item> {
@@ -244,6 +251,7 @@ impl Deck {
         if self.scope != scope {
             self.scope = scope;
             self.destinations = destinations;
+            *self.destination_order.get_mut() = None;
             self.search = Entry::default();
             self.swap_destination = None;
             self.reset();
@@ -275,9 +283,9 @@ impl Deck {
         self.select_swap_destination(tab, valid[next]);
     }
 
-    fn matching_destinations(&self) -> Vec<&Destination> {
-        let query = self.search.text().trim().to_lowercase();
-        if query.is_empty() { return self.destinations.iter().collect(); }
+    fn rank_destinations(&self, text: &str) -> Vec<usize> {
+        let query = text.trim().to_lowercase();
+        if query.is_empty() { return (0..self.destinations.len()).collect(); }
         let terms: Vec<&str> = query.split_whitespace().collect();
         let mut filters = Vec::new();
         let mut words = Vec::new();
@@ -299,30 +307,40 @@ impl Deck {
             }
         }
         let query = words.join(" ");
-        let mut results: Vec<_> = self.destinations.iter().filter_map(|destination| {
+        let mut results: Vec<_> = self.destinations.iter().enumerate().filter_map(|(index, destination)| {
             if filters.iter().any(|&(is_pane, number)| {
                 if is_pane { destination.pane_number != Some(number) } else { destination.tab_number != number }
             }) { return None; }
             let kind = match destination.target { Target::Tab { .. } => "标签 tab", Target::Pane { .. } => "分屏 窗格 pane" };
             let metadata = format!("{} {kind} {}", destination.location.to_lowercase(),
                 destination.parent_label.as_deref().unwrap_or_default().to_lowercase());
-            destination.title.search_rank(self.locale, &metadata, &query).map(|key| (key, destination))
+            destination.title.search_rank(self.locale, &metadata, &query).map(|key| (key, index))
         }).collect();
         results.sort_by_key(|(score, _)| *score);
-        results.into_iter().map(|(_, destination)| destination).collect()
+        results.into_iter().map(|(_, index)| index).collect()
+    }
+
+    fn matching_destinations(&self) -> Ref<'_, [usize]> {
+        let text = self.search.text();
+        if self.destination_order.borrow().as_ref().is_none_or(|(previous, _)| previous != text) {
+            self.destination_order.replace(Some((text.to_owned(), self.rank_destinations(text))));
+        }
+        Ref::map(self.destination_order.borrow(), |cached| {
+            cached.as_ref().expect("destination order was prepared").1.as_slice()
+        })
     }
 
     pub fn destination_rows(&self) -> Vec<DestinationRow<'_>> {
         let results = self.matching_destinations();
-        results.into_iter().enumerate().map(|(index, destination)| DestinationRow {
-            destination, selected: index == self.selected,
+        results.iter().enumerate().map(|(position, &index)| DestinationRow {
+            destination: &self.destinations[index], selected: position == self.selected,
         }).collect()
     }
 
     /// Preview is based on the committed query even while composing a candidate.
     pub fn preview_target(&self) -> Option<Target> {
         if self.scope != Scope::Sessions { return None; }
-        self.matching_destinations().get(self.selected).map(|d| d.target)
+        self.matching_destinations().get(self.selected).map(|&index| self.destinations[index].target)
     }
 
     pub fn choice(&self) -> Option<Choice> {
@@ -374,6 +392,9 @@ impl Deck {
         self.rows().into_iter().find(|row| row.selected).map(|row| row.action)
     }
 }
+
+#[cfg(test)]
+mod destination_search_tests;
 
 #[cfg(test)]
 mod tests {
