@@ -286,7 +286,7 @@ def local_info(src, p, members, blobs):
     return {'source': 'workspace' if project else 'vendored-path', 'manifest': rel, **info}
 
 
-def collect(src, commit, target, cache):
+def collect(src, commit, target, cache, *, patched=None):
     lock = (src / 'Cargo.lock').read_bytes()
     locked = tomllib.loads(lock.decode())['package']
     keys = selected(src, target)
@@ -305,6 +305,15 @@ def collect(src, commit, target, cache):
                     f'unsupported or unpinned source for {name} {version}')
             info = crate_info(cache / f'{name}-{version}.crate', name, version, row['checksum'], blobs,
                               supplements.get((name, version)), src / DATA_DIR)
+        elif patched and (name, version) == patched['identity']:
+            # This is the one external path materialized by the verified preview recipe.
+            # Never treat any other outside path as part of the archived project.
+            root = patched['root']
+            require(Path(resolved['manifest_path']).resolve() == root / 'Cargo.toml'
+                    and resolved['id'] not in metadata['workspace_members'], 'wrong patched dependency path')
+            info = local_info(root, resolved, (), blobs)
+            info.update(source='patched-crates.io', base_crate_sha256=patched['base_sha256'],
+                        patches=patched['patches'])
         else:
             info = local_info(src, resolved, metadata['workspace_members'], blobs)
         records.append({'name': name, 'version': version, **info})
@@ -325,11 +334,12 @@ def collect(src, commit, target, cache):
     return manifest, blobs
 
 
-def write_zip(path, manifest, blobs):
+def write_zip(path, manifest, blobs, *, evidence=None):
     with zipfile.ZipFile(path, 'x') as z:
         # Stored bytes, explicit metadata and no timestamps or build paths.
         for name, data in [('inventory.json', (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode()),
-                           *((f'texts/{key}.txt', blobs[key]) for key in sorted(blobs))]:
+                           *((f'texts/{key}.txt', blobs[key]) for key in sorted(blobs)),
+                           *sorted((evidence or {}).items())]:
             entry = zipfile.ZipInfo(name)
             entry.create_system = 3
             entry.external_attr = (stat.S_IFREG | 0o644) << 16

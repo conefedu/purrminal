@@ -38,7 +38,41 @@ git rev-parse "$REV:$NOTICE"
 git cat-file blob "$REV:$NOTICE" | sha256sum
 ```
 
-本工具只覆盖未打预览补丁的**原生默认 Cargo 依赖图**。单独检查 X11 预览的 GPUI 补丁、系统／SDK 动态库、构建中生成或另行下载的材料、内嵌非 Cargo 组件、字体与主题；必须针对实际出货变体重新核对。不以这里的 ZIP 替代平台预览包原有的许可原文，也不以它代替签名、应用构建、桌面验收或正式发行批准。
+上述 `cargo-notices.py` 命令只覆盖未打预览补丁的**原生默认 Cargo 依赖图**。Linux X11 实际预览包请使用下面的配套清单；系统／SDK 动态库、构建中生成或另行下载的材料、内嵌非 Cargo 组件、字体与主题仍须单独审核。不以这里的 ZIP 替代平台预览包原有的许可原文，也不以它代替签名、应用构建、桌面验收或正式发行批准。
+
+## 为实际 Linux X11 预览包生成、核对配套清单
+
+不要把默认构建的 ZIP 当作预览包的依赖清单。后者从固定的 GPUI 0.2.2 归档应用两项 X11 补丁，以路径依赖构建。对于现有四文件预览包，用生成该包的原生 x86_64 Linux 工具链，以及从构建／交接记录**独立取得**的完整提交和 `SHA256SUMS` 自身的 SHA-256：
+
+```sh
+python3 tools/linux-preview-cargo-notices.py \
+  --package "$PACKAGE" --commit "$PIN" --manifest-sha256 "$SUMS_SHA" \
+  --crate-cache "$CACHE" --output "$NEW_COMPANION_ZIP" --list-review --fail-on-review
+```
+
+生成器不运行包内 ELF：它核对三个实际成员的摘要、ELF 类型、构建记录和八份随包声明。在该提交的临时源码中检查已支持的构建脚本、归档及补丁摘要，按构建时的顺序重放补丁，然后用包中记录的工具链计算 `--locked --offline` 依赖图。源码及生效锁文件的摘要必须分别与构建记录一致。未来若修改构建配方或任一补丁，本命令会拒绝，须先复核新配方，不能沿用旧清单。输出必须位于包目录之外；四文件安装格式和已有安装无需改动。
+
+清单记录实际 ELF、构建记录、原声明 tar 和外层 `SHA256SUMS` 的 SHA-256。GPUI 是有基础归档校验和、按顺序列出补丁的 **`patched-crates.io`** 包，并非普通 registry 包；声明取自重放后的源码。ZIP 内的 `preview/` 留有原始构建记录、清单和两份补丁，用于逐字节复核。不把验证包摘要当作来源签名，也不据此声称已证明每个包都静态链接进 ELF。
+
+收件人可在 Linux 上**不启动程序、不安装 Cargo 或 Rust**，用两份独立可信的摘要核对已有包与配套 ZIP：
+
+```sh
+python3 tools/linux-preview-cargo-notices.py \
+  --package "$PACKAGE" --commit "$PIN" --manifest-sha256 "$SUMS_SHA" \
+  --verify "$COMPANION_ZIP" --companion-sha256 "$ZIP_SHA" --list-review --fail-on-review
+```
+
+两种模式下，`--fail-on-review` 返回 2 表示文件核对完成但有待审项；输入／摘要错误返回 1。收件人模式核对全部 ZIP 成员、补丁、声明原文和包绑定，不重建依赖图，也不从包目录自行推定两个摘要可信。
+
+**实测记录：** 由 [1b15480](https://github.com/conefedu/purrminal/commit/1b154802609f51e831c8057ff110665d44c8932a) 构建的真实 Debian x86_64 预览中，应用测试 400 项通过，6 项忽略。两轮独立生成得到逐字节相同的 ZIP。实际依赖图共 **655 个包**（642 个普通 crates.io 包、1 个补丁版 GPUI、11 个工作区包、1 个随源码包），共 **427 份**不同声明原文，29 个包附带固定上游补充证据。收件人模式核对全部 432 个 ZIP 成员；严格模式保留 **10 个待审包**。本次产物未发布，摘要仅标识本次编译，不承诺在不同主机上再构建出相同 ELF。
+
+| 本次本地实测文件 | SHA-256 |
+| --- | --- |
+| `purrminal` ELF | `7082eda49ad79acd7de42b70ef5a90743be98528734525faad95a1c3e35a3fe8` |
+| 包内 `SHA256SUMS` | `05c4a14dc242d6b10b73b3f2f27998960e0fe47707a7a3030718476e4245519e` |
+| 离线配套清单 ZIP | `448ab9798546e56ef3805c2bb81b01835bbab1d81048cdea89d74f6ef2e33c72` |
+
+回归入口：`python3 tools/check-linux-preview-cargo-notices.py`。不分发任何测试 ZIP，不替代平台签名、动态库审阅、GUI 验收或发行批准。
 
 ## 已复现的 Linux 基线
 
