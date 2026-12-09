@@ -396,3 +396,9 @@ remote file, and both OS-specific copy-default regressions. Both loopback
 connection-refusal controls passed on Linux; they failed in the
 [Apple Silicon run on this commit](macos-preview.md#第十三轮原生结果).
 The Linux runs opened no windows and do not establish macOS or release readiness.
+
+### Integrated R14 candidate
+
+On an unmodified archive of [dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9), the locked, offline Debian x86-64 workspace recorded **742 passed, 12 failed, 17 ignored** (excluding one nested child-test receipt). The twelve failed names match R13's OpenSSH PTY and agent restrictions; neither run reported any missing SSH or serial fixture prerequisite. The separate no-default-features application run recorded **394 passed, zero failed, 11 ignored** and overlaps the workspace run.
+
+Both connection-refusal tests observed real loopback refusals with the new connected-endpoint fixture. The Telnet receive tests checked all peer payload byte values, newline handling, and separation of protocol commands and local echo from the hex display. The search visibility equivalence and effective shortcut-hint tests also passed. These are not GUI interaction or frame-latency measurements.
