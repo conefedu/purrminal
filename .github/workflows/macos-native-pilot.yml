@@ -71,6 +71,7 @@ jobs:
           # Check this pilot's acceptance rules before a costly native build.
           # Suppress synthetic fixture receipts: they are not native Cargo results.
           python3 tools/check-macos-preview-package.py \
+            MacPreview.test_native_app_requires_the_portable_sftp_planner_case \
             MacPreview.test_unfiltered_workspace_requires_the_named_config_unit_cases_in_the_right_suite \
             MacPreview.test_workspace_requires_both_refusal_cases_in_their_integration_targets \
             MacPreview.test_all_target_failures_block_packaging_and_early_failures_survive_later_successes \
@@ -142,7 +143,7 @@ jobs:
           set -euo pipefail
           python3 tools/macos-preview.py diagnose "$RUNNER_TEMP/purrminal-old-preview"
 
-      - name: Report safe failure locations and native keymap, config and refusal results (no upload)
+      - name: Report safe failure locations and native app, config and refusal results (no upload)
         if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
         run: |
           set -euo pipefail

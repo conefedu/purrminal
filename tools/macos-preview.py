@@ -173,9 +173,11 @@ KEYMAP_CASES = (
     "workspace::keymap_tests::unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone",
     "workspace::keymap_tests::shift_page_bindings_respect_platform_defaults_and_user_overrides",
 )
+SFTP_PLANNER_CASE = ("remote::sftp_panel::upload_selection::tests::"
+                     "upload_selection_rejects_lossy_file_and_directory_collisions_before_queueing")
 NATIVE_SUITES = {
     "app": (re.compile(r"Running unittests src/main\.rs \([^()]*[/\\]purrminal-[0-9a-f]+\)"),
-            KEYMAP_CASES),
+            (*KEYMAP_CASES, SFTP_PLANNER_CASE)),
     "config": (re.compile(r"Running unittests src/lib\.rs \([^()]*[/\\]purrminal_config-[0-9a-f]+\)"),
                ("tests::imports_tabby_yaml", "import::hotkey_tests::copy_import_omits_only_the_target_platform_default")),
     "openssh": (re.compile(r"Running tests/openssh\.rs \([^()]*[/\\]openssh-[0-9a-f]+\)"),

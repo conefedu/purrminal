@@ -18,6 +18,11 @@ import warnings
 import zipfile
 
 SCRIPT = Path(__file__).with_name("macos-preview.py").resolve()
+# A real macOS app test, not the Linux-only companion that creates raw
+# non-Unicode filenames on disk. Keep the expected Cargo name independent
+# of the packager so a typo cannot update the fixture and gate together.
+PLANNER_TEST = ("remote::sftp_panel::upload_selection::tests::"
+                "upload_selection_rejects_lossy_file_and_directory_collisions_before_queueing")
 spec = importlib.util.spec_from_file_location("mac_preview", SCRIPT)
 preview = importlib.util.module_from_spec(spec)
 # Import without writing __pycache__ into the checkout.
@@ -259,10 +264,10 @@ class MacPreview(unittest.TestCase):
     @staticmethod
     def workspace_record(rows=None, *, target="purrminal", summary=None):
         if rows is None:
-            rows = [f"test {name} ... ok" for name in preview.KEYMAP_CASES]
+            rows = [f"test {name} ... ok" for name in (*preview.KEYMAP_CASES, PLANNER_TEST)]
         return ("     Running unittests src/main.rs (/tmp/private/target/release/deps/" + target + "-abc123)\n"
                 + "\nrunning 3 tests\n" + "\n".join(rows) + "\n"
-                + (summary or "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; "
+                + (summary or "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; "
                               "0 filtered out; finished in 0.03s") + "\n")
 
     @staticmethod
@@ -364,14 +369,43 @@ class MacPreview(unittest.TestCase):
         for case in preview.KEYMAP_CASES:
             self.assertIn(case + " ... ok", log.getvalue())
         first, second = [f"test {name} ... ok" for name in preview.KEYMAP_CASES]
-        for text in (good + good, self.workspace_record([first]), self.workspace_record([first, first, second]),
-                     self.workspace_record([first, second.replace(" ... ok", " ... ignored, optional")]),
+        planner = f"test {PLANNER_TEST} ... ok"
+        for text in (good + good, self.workspace_record([first, planner]), self.workspace_record([first, first, second, planner]),
+                     self.workspace_record([first, second.replace(" ... ok", " ... ignored, optional"), planner]),
                      good.replace("0 filtered out", "1 filtered out"), good.replace("result: ok", "result: FAILED"),
                      good.replace("0 failed", "1 failed"), self.workspace_record(target="other"),
-                     self.workspace_record([first, "failures:", second]), good.split("test result:")[0]):
+                     self.workspace_record([first, planner, "failures:", second]), good.split("test result:")[0]):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 path.write_text(self.refusal_records() + text + self.config_record())
                 preview.confirm_workspace_run(path)
+
+    def test_native_app_requires_the_portable_sftp_planner_case(self):
+        path = self.root / "tests.log"
+        app = self.workspace_record()
+        others = self.config_record() + self.refusal_records()
+        row = f"test {PLANNER_TEST} ... ok"
+        # A successful overall result and even a passing row in a different
+        # target must not stand in for the repaired native app regression.
+        missing = app.replace(row, "test unrelated_upload_test ... ok")
+        for bad in (missing,
+                    missing + self.integration_record("other", PLANNER_TEST),
+                    app.replace(row, row + "\n" + row),
+                    app.replace(row, f"test {PLANNER_TEST} ... ignored, nonportable"),
+                    app.replace("0 filtered out", "2 filtered out")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "native app"):
+                path.write_text(bad + others)
+                preview.confirm_workspace_run(path)
+
+        path.write_text(others + app)
+        with redirect_stdout(io.StringIO()) as report:
+            preview.confirm_workspace_run(path)
+        self.assertEqual(report.getvalue().splitlines().count(
+            f"macOS receipt: native app test {PLANNER_TEST} ... ok"), 1)
+
+        out = self.root / "absent-portable-planner"
+        with self.assertRaisesRegex(ValueError, "native app"):
+            self.fake_build(out, workspace_transcript=missing + others)
+        self.assertEqual(list(out.glob("*.zip*")), [])
 
     def test_diagnostics_report_only_safe_location_kind_and_totals(self):
         case, green = preview.KEYMAP_CASES
