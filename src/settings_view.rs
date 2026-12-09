@@ -15,6 +15,7 @@
 
 mod font_picker;
 mod finder;
+mod hotkey_catalog;
 
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
 use crate::i18n::Locale;
@@ -175,6 +176,7 @@ fn draft_reveal_y(view: Range<Pixels>, row: Range<Pixels>, y: Pixels, max: Pixel
 pub struct SettingsView {
     config: Config,
     issues: OnceCell<Vec<Issue>>,
+    hotkey_catalog: hotkey_catalog::Cache,
     file: ConfigFile,
     section: Section,
     save_state: Rc<Cell<SaveIndicator>>,
@@ -343,6 +345,7 @@ impl SettingsView {
         Self {
             config,
             issues: OnceCell::new(),
+            hotkey_catalog: Default::default(),
             file,
             section: Section::Appearance,
             save_state,
@@ -420,12 +423,11 @@ impl SettingsView {
     }
 
     pub fn probe_state(&self) -> SettingsProbe {
-        let km = crate::actions::editor_keymap(&self.config);
-        let conflicted = crate::keybind_edit::conflicted_actions(&km);
+        let matches = self.hotkey_catalog.get(&self.config).select(self.filter, self.hk_search.text());
         SettingsProbe {
             filter: self.filter.name(),
             search: self.hk_search.text().to_string(),
-            listed: self.hotkey_rows(&km, &conflicted).len(),
+            listed: matches.count(self.filter),
             strokes: self.recording.as_ref().map_or(0, |r| r.strokes.len()),
             restore_session: crate::session_restore::configured(&self.config),
             smooth_scroll: self.config.appearance.smooth_scroll,
@@ -751,6 +753,7 @@ impl SettingsView {
 
     fn config_changed(&mut self, cx: &mut Context<Self>) {
         self.issues.take();
+        self.hotkey_catalog.invalidate();
         self.save_state.set(SaveIndicator::Edited);
         self.status = None;
         cx.emit(SettingsEvent::Changed(self.config.clone()));
@@ -1688,58 +1691,28 @@ impl SettingsView {
         out
     }
 
-    /// Every action the editor can rebind: Tabby's table plus Purrminal's own.
-    fn editor_actions() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-        purrminal_keymap::ACTIONS.iter().chain(crate::actions::EXTENSION_ACTIONS.iter())
-    }
-
-    /// Rows that pass the filter and the search, in table order.
-    fn hotkey_rows(&self, km: &purrminal_keymap::Keymap, conflicted: &std::collections::BTreeSet<String>) -> Vec<(&'static str, &'static str)> {
-        let query = self.hk_search.text();
-        Self::editor_actions()
-            .filter(|(id, desc)| self.row_listed(id, desc, self.filter, query, km, conflicted))
-            .copied()
-            .collect()
-    }
-
-    fn row_listed(
-        &self, id: &str, desc: &str, filter: crate::keybind_edit::Filter, query: &str,
-        km: &purrminal_keymap::Keymap, conflicted: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        let keys: Vec<String> = km.get(id).iter().map(|k| k.to_string()).collect();
-        let shown = crate::keybind_edit::display_name(id, desc);
-        let translated = self.tr(desc);
-        let translated = crate::keybind_edit::display_name(id, translated);
-        let names = [desc, shown.as_str(), translated.as_str()];
-        crate::keybind_edit::listed(filter, query, &crate::keybind_edit::RowFacts {
-            id, names: &names, keys: &keys,
-            custom: self.config.hotkeys.contains_key(id),
-            conflicted: conflicted.contains(id),
-        })
-    }
-
     fn hotkeys(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         use crate::design::components::{self as dc, ButtonKind, ButtonSize, Tone};
         use crate::design::tokens::{typ, Cuts, cut, elevation};
         use crate::keybind_edit::{Category, Filter};
         let c = crate::design::tk().c;
-        let km = crate::actions::editor_keymap(&self.config);
-        let conflicted = crate::keybind_edit::conflicted_actions(&km);
+        let catalog = self.hotkey_catalog.get(&self.config);
+        let matches = catalog.select(self.filter, self.hk_search.text());
         let describe = |id: &str| -> String {
-            Self::editor_actions().find(|(a, _)| *a == id)
+            hotkey_catalog::actions().find(|(a, _)| *a == id)
                 .map(|(a, d)| crate::keybind_edit::display_name(a, self.tr(d))).unwrap_or_else(|| id.to_string())
         };
-        let total = Self::editor_actions().count();
-        let rows = self.hotkey_rows(&km, &conflicted);
+        let total = catalog.len();
+        let rows = &matches.rows;
         let mut out = div().id("hotkeys").flex().flex_col().gap(px(6.)).size_full().overflow_y_scroll()
             .track_scroll(&self.hotkeys_scroll)
             .when(compact, |list| list.min_w_0());
 
         // Header: what to do, and the keymap's health at a glance.
-        let health = if conflicted.is_empty() {
+        let health = if catalog.conflict_count == 0 {
             dc::badge(self.tr("No conflicts"), Tone::Success)
         } else {
-            dc::badge(format!("{} {}", conflicted.len(), self.tr("in conflict")), Tone::Warning)
+            dc::badge(format!("{} {}", catalog.conflict_count, self.tr("in conflict")), Tone::Warning)
         };
         let searching = self.search_focus.is_focused(window);
         let content = self.search_content(&self.hk_search, &self.search_focus,
@@ -1761,9 +1734,7 @@ impl SettingsView {
             .chain([Filter::Custom, Filter::Conflicts])
             .collect();
         for (i, f) in filters.into_iter().enumerate() {
-            let n = Self::editor_actions()
-                .filter(|(id, desc)| self.row_listed(id, desc, f, self.hk_search.text(), &km, &conflicted))
-                .count();
+            let n = matches.count(f);
             if n == 0 && f != self.filter && !matches!(f, Filter::All) {
                 continue;
             }
@@ -1802,12 +1773,13 @@ impl SettingsView {
         if rows.is_empty() {
             out = out.child(div().px(px(14.)).py(px(18.)).text_color(rgb(c.text_muted)).child(self.tr("No matching actions.")));
         }
-        for (idx, (id, desc)) in rows.iter().enumerate() {
-            let id: &'static str = id;
-            let name = crate::keybind_edit::display_name(id, self.tr(desc));
-            let seqs = km.get(id);
-            let overridden = self.config.hotkeys.contains_key(id);
-            let in_conflict = conflicted.contains(id);
+        for (idx, row) in rows.iter().enumerate() {
+            let id = row.id;
+            let desc = row.description;
+            let name = row.name.clone();
+            let seqs = catalog.keymap.get(id);
+            let overridden = row.custom;
+            let in_conflict = row.conflicted;
             let rec = self.recording.as_ref().filter(|r| r.action == id);
             let flash = self.rebound.as_deref() == Some(id);
 

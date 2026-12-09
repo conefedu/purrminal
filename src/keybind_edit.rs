@@ -242,7 +242,9 @@ impl Filter {
     }
 }
 
+// Reference implementation for testing the indexed Settings search.
 /// One editor row's facts, enough to decide whether it is listed.
+#[cfg(test)]
 pub struct RowFacts<'a> {
     pub id: &'a str,
     /// Names to search: English, translated, display form.
@@ -255,6 +257,7 @@ pub struct RowFacts<'a> {
 
 /// Search words are all required (any order); each may hit the id, a name, a
 /// binding (`ctrl+shift+t` and `ctrl-shift-t` both work) or the category.
+#[cfg(test)]
 pub fn query_matches(query: &str, row: &RowFacts) -> bool {
     let q = query.trim().to_lowercase().replace('+', "-");
     if q.is_empty() {
@@ -275,6 +278,7 @@ pub fn query_matches(query: &str, row: &RowFacts) -> bool {
     q.split_whitespace().all(|w| hay.contains(w))
 }
 
+#[cfg(test)]
 pub fn listed(filter: Filter, query: &str, row: &RowFacts) -> bool {
     let by_filter = match filter {
         Filter::All => true,
