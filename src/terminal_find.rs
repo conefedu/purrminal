@@ -322,7 +322,9 @@ impl Census {
     }
 }
 
-pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>) -> Census {
+fn census<T>(
+    term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>, ascii: Option<u8>,
+) -> Census {
     let top = Point::new(term.topmost_line(), Column(0));
     let end = Point::new(term.bottommost_line(), term.last_column());
     let mut matches = Vec::new();
@@ -330,9 +332,8 @@ pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&M
     let mut index = None;
     let mut capped = false;
     let mut scanned = 0;
-    for hit in RegexIter::new(top, end, Direction::Right, term, re) {
-        let last = *hit.end();
-        if visible_match(term, &hit) {
+    let mut record = |hit: Match, visible: bool| {
+        if visible {
             if current == Some(&hit) {
                 index = Some(total);
             }
@@ -342,13 +343,41 @@ pub(crate) fn census<T>(term: &Term<T>, re: &mut RegexSearch, current: Option<&M
             total += 1;
         }
         scanned += 1;
-        if scanned >= CENSUS_SCAN {
-            capped = true;
-            break;
+        capped = scanned >= CENSUS_SCAN;
+        capped
+    };
+
+    // A single ASCII literal occupies one cell throughout the plain prefix.
+    // Case folding there is ASCII case folding; hard/soft row breaks cannot
+    // join two scalars into a one-scalar match. From the first non-ASCII or
+    // double-width cell on, let the pinned DFA handle folding (e.g. K/ſ)
+    // and wide-cell coordinates. Its input is cell.c, not combining extras.
+    let regex_start = 'prefix: {
+        let Some(needle) = ascii else { break 'prefix Some(top) };
+        let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+        for line in top.line.0..=end.line.0 {
+            for (col, cell) in term.grid()[Line(line)][..].iter().enumerate() {
+                if !cell.c.is_ascii() || cell.flags.intersects(wide) {
+                    break 'prefix Some(Point::new(Line(line), Column(col)));
+                }
+                if (cell.c as u8).eq_ignore_ascii_case(&needle) {
+                    let point = Point::new(Line(line), Column(col));
+                    if record(point..=point, !cell.flags.contains(Flags::HIDDEN)) {
+                        break 'prefix None;
+                    }
+                }
+            }
         }
-        // Same circular-step guard as `search_visible`.
-        if last >= end || term.expand_wide(last, Direction::Right) >= end {
-            break;
+        None
+    };
+    if let Some(start) = regex_start {
+        for hit in RegexIter::new(start, end, Direction::Right, term, re) {
+            let last = *hit.end();
+            let visible = visible_match(term, &hit);
+            // Same circular-step guard as `search_visible`.
+            if record(hit, visible) || last >= end || term.expand_wide(last, Direction::Right) >= end {
+                break;
+            }
         }
     }
     Census { matches: matches.into(), total, index, capped }
@@ -377,7 +406,8 @@ impl Query {
 
     fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
         let Prepared::Ready(pattern) = &mut self.prepared else { return None };
-        Some(census(term, pattern, current))
+        let ascii = match self.text.as_bytes() { [b] if b.is_ascii() => Some(*b), _ => None };
+        Some(census(term, pattern, current, ascii))
     }
 }
 
@@ -835,3 +865,6 @@ mod tests {
 
 #[cfg(test)]
 mod visibility_tests;
+
+#[cfg(test)]
+mod cold_tests;
