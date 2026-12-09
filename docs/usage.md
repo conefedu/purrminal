@@ -269,6 +269,13 @@ Run `tools/check-local-profile-editor.sh [OUT_DIR]` for the native check.
 To inspect a source file before conversion, open **Settings → Profiles &
 connections → Preview Tabby YAML**. Choose a file or drop it onto the preview
 panel. It never saves, applies settings or opens any of the listed connections.
+If an SSH route or authentication setting cannot be converted, the preview identifies its 1-based
+position in the original profile list (not a YAML line number). For an
+invalid port-forwarding rule it also gives the rule number. The diagnostic
+does not show hosts, commands or credentials. In particular, Tabby's
+`proxyCommand` is not a Purrminal shell command: review the route and recreate
+the profile manually rather than removing the proxy just to make import pass.
+Choose the corrected file again to see a fresh preview.
 Named split layouts appear separately under **Skipped split layouts**. The
 preview identifies the layout and why it was skipped without showing embedded
 commands, paths or connection details. The ordinary profile converter neither

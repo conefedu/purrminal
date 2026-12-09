@@ -90,6 +90,48 @@ pub struct ImportPreview {
     pub errors: usize,
 }
 
+/// Keep only app-owned categories and a 1-based rule ordinal. Never store a
+/// source option value, raw error message, field path or profile identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SshIssue {
+    ProxyCommand, ProxyHost, ProxyPort, JumpHost, Transport, Forwards,
+    Rule { number: usize, field: ForwardField },
+    OtherRoute, Auth, PrivateKeys,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardField { Kind, Host, Port, TargetAddress, TargetPort }
+
+impl SshIssue {
+    fn route(field: &str) -> Self {
+        match field {
+            "proxyCommand" => Self::ProxyCommand,
+            "httpProxyHost" | "socksProxyHost" => Self::ProxyHost,
+            "httpProxyPort" | "socksProxyPort" => Self::ProxyPort,
+            "jumpHost" => Self::JumpHost,
+            "transport" => Self::Transport,
+            "forwardedPorts" => Self::Forwards,
+            _ => {
+                // Config uses zero-based indices in field paths. Accept only
+                // the converter's shape; unknown future fields stay private.
+                let Some((index, key)) = field.strip_prefix("forwardedPorts[")
+                    .and_then(|rest| rest.split_once("].")) else { return Self::OtherRoute };
+                let Some(number) = index.parse::<usize>().ok().and_then(|n| n.checked_add(1))
+                    else { return Self::OtherRoute };
+                let field = match key {
+                    "type" => ForwardField::Kind,
+                    "host" => ForwardField::Host,
+                    "port" => ForwardField::Port,
+                    "targetAddress" => ForwardField::TargetAddress,
+                    "targetPort" => ForwardField::TargetPort,
+                    _ => return Self::OtherRoute,
+                };
+                Self::Rule { number, field }
+            }
+        }
+    }
+}
+
 /// Only display-safe facts cross from the reader to the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
@@ -100,6 +142,7 @@ pub(crate) enum ReadError {
     ExpectedMapping,
     TabbySource(TabbySourceError),
     DuplicateId { first: usize, second: usize },
+    Ssh { row: usize, issue: SshIssue },
     InvalidYaml,
 }
 
@@ -123,6 +166,10 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         ConfigError::TabbyYamlMustBeMapping => ReadError::ExpectedMapping,
         ConfigError::TabbySource(reason) => ReadError::TabbySource(reason),
         ConfigError::DuplicateImportedProfileId { first, second, .. } => ReadError::DuplicateId { first, second },
+        ConfigError::InvalidSshRouteOption { row, field, .. } => ReadError::Ssh { row, issue: SshIssue::route(&field) },
+        ConfigError::InvalidSshAuthOption { row, field, .. } => ReadError::Ssh {
+            row, issue: if field == "privateKeys" { SshIssue::PrivateKeys } else { SshIssue::Auth },
+        },
         _ => ReadError::InvalidYaml,
     })?;
     let issues = report.config.validate();
@@ -438,6 +485,72 @@ profiles:
         }
         fs::write(&path, "version: 1").unwrap();
         assert_eq!(read_preview(&path).unwrap().total, 0);
+    }
+
+    #[test]
+    fn ssh_preview_identifies_the_source_profile_without_showing_route_values() {
+        use crate::i18n::Locale;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_FILE.yaml");
+        // The skipped profile still occupies the first source row. A later
+        // valid-looking profile must not produce a partial preview on error.
+        for (route, en_part, zh_part) in [
+            ("proxyCommand: PRIVATE_COMMAND", "proxyCommand", "代理命令"),
+            ("httpProxyPort: 65536", "1–65535", "1–65535"),
+            ("socksProxyHost: [PRIVATE_ENDPOINT]", "proxy host", "代理主机"),
+            ("jumpHost: [PRIVATE_HOP]", "jump host", "跳板"),
+            ("forwardedPorts: {rule: PRIVATE_RULE}", "forwardedPorts", "forwardedPorts"),
+            ("forwardedPorts: [{type: Dynamic, port: 0}, {type: Local, targetAddress: PRIVATE_TARGET, targetPort: 65536}]", "forwarding rule 2", "第 2 条转发规则"),
+        ] {
+            let source = format!("version: 8\nprofileDefaults: {{ssh: {{options: {{{route}}}}}}}\nprofiles:\n  - {{type: unsupported}}\n  - {{type: ssh, name: PRIVATE_NAME, options: {{host: PRIVATE_HOST, password: PRIVATE_PASSWORD}}}}\n  - {{type: local}}\n");
+            fs::write(&path, &source).unwrap();
+            let error = read_preview(&path).err().expect("invalid route must not return any rows");
+            let en = Locale::English.yaml_preview_error(error);
+            let zh = Locale::SimplifiedChinese.yaml_preview_error(error);
+            assert!(en.contains("Source profile 2 (SSH)") && en.contains(en_part), "{en}");
+            assert!(zh.contains("源配置列表第 2 项（SSH）") && zh.contains(zh_part), "{zh}");
+            assert!(!format!("{en} {zh} {error:?}").contains("PRIVATE"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn ssh_preview_explains_authentication_without_exposing_methods_or_keys_from_the_file() {
+        use crate::i18n::Locale;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_FILE.yaml");
+        for (options, issue, en_part, zh_part) in [
+            ("auth: PRIVATE_MODE", SshIssue::Auth, "authentication method", "认证方式"),
+            ("auth: publicKey, privateKeys: [ {path: PRIVATE_KEY} ]", SshIssue::PrivateKeys, "key-file paths", "密钥文件路径"),
+        ] {
+            let source = format!("version: 8\nprofiles:\n  - {{type: local}}\n  - {{type: ssh, options: {{host: PRIVATE_HOST, {options}}}}}\n");
+            fs::write(&path, &source).unwrap();
+            let error = read_preview(&path).err().expect("incompatible authentication must not return rows");
+            assert_eq!(error, ReadError::Ssh { row: 2, issue });
+            let en = Locale::English.yaml_preview_error(error);
+            let zh = Locale::SimplifiedChinese.yaml_preview_error(error);
+            assert!(en.contains("Source profile 2 (SSH)") && en.contains(en_part));
+            assert!(zh.contains("源配置列表第 2 项（SSH）") && zh.contains(zh_part));
+            assert!(!format!("{en} {zh} {error:?}").contains("PRIVATE"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn unknown_ssh_diagnostic_fields_cannot_turn_into_user_visible_text() {
+        use crate::i18n::Locale;
+        // In particular, do not display any unrecognized field or forwarded
+        // port suffix that may be provided by future converter versions.
+        for field in ["PRIVATE_FIELD", "forwardedPorts[PRIVATE_INDEX].port",
+            "forwardedPorts[0].PRIVATE_SUFFIX", "forwardedPorts[999999999999999999999].type"] {
+            let issue = SshIssue::route(field);
+            assert_eq!(issue, SshIssue::OtherRoute);
+            let error = ReadError::Ssh { row: 4, issue };
+            assert!(Locale::English.yaml_preview_error(error).contains("Check the SSH route"));
+            assert!(Locale::SimplifiedChinese.yaml_preview_error(error).contains("请检查"));
+        }
     }
 
     #[test]

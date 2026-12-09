@@ -3,7 +3,7 @@
 use purrminal_config::Config;
 
 #[cfg(feature = "settings-ui")]
-use crate::{config_file::LoadBlocker, import_preview::ReadError};
+use crate::{config_file::LoadBlocker, import_preview::{ForwardField, ReadError, SshIssue}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Locale {
@@ -63,6 +63,7 @@ impl Locale {
             ReadError::TooLarge => "The YAML file exceeds the 1 MiB preview limit.",
             ReadError::NotUtf8 => "The selected file is not UTF-8.",
             ReadError::ExpectedMapping => "Expected a Tabby YAML configuration, not a list or value.",
+            ReadError::Ssh { row, issue } => return self.ssh_preview_error(row, issue),
             ReadError::InvalidYaml => "Could not parse the selected file as Tabby YAML.",
             ReadError::TabbySource(source) => match source {
                 TabbySourceError::Encrypted => "This configuration is encrypted. Select a separate unencrypted copy with only the settings you want to import.",
@@ -79,11 +80,64 @@ impl Locale {
         self.text(message).into()
     }
 
+    #[cfg(feature = "settings-ui")]
+    fn ssh_preview_error(self, row: usize, issue: SshIssue) -> String {
+        let location = match (self, issue) {
+            (Self::English, SshIssue::Rule { number, .. }) => format!("Source profile {row} (SSH), forwarding rule {number}: "),
+            (Self::SimplifiedChinese, SshIssue::Rule { number, .. }) => format!("源配置列表第 {row} 项（SSH），第 {number} 条转发规则："),
+            (Self::English, _) => format!("Source profile {row} (SSH): "),
+            (Self::SimplifiedChinese, _) => format!("源配置列表第 {row} 项（SSH）："),
+        };
+        let hint = match issue {
+            SshIssue::ProxyCommand => "Tabby's proxyCommand cannot be copied into a shell command. Recreate this profile manually with a route you have reviewed.",
+            SshIssue::ProxyHost => "Use literal text without control characters for the proxy host in the profile or its defaults.",
+            SshIssue::ProxyPort => "Use an integer in the range 1–65535 for the proxy port in the profile or its defaults.",
+            SshIssue::JumpHost => "Check the jump host and its defaults. Use SSH profile IDs and a chain without loops or competing routes.",
+            SshIssue::Transport => "Check this profile and its SSH defaults. Use plain option mappings without YAML merge keys, and only one active route.",
+            SshIssue::Forwards => "Set forwardedPorts to a list of forwarding rules.",
+            SshIssue::Rule { field, .. } => match field {
+                ForwardField::Kind => "Use a plain rule with type Local, Remote or Dynamic.",
+                ForwardField::Host => "Set the bind host to a literal address without control characters.",
+                ForwardField::Port => "Set the listening port to an integer from 0 to 65535.",
+                ForwardField::TargetAddress => "Set a literal destination address; Local and Remote rules need a nonempty destination.",
+                ForwardField::TargetPort => "Set the destination port to an integer from 1 to 65535. A Dynamic rule may omit it or use 0.",
+            },
+            SshIssue::Auth => "This authentication method cannot be converted. Review auth in the profile and its defaults, then configure the intended method manually.",
+            SshIssue::PrivateKeys => "The privateKeys setting cannot be converted. Review the local key-file paths and authentication method; do not paste key contents.",
+            SshIssue::OtherRoute => "Check the SSH route in this profile and its defaults, then select the corrected file.",
+        };
+        location + self.text(hint)
+    }
+
     pub(crate) fn text<'a>(self, english: &'a str) -> &'a str {
         if self == Self::English {
             return english;
         }
         match english {
+            "Tabby's proxyCommand cannot be copied into a shell command. Recreate this profile manually with a route you have reviewed." =>
+                "Tabby 的代理命令（proxyCommand）不能直接当作 shell 命令。请核对连接路径，手动重建这项配置。",
+            "Use literal text without control characters for the proxy host in the profile or its defaults." =>
+                "请在配置或默认值中将代理主机写为不含控制字符的文本。",
+            "Use an integer in the range 1–65535 for the proxy port in the profile or its defaults." =>
+                "请在配置或默认值中将代理端口设为 1–65535 之间的整数。",
+            "Check the jump host and its defaults. Use SSH profile IDs and a chain without loops or competing routes." =>
+                "请检查跳板主机及其默认值。跳板链应使用 SSH 配置 ID，不得成环或混用其他连接路径。",
+            "Check this profile and its SSH defaults. Use plain option mappings without YAML merge keys, and only one active route." =>
+                "请检查这项配置及其 SSH 默认值。选项应使用普通键值结构，不使用 YAML 合并键，只保留一条有效连接路径。",
+            "Set forwardedPorts to a list of forwarding rules." => "请将 forwardedPorts 设为转发规则列表。",
+            "Use a plain rule with type Local, Remote or Dynamic." => "请使用普通键值结构，并将 type 设为 Local、Remote 或 Dynamic。",
+            "Set the bind host to a literal address without control characters." => "请直接填写监听地址，不要包含控制字符。",
+            "Set the listening port to an integer from 0 to 65535." => "请将监听端口设为 0 到 65535 之间的整数。",
+            "Set a literal destination address; Local and Remote rules need a nonempty destination." =>
+                "请直接填写目标地址；Local 和 Remote 规则的目标地址不能为空。",
+            "Set the destination port to an integer from 1 to 65535. A Dynamic rule may omit it or use 0." =>
+                "请将目标端口设为 1 到 65535 之间的整数。Dynamic 规则可省略目标端口或设为 0。",
+            "This authentication method cannot be converted. Review auth in the profile and its defaults, then configure the intended method manually." =>
+                "无法转换此认证方式。请核对这项配置及其默认值中的 auth，并手动设置所需的认证方式。",
+            "The privateKeys setting cannot be converted. Review the local key-file paths and authentication method; do not paste key contents." =>
+                "无法转换 privateKeys 设置。请核对本地密钥文件路径和认证方式，不要粘贴密钥内容。",
+            "Check the SSH route in this profile and its defaults, then select the corrected file." =>
+                "请检查这项 SSH 配置及其默认连接路径，再选择修正后的文件。",
             "Language" => "语言",
             "Conflicts" => "冲突项",
             "Custom" => "自定义",

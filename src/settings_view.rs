@@ -16,8 +16,10 @@
 mod font_picker;
 mod finder;
 mod hotkey_catalog;
+mod preview;
 
-use crate::{config_file::{ConfigFile, SaveFailure}, import_preview::{self, ImportPreview}};
+use crate::{config_file::{ConfigFile, SaveFailure}, import_preview};
+use preview::{Activity as PreviewActivity, Error as PreviewError};
 use crate::i18n::Locale;
 use crate::input::normalize_key;
 use crate::line_edit::{entry_run, entry_run_at};
@@ -143,18 +145,6 @@ pub(crate) enum SaveIndicator {
     Failed(SaveFailure),
 }
 
-#[derive(Clone, Copy)]
-enum PreviewActivity {
-    Choosing,
-    Reading,
-}
-
-enum PreviewError {
-    ChooseFile,
-    MultipleFiles,
-    Read(import_preview::ReadError),
-}
-
 /// Only move a short form when the active field is clipped. If the labeled
 /// row itself cannot fit, its input is at the bottom, below the label/error.
 fn draft_reveal_y(view: Range<Pixels>, row: Range<Pixels>, y: Pixels, max: Pixels) -> Option<Pixels> {
@@ -201,10 +191,7 @@ pub struct SettingsView {
     finder_scroll: ScrollHandle,
     scheme_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
-    preview: Option<ImportPreview>,
-    preview_error: Option<PreviewError>,
-    preview_activity: Option<PreviewActivity>,
-    preview_ticket: u64,
+    preview: preview::State,
     local_draft: Option<Draft>,
     local_scroll: ScrollHandle,
     reveal_local: bool,
@@ -370,10 +357,7 @@ impl SettingsView {
             finder_scroll: ScrollHandle::new(),
             scheme_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
-            preview: None,
-            preview_error: None,
-            preview_activity: None,
-            preview_ticket: 0,
+            preview: preview::State::default(),
             local_draft: None,
             local_scroll: ScrollHandle::new(),
             reveal_local: false,
@@ -783,25 +767,16 @@ impl SettingsView {
     }
 
     fn clear_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_ticket = self.preview_ticket.wrapping_add(1);
-        self.preview_activity = None;
-        self.preview = None;
-        self.preview_error = None;
+        self.preview.clear();
         cx.notify();
-    }
-
-    fn begin_preview(&mut self, activity: PreviewActivity, cx: &mut Context<Self>) -> u64 {
-        self.preview_ticket = self.preview_ticket.wrapping_add(1);
-        self.preview_activity = Some(activity);
-        cx.notify();
-        self.preview_ticket
     }
 
     fn choose_preview_file(&mut self, cx: &mut Context<Self>) {
-        if self.preview_activity.is_some() {
+        if self.preview.activity.is_some() {
             return;
         }
-        let ticket = self.begin_preview(PreviewActivity::Choosing, cx);
+        let ticket = self.preview.start(PreviewActivity::Choosing);
+        cx.notify();
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -811,18 +786,17 @@ impl SettingsView {
         cx.spawn(async move |weak, cx| {
             let result = selected.await;
             let _ = weak.update(cx, |view, cx| {
-                if view.preview_ticket != ticket {
+                if !view.preview.pending(ticket) {
                     return;
                 }
                 match result {
                     Ok(Ok(Some(paths))) if !paths.is_empty() => view.set_preview_paths(&paths, cx),
                     Ok(Ok(_)) => {
-                        view.preview_activity = None;
+                        view.preview.finish(ticket, None);
                         cx.notify();
                     }
                     _ => {
-                        view.preview_activity = None;
-                        view.preview_error = Some(PreviewError::ChooseFile);
+                        view.preview.finish(ticket, Some(Err(PreviewError::ChooseFile)));
                         cx.notify();
                     }
                 }
@@ -831,15 +805,10 @@ impl SettingsView {
     }
 
     fn set_preview_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        // A selection/drop replaces the visible result, even if the new
-        // request is rejected. Merely opening the chooser does not.
-        self.preview = None;
-        self.preview_error = None;
-        let ticket = self.begin_preview(PreviewActivity::Reading, cx);
+        let ticket = self.preview.start(PreviewActivity::Reading);
+        cx.notify();
         let [path] = paths else {
-            self.preview_activity = None;
-            self.preview_error = Some(PreviewError::MultipleFiles);
-            cx.notify();
+            self.preview.finish(ticket, Some(Err(PreviewError::MultipleFiles)));
             return;
         };
         let path = path.clone();
@@ -847,15 +816,9 @@ impl SettingsView {
         cx.spawn(async move |weak, cx| {
             let result = read.await;
             let _ = weak.update(cx, |view, cx| {
-                if view.preview_ticket != ticket {
-                    return;
+                if view.preview.finish(ticket, Some(result.map_err(PreviewError::Read))) {
+                    cx.notify();
                 }
-                view.preview_activity = None;
-                match result {
-                    Ok(preview) => view.preview = Some(preview),
-                    Err(error) => view.preview_error = Some(PreviewError::Read(error)),
-                }
-                cx.notify();
             });
         }).detach();
     }
@@ -1371,11 +1334,11 @@ impl SettingsView {
             .child(self.button(
                 "choose-tabby-yaml",
                 "Choose YAML",
-                self.preview_activity.is_none(),
+                self.preview.activity.is_none(),
                 cx,
                 |t, cx| t.choose_preview_file(cx),
             ))
-            .when(self.preview.is_some() || self.preview_error.is_some() || self.preview_activity.is_some(), |bar| {
+            .when(self.preview.outcome.is_some() || self.preview.activity.is_some(), |bar| {
                 bar.child(self.button("clear-tabby-preview", "Clear", false, cx, |t, cx| t.clear_preview(cx)))
             });
         let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
@@ -1392,7 +1355,7 @@ impl SettingsView {
                     .child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM()))
                         .child(self.tr("Choose or drop a YAML file. Preview only: no settings change and no connection opens."))))
                 .child(controls));
-        if let Some(activity) = self.preview_activity {
+        if let Some(activity) = self.preview.activity {
             let status = match activity {
                 PreviewActivity::Choosing => "Waiting for file...",
                 PreviewActivity::Reading => "Reading YAML…",
@@ -1400,7 +1363,7 @@ impl SettingsView {
             panel = panel.child(div().w_full().whitespace_normal().text_xs()
                 .text_color(rgb(DIM())).child(self.tr(status)));
         }
-        if let Some(error) = &self.preview_error {
+        if let Some(Err(error)) = &self.preview.outcome {
             let message = match error {
                 PreviewError::ChooseFile => self.tr("Could not open the file picker. Drop one YAML file here instead.").to_owned(),
                 PreviewError::MultipleFiles => self.tr("Select one YAML file at a time.").to_owned(),
@@ -1408,7 +1371,7 @@ impl SettingsView {
             };
             panel = panel.child(div().w_full().whitespace_normal().text_color(rgb(ERR())).child(message));
         }
-        let Some(preview) = &self.preview else { return panel; };
+        let Some(Ok(preview)) = &self.preview.outcome else { return panel; };
         let locale = Locale::for_config(&self.config);
         panel = panel.child(div().flex().flex_wrap().gap_2().text_color(rgb(ACCENT()))
             .children(locale.yaml_preview_counts(preview.total, preview.skipped, preview.warnings, preview.errors)
