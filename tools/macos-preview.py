@@ -172,7 +172,12 @@ KEYMAP_CASES = (
     "workspace::keymap_tests::unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone",
     "workspace::keymap_tests::shift_page_bindings_respect_platform_defaults_and_user_overrides",
 )
-APP_TARGET = re.compile(r"Running unittests src/main\.rs \([^()]*[/\\]purrminal-[0-9a-f]+\)")
+NATIVE_SUITES = {
+    "app": (re.compile(r"Running unittests src/main\.rs \([^()]*[/\\]purrminal-[0-9a-f]+\)"),
+            KEYMAP_CASES),
+    "config": (re.compile(r"Running unittests src/lib\.rs \([^()]*[/\\]purrminal_config-[0-9a-f]+\)"),
+               ("tests::imports_tabby_yaml", "import::hotkey_tests::copy_import_omits_only_the_target_platform_default")),
+}
 SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
                      r"\d+ measured; (\d+) filtered out; finished in [\d.]+s")
 TEST_ID = r"[A-Za-z_][A-Za-z0-9_:]{0,200}"
@@ -183,9 +188,22 @@ PANIC = re.compile(rf"thread '({TEST_ID})'(?: \(\d+\))? panicked at (.+\.rs):([1
 def scan_cargo_log(lines, tracked=()):
     """Extract harness metadata, never forward arbitrary fixture/compiler text."""
     from collections import deque
-    notes, app_runs = deque(maxlen=35), []
+    # Later passing targets must not evict all failure locations in a
+    # --no-fail-fast run. Bound both classes of diagnostics independently.
+    notes = deque(maxlen=35)
+    problems = []
+    omitted = 0
+    failed_targets = 0
+    def problem(message):
+        nonlocal omitted
+        if len(problems) < 100:
+            problems.append(message)
+        else:
+            omitted += 1
+
+    runs = {label: [] for label in NATIVE_SUITES}
     suite = listing = False
-    app = block = pending = None
+    target = block = pending = None
     failed = set()
     for raw in lines:
         line = raw.rstrip("\r\n")
@@ -193,36 +211,43 @@ def scan_cargo_log(lines, tracked=()):
             category = ("assert_eq!" if line.startswith("assertion `left == right` failed") else
                         "assert_ne!" if line.startswith("assertion `left != right` failed") else
                         "assert!" if line.startswith("assertion failed:") else "panic")
-            notes.append(f"{pending}: {category}")
+            problem(f"{pending}: {category}")
             pending = None
         if len(line) > 4096:
             continue
         heading = line.lstrip()
-        if heading.startswith(("Running ", "Doc-tests ")):
+        if not suite and heading.startswith(("Running ", "Doc-tests ")):
             suite, listing, block = True, False, None
             failed.clear()
-            app = None
-            if APP_TARGET.fullmatch(heading):
-                app = {"rows": {name: [] for name in KEYMAP_CASES}, "summary": None}
-                app_runs.append(app)
+            target = None
+            for label, (header, cases) in NATIVE_SUITES.items():
+                if header.fullmatch(heading):
+                    target = {"rows": {name: [] for name in cases}, "summary": None}
+                    runs[label].append(target)
+                    break
         elif suite and re.fullmatch(r"running \d+ tests?", line):
             listing = True
         elif suite and line in ("successes:", "failures:"):
             listing, block = False, None
         elif suite and (sm := SUMMARY.fullmatch(line)):
             result, passed, failures, ignored, filtered = sm.groups()
-            notes.append(f"test result: {result}. {passed} passed; {failures} failed; "
-                         f"{ignored} ignored; {filtered} filtered out")
-            if app is not None:
-                app["summary"] = sm.groups()
+            summary = (f"test result: {result}. {passed} passed; {failures} failed; "
+                       f"{ignored} ignored; {filtered} filtered out")
+            if result != "ok" or failures != "0":
+                failed_targets += 1
+                problem(summary)
+            else:
+                notes.append(summary)
+            if target is not None:
+                target["summary"] = sm.groups()
             suite, listing, block = False, False, None
         elif listing and (row := TEST_ROW.fullmatch(line)):
             name, status = row.groups()
-            if app is not None and name in KEYMAP_CASES:
-                app["rows"][name].append(status)
+            if target is not None and name in target["rows"]:
+                target["rows"][name].append(status)
             if status == "FAILED":
                 failed.add(name)
-                notes.append(f"test {name} ... FAILED")
+                problem(f"test {name} ... FAILED")
             elif name in PTY_CASES and status == "ok":
                 notes.append(f"test {name} ... ok")
         elif suite and not listing and (group := re.fullmatch(rf"---- ({TEST_ID}) stdout ----", line)):
@@ -233,27 +258,32 @@ def scan_cargo_log(lines, tracked=()):
             if panic[2] in tracked:
                 pending = f"{block} at {panic[2]}:{panic[3]}:{panic[4]}"
         elif not suite and (error := re.match(r"^error(?:\[(E\d{4})\])?:", line)):
-            notes.append("Cargo/compiler error" + (f" {error[1]}" if error[1] else ""))
+            problem("Cargo/compiler error" + (f" {error[1]}" if error[1] else ""))
         elif not suite and line.startswith(("ld: ", "clang: error:")):
-            notes.append("native linker/compiler diagnostic")
+            problem("native linker/compiler diagnostic")
     if pending:
-        notes.append(f"{pending}: panic")
-    return notes, app_runs
+        problem(f"{pending}: panic")
+    if omitted:
+        problems.append(f"{omitted} additional failure diagnostics omitted")
+    return [*problems, *notes], runs, failed_targets
 
 
 def confirm_workspace_run(log):
-    """Use the unfiltered native app suite itself, not a second synthetic rerun."""
+    """Use the unfiltered native suites themselves, not targeted re-runs."""
     with log.open(encoding="utf-8", errors="replace") as lines:
-        _, app_runs = scan_cargo_log(lines)
-    require(len(app_runs) == 1 and app_runs[0]["summary"], "missing or ambiguous native app test target")
-    app = app_runs[0]
-    outcome, passed, failures, ignored, filtered = app["summary"]
-    require(outcome == "ok" and failures == filtered == "0" and int(passed) >= len(KEYMAP_CASES)
-            and all(app["rows"][name] == ["ok"] for name in KEYMAP_CASES),
-            "expected both named keymap tests to pass exactly once in the unfiltered native app suite")
-    for name in KEYMAP_CASES:
-        print(f"macOS receipt: native app test {name} ... ok", flush=True)
-    print(f"macOS receipt: native app target {passed} passed, 0 failed, {ignored} ignored.", flush=True)
+        _, runs, failed_targets = scan_cargo_log(lines)
+    require(failed_targets == 0, "workspace transcript contains a failed test target")
+    for label, (_, cases) in NATIVE_SUITES.items():
+        require(len(runs[label]) == 1 and runs[label][0]["summary"],
+                f"missing or ambiguous native {label} test target")
+        target = runs[label][0]
+        outcome, passed, failures, ignored, filtered = target["summary"]
+        require(outcome == "ok" and failures == filtered == "0" and int(passed) >= len(cases)
+                and all(target["rows"][name] == ["ok"] for name in cases),
+                f"expected named tests to pass exactly once in the unfiltered native {label} suite")
+        for name in cases:
+            print(f"macOS receipt: native {label} test {name} ... ok", flush=True)
+        print(f"macOS receipt: native {label} target {passed} passed, 0 failed, {ignored} ignored.", flush=True)
 
 
 def diagnose(out):
@@ -264,13 +294,14 @@ def diagnose(out):
         if not path.is_file() or path.is_symlink():
             continue
         with path.open(encoding="utf-8", errors="replace") as lines:
-            notes, apps = scan_cargo_log(lines, tracked)
+            notes, runs, _ = scan_cargo_log(lines, tracked)
         for note in notes:
             print(f"{filename}: {note}")
-        for app in apps:
-            for name, statuses in app["rows"].items():
-                if len(statuses) == 1:
-                    print(f"{filename}: native app test {name} ... {statuses[0]}")
+        for label, targets in runs.items():
+            for target in targets:
+                for name, statuses in target["rows"].items():
+                    if len(statuses) == 1:
+                        print(f"{filename}: native {label} test {name} ... {statuses[0]}")
 
 
 def build(commit, out):
@@ -335,7 +366,9 @@ def build(commit, out):
         log = out / "tests.log"
         print(f"Running locked release workspace tests; log: {log}", flush=True)
         with log.open("wb") as f:
-            run("cargo", "test", *flags, "--workspace", "--", "--color", "never", cwd=src, env=env,
+            # Continue across failing test executables to preserve later evidence;
+            # run() still raises on any nonzero Cargo exit before a bundle is signed.
+            run("cargo", "test", *flags, "--workspace", "--no-fail-fast", "--", "--color", "never", cwd=src, env=env,
                 stdout=f, stderr=subprocess.STDOUT)
         confirm_workspace_run(log)
         print("macOS receipt: locked release workspace test command passed.", flush=True)

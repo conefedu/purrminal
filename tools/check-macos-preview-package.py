@@ -128,7 +128,7 @@ class MacPreview(unittest.TestCase):
     def fake_build(self, out, *, pty=True, workspace_ok=True, external_lib=False,
                    help_text="usage: purrminal [--help] [--import-tabby-layout]",
                    missing_code=2, missing_error='Unknown profile "preview:absent".',
-                   signature_ok=True):
+                   signature_ok=True, workspace_transcript=None):
         operations = []
         def fake_output(*args):
             cmd = tuple(str(a) for a in args)
@@ -159,9 +159,12 @@ class MacPreview(unittest.TestCase):
                 self.assertTrue((kwargs["cwd"] / "Cargo.toml").is_file())
                 if cmd[1] == "test" and "--workspace" in cmd:
                     self.assertEqual(operations, ["build", "pty"])
+                    self.assertEqual(cmd[cmd.index("--workspace"):],
+                                     ("--workspace", "--no-fail-fast", "--", "--color", "never"))
+                    kwargs["stdout"].write((workspace_transcript or
+                                            self.workspace_record() + self.config_record()).encode())
                     if not workspace_ok:
                         raise subprocess.CalledProcessError(101, args)
-                    kwargs["stdout"].write(self.workspace_record().encode())
                     operations.append("workspace")
                 elif cmd[1] == "test":
                     self.assertEqual(operations, ["build"])
@@ -261,10 +264,60 @@ class MacPreview(unittest.TestCase):
                 + (summary or "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; "
                               "0 filtered out; finished in 0.03s") + "\n")
 
+    @staticmethod
+    def config_record():
+        cases = ("tests::imports_tabby_yaml", "import::hotkey_tests::copy_import_omits_only_the_target_platform_default")
+        return ("     Running unittests src/lib.rs (/tmp/private/target/release/deps/purrminal_config-abc123)\n"
+                "running 2 tests\n" + "".join(f"test {case} ... ok\n" for case in cases) +
+                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n")
+
+    def test_unfiltered_workspace_requires_the_named_config_unit_cases_in_the_right_suite(self):
+        path = self.root / "tests.log"
+        app, config = self.workspace_record(), self.config_record()
+        case = "tests::imports_tabby_yaml"
+        row = f"test {case} ... ok\n"
+        for bad in ("", config + config, config.replace("src/lib.rs", "tests/cli.rs"),
+                    config.replace("purrminal_config-abc123", "another_crate-abc123"),
+                    config.replace(row, ""), config.replace(row, row * 2),
+                    config.replace(row, f"test {case} ... ignored\n"),
+                    config.replace("0 filtered out", "1 filtered out"),
+                    config[:config.index("test result:")],
+                    config.replace("test import::hotkey_tests::copy_import_omits_only_the_target_platform_default ... ok\n", "")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                path.write_text(app + bad)
+                preview.confirm_workspace_run(path)
+        path.write_text(config + app)  # Cargo target order isn't a receipt.
+        with redirect_stdout(io.StringIO()) as report:
+            preview.confirm_workspace_run(path)
+        self.assertIn(f"native config test {case} ... ok", report.getvalue())
+
+    def test_all_target_failures_block_packaging_and_early_failures_survive_later_successes(self):
+        # Both named targets pass. A different crate fails, and the remaining targets run.
+        failed = ("     Running tests/example.rs (/tmp/private/example-abc123)\nrunning 1 test\n"
+                  "test tests::example ... FAILED\nfailures:\n---- tests::example stdout ----\n"
+                  "thread 'tests::example' (42) panicked at src/workspace.rs:123:45:\n"
+                  "assertion failed: OMIT-FIXTURE-VALUE\n"
+                  "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s\n")
+        later = ("     Running tests/another.rs (/tmp/private/another-abc123)\nrunning 0 tests\n"
+                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+        transcript = self.workspace_record() + failed + later * 50 + self.config_record()
+        for rc_ok in (False, True):
+            out = self.root / f"run-{rc_ok}"
+            # A nonzero exit unconditionally stops packaging. Even a synthetic success
+            # exit must not override an explicit failed target in the log.
+            with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                self.fake_build(out, workspace_ok=rc_ok, workspace_transcript=transcript)
+            self.assertEqual(list(out.glob("*.zip*")), [])
+            with redirect_stdout(io.StringIO()) as report:
+                preview.diagnose(out)
+            self.assertIn("tests::example at src/workspace.rs:123:45: assert!", report.getvalue())
+            self.assertIn("native config test tests::imports_tabby_yaml ... ok", report.getvalue())
+            self.assertNotIn("OMIT-FIXTURE-VALUE", report.getvalue())
+
     def test_workspace_requires_named_native_app_cases_without_rerunning_them(self):
         path = self.root / "workspace.log"
         good = self.workspace_record()
-        path.write_text(good)
+        path.write_text(good + self.config_record())
         with redirect_stdout(io.StringIO()) as log:
             preview.confirm_workspace_run(path)
         for case in preview.KEYMAP_CASES:
@@ -276,7 +329,7 @@ class MacPreview(unittest.TestCase):
                      good.replace("0 failed", "1 failed"), self.workspace_record(target="other"),
                      self.workspace_record([first, "failures:", second]), good.split("test result:")[0]):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                path.write_text(text)
+                path.write_text(text + self.config_record())
                 preview.confirm_workspace_run(path)
 
     def test_diagnostics_report_only_safe_location_kind_and_totals(self):

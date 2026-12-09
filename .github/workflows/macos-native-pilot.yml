@@ -54,7 +54,7 @@ jobs:
           printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
           cargo fetch --locked --target aarch64-apple-darwin
 
-      - name: Build release, exercise native PTY, run workspace tests and verify unpacked app
+      - name: Build release, exercise native PTY, run all workspace targets and verify unpacked app
         id: preview
         run: |
           set -euo pipefail
@@ -62,6 +62,13 @@ jobs:
           unset SSH_AUTH_SOCK SSH_AGENT_PID
           export HOME="$RUNNER_TEMP/purrminal-home" CARGO_NET_OFFLINE=true
           mkdir "$HOME"
+          # Check this pilot's acceptance rules before a costly native build.
+          # Suppress synthetic fixture receipts: they are not native Cargo results.
+          python3 tools/check-macos-preview-package.py \
+            MacPreview.test_unfiltered_workspace_requires_the_named_config_unit_cases_in_the_right_suite \
+            MacPreview.test_all_target_failures_block_packaging_and_early_failures_survive_later_successes \
+            > "$RUNNER_TEMP/purrminal-workspace-gate-fixtures.log" 2>&1
+          echo 'Workspace evidence parser and no-package-on-failure fixtures passed.'
           # Keep temporary Unix socket names short on Darwin.
           TMPDIR=$(mktemp -d /tmp/purrminal-mac.XXXXXX)
           export TMPDIR
@@ -81,7 +88,7 @@ jobs:
           python3 tools/macos-preview.py verify "$out/$name" --commit "$GITHUB_SHA" --arch arm64 --sha256 "$digest"
           echo "Native Apple Silicon preview verified; local ZIP SHA-256 $digest. No upload."
 
-      - name: Report safe failure locations and native keymap results (no upload)
+      - name: Report safe failure locations and native keymap/config results (no upload)
         if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
         run: |
           set -euo pipefail
