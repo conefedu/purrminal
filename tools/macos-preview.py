@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import posixpath
 import re
 import shutil
 import stat
@@ -177,6 +178,10 @@ NATIVE_SUITES = {
             KEYMAP_CASES),
     "config": (re.compile(r"Running unittests src/lib\.rs \([^()]*[/\\]purrminal_config-[0-9a-f]+\)"),
                ("tests::imports_tabby_yaml", "import::hotkey_tests::copy_import_omits_only_the_target_platform_default")),
+    "openssh": (re.compile(r"Running tests/openssh\.rs \([^()]*[/\\]openssh-[0-9a-f]+\)"),
+                ("connection_refused_and_async_api",)),
+    "live_sshd": (re.compile(r"Running tests/live_sshd\.rs \([^()]*[/\\]live_sshd-[0-9a-f]+\)"),
+                  ("refused_port_is_a_network_error",)),
 }
 SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
                      r"\d+ measured; (\d+) filtered out; finished in [\d.]+s")
@@ -255,8 +260,14 @@ def scan_cargo_log(lines, tracked=()):
         elif block and (panic := PANIC.fullmatch(line)) and panic[1] == block:
             # Rust normally emits a repo-relative location. Don't disclose an
             # arbitrary path (including a host path or dependency source tree).
-            if panic[2] in tracked:
-                pending = f"{block} at {panic[2]}:{panic[3]}:{panic[4]}"
+            loc = panic[2]
+            # A Rust #[path] include from a sibling crate may retain ../ in
+            # its location. Never resolve against the filesystem or print the
+            # raw path: only accept a known, repository-relative source file.
+            if loc.startswith("crates/") and re.fullmatch(r"[A-Za-z0-9_./-]+", loc):
+                loc = posixpath.normpath(loc)
+            if loc in tracked:
+                pending = f"{block} at {loc}:{panic[3]}:{panic[4]}"
         elif not suite and (error := re.match(r"^error(?:\[(E\d{4})\])?:", line)):
             problem("Cargo/compiler error" + (f" {error[1]}" if error[1] else ""))
         elif not suite and line.startswith(("ld: ", "clang: error:")):

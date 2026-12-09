@@ -66,6 +66,7 @@ jobs:
           # Suppress synthetic fixture receipts: they are not native Cargo results.
           python3 tools/check-macos-preview-package.py \
             MacPreview.test_unfiltered_workspace_requires_the_named_config_unit_cases_in_the_right_suite \
+            MacPreview.test_workspace_requires_both_refusal_cases_in_their_integration_targets \
             MacPreview.test_all_target_failures_block_packaging_and_early_failures_survive_later_successes \
             > "$RUNNER_TEMP/purrminal-workspace-gate-fixtures.log" 2>&1
           echo 'Workspace evidence parser and no-package-on-failure fixtures passed.'
@@ -88,7 +89,7 @@ jobs:
           python3 tools/macos-preview.py verify "$out/$name" --commit "$GITHUB_SHA" --arch arm64 --sha256 "$digest"
           echo "Native Apple Silicon preview verified; local ZIP SHA-256 $digest. No upload."
 
-      - name: Report safe failure locations and native keymap/config results (no upload)
+      - name: Report safe failure locations and native keymap, config and refusal results (no upload)
         if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
         run: |
           set -euo pipefail

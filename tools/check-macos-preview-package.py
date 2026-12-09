@@ -161,8 +161,9 @@ class MacPreview(unittest.TestCase):
                     self.assertEqual(operations, ["build", "pty"])
                     self.assertEqual(cmd[cmd.index("--workspace"):],
                                      ("--workspace", "--no-fail-fast", "--", "--color", "never"))
-                    kwargs["stdout"].write((workspace_transcript or
-                                            self.workspace_record() + self.config_record()).encode())
+                    kwargs["stdout"].write((workspace_transcript if workspace_transcript is not None
+                                            else self.workspace_record() + self.config_record()
+                                            + self.refusal_records()).encode())
                     if not workspace_ok:
                         raise subprocess.CalledProcessError(101, args)
                     operations.append("workspace")
@@ -271,6 +272,46 @@ class MacPreview(unittest.TestCase):
                 "running 2 tests\n" + "".join(f"test {case} ... ok\n" for case in cases) +
                 "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n")
 
+    @staticmethod
+    def integration_record(name, case):
+        return (f"     Running tests/{name}.rs (/tmp/private/target/release/deps/{name}-abc123)\n"
+                f"running 1 test\ntest {case} ... ok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n")
+
+    def refusal_records(self):
+        return (self.integration_record("openssh", "connection_refused_and_async_api")
+                + self.integration_record("live_sshd", "refused_port_is_a_network_error"))
+
+    def test_workspace_requires_both_refusal_cases_in_their_integration_targets(self):
+        path = self.root / "tests.log"
+        others = self.workspace_record() + self.config_record()
+        ssh_case = "connection_refused_and_async_api"
+        remote_case = "refused_port_is_a_network_error"
+        ssh = self.integration_record("openssh", ssh_case)
+        remote = self.integration_record("live_sshd", remote_case)
+        for bad in (ssh, remote, ssh + remote + remote,
+                    ssh.replace("tests/openssh.rs", "tests/other.rs") + remote,
+                    ssh + remote.replace("/live_sshd-abc123", "/other-abc123"),
+                    ssh.replace(ssh_case, remote_case) + remote.replace(remote_case, ssh_case),
+                    ssh.replace(" ... ok\n", " ... ignored\n") + remote,
+                    ssh + remote.replace("0 filtered out", "12 filtered out"),
+                    ssh + remote.replace(f"test {remote_case} ... ok\n", f"test {remote_case} ... ok\n" * 2)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                path.write_text(others + bad)
+                with redirect_stdout(io.StringIO()):
+                    preview.confirm_workspace_run(path)
+        path.write_text(remote + others + ssh)
+        with redirect_stdout(io.StringIO()) as report:
+            preview.confirm_workspace_run(path)
+        self.assertIn(f"native openssh test {ssh_case} ... ok", report.getvalue())
+        self.assertIn(f"native live_sshd test {remote_case} ... ok", report.getvalue())
+
+        # A zero Cargo exit still must not allow an archive with missing evidence.
+        out = self.root / "absent-live-sshd"
+        with self.assertRaisesRegex(ValueError, "native live_sshd"):
+            self.fake_build(out, workspace_transcript=others + ssh)
+        self.assertEqual(list(out.glob("*.zip*")), [])
+
     def test_unfiltered_workspace_requires_the_named_config_unit_cases_in_the_right_suite(self):
         path = self.root / "tests.log"
         app, config = self.workspace_record(), self.config_record()
@@ -284,9 +325,9 @@ class MacPreview(unittest.TestCase):
                     config[:config.index("test result:")],
                     config.replace("test import::hotkey_tests::copy_import_omits_only_the_target_platform_default ... ok\n", "")):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                path.write_text(app + bad)
+                path.write_text(self.refusal_records() + app + bad)
                 preview.confirm_workspace_run(path)
-        path.write_text(config + app)  # Cargo target order isn't a receipt.
+        path.write_text(config + self.refusal_records() + app)  # Cargo target order isn't a receipt.
         with redirect_stdout(io.StringIO()) as report:
             preview.confirm_workspace_run(path)
         self.assertIn(f"native config test {case} ... ok", report.getvalue())
@@ -300,7 +341,7 @@ class MacPreview(unittest.TestCase):
                   "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s\n")
         later = ("     Running tests/another.rs (/tmp/private/another-abc123)\nrunning 0 tests\n"
                  "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
-        transcript = self.workspace_record() + failed + later * 50 + self.config_record()
+        transcript = self.workspace_record() + failed + later * 50 + self.config_record() + self.refusal_records()
         for rc_ok in (False, True):
             out = self.root / f"run-{rc_ok}"
             # A nonzero exit unconditionally stops packaging. Even a synthetic success
@@ -317,7 +358,7 @@ class MacPreview(unittest.TestCase):
     def test_workspace_requires_named_native_app_cases_without_rerunning_them(self):
         path = self.root / "workspace.log"
         good = self.workspace_record()
-        path.write_text(good + self.config_record())
+        path.write_text(good + self.config_record() + self.refusal_records())
         with redirect_stdout(io.StringIO()) as log:
             preview.confirm_workspace_run(path)
         for case in preview.KEYMAP_CASES:
@@ -329,7 +370,7 @@ class MacPreview(unittest.TestCase):
                      good.replace("0 failed", "1 failed"), self.workspace_record(target="other"),
                      self.workspace_record([first, "failures:", second]), good.split("test result:")[0]):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                path.write_text(text + self.config_record())
+                path.write_text(self.refusal_records() + text + self.config_record())
                 preview.confirm_workspace_run(path)
 
     def test_diagnostics_report_only_safe_location_kind_and_totals(self):
@@ -352,6 +393,28 @@ class MacPreview(unittest.TestCase):
         self.assertIn("Cargo/compiler error E0599", result.stdout)
         for withheld in (secret, "/private/", "::warning::", "other_secret", "left:", "right:"):
             self.assertNotIn(withheld, result.stdout + result.stderr)
+
+    def test_remote_included_test_helper_diagnostic_is_safe_and_repo_relative(self):
+        case = "refused_port_is_a_network_error"
+        name = "crates/purrminal-ssh/tests/common/mod.rs"
+        for loc, expected in (
+                ("crates/purrminal-remote/tests/../../purrminal-ssh/tests/common/mod.rs", True),
+                ("/private/tree/" + name, False),
+                ("crates/../../" + name, False),
+                ("crates/purrminal-remote/tests/../../unknown/file.rs", False)):
+            with self.subTest(loc=loc):
+                rows = self.integration_record("live_sshd", case).replace(f"test {case} ... ok\n",
+                    f"test {case} ... FAILED\nfailures:\n---- {case} stdout ----\n"
+                    f"thread '{case}' panicked at {loc}:64:5:\n"
+                    "assertion `left == right` failed: DO-NOT-PRINT\n"
+                    "  left: DO-NOT-PRINT\n").replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
+                notes, runs, failed_targets = preview.scan_cargo_log(rows.splitlines(), {name})
+                self.assertEqual(failed_targets, 1)
+                self.assertEqual(runs["live_sshd"][0]["rows"][case], ["FAILED"])
+                self.assertEqual(f"{case} at {name}:64:5: assert_eq!" in notes, expected)
+                text = "\n".join(notes)
+                for withheld in ("../", "/private/", "unknown/file.rs", "DO-NOT-PRINT"):
+                    self.assertNotIn(withheld, text)
 
     @unittest.skipIf(sys.platform == "darwin", "non-Mac guard")
     def test_non_macos_build_cli_is_refused_without_creating_output(self):
