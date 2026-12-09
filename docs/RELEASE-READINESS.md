@@ -76,6 +76,8 @@ EXE 摘要与 PE32+ / AMD64 标识、该提交的说明书和已知许可文本�
 用 `python3 tools/check-windows-preview-cli-smoke.py` 检查启动门槛（需 PowerShell 7.2+ 和 rustc）。
 Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE 通过。
 
+[首次完整 Windows 工作区回归](https://github.com/conefedu/purrminal/actions/runs/48382550020)在 `75c74a9` 上通过了 ConPTY、暂存 EXE、ZIP 和合成 SSH-agent 管道检查，但工作区未通过。扣除 33 个仅限 Unix 的提前返回后，实测 722 项通过、5 项失败、21 项忽略。失败涉及回环连接拒绝、Telnet 关闭和保存的分屏布局；见 [Windows 验收记录](windows-preview.md#first-unfiltered-windows-run--首次完整-windows-工作区回归)。没有上传产物，不是可发布版本。
+
 ### macOS Apple Silicon：原生构建、PTY 和本地预览包已通过
 
 [首次原生运行](https://github.com/conefedu/purrminal/actions/runs/48233914431)在 [33282e4](https://github.com/conefedu/purrminal/commit/33282e443e756066588735dbdbcdd41ce6ce87f0) 构建了只链接系统库的 ARM64 release 可执行文件，三个子进程 PTY 测试通过。工作区命令随后在应用测试目标遇到快捷键回归（398 通过、1 失败、10 忽略），未进入本地签名、解包 CLI 或 ZIP 阶段。[macOS 预览说明](macos-preview.md#首次原生结果)列出具体用例。Intel、原生窗口、IME 和正式签名／公证仍未验收。

@@ -99,6 +99,20 @@ ZIP SHA-256: `fa823903868325ccbb2b233d649b0d031191569e7512f02216468a2b3bab5d4f`.
 No artifact was uploaded. 这次验证的是上述提交的原生 Windows 后台终端和暂存 EXE 启动；
 没有打开应用窗口，不能替代图形界面、中文输入法、干净系统安装或正式签名验收。
 
+### First unfiltered Windows run / 首次完整 Windows 工作区回归
+
+[Windows x64 run 48382550020](https://github.com/conefedu/purrminal/actions/runs/48382550020) tested [75c74a9](https://github.com/conefedu/purrminal/commit/75c74a9228996d074bb331cb2edd6e9d90bcd170). The release build, child-observed ConPTY I/O and geometry, staged EXE CLI, local ZIP verification and separate synthetic SSH-agent pipe passed. No artifacts were uploaded.
+
+The complete workspace **failed** (Cargo exit 101). Of 755 reported passes, 33 were known Unix-only fixture early returns: **722 exercised passes, 5 failures, 21 ignored**. The receipt checker reported no missing target or unexpected skip. The five failures were:
+
+| Area | Where the Windows test stopped |
+|---|---|
+| SSH / connection flow (two tests) | Both `refused_port_is_a_network_error` and `connection_refused_and_async_api` reached the [shared raw connection-refusal assertion](https://github.com/conefedu/purrminal/blob/75c74a9228996d074bb331cb2edd6e9d90bcd170/crates/purrminal-ssh/tests/common/mod.rs#L77). |
+| Telnet shutdown (two tests) | [Explicit close](https://github.com/conefedu/purrminal/blob/75c74a9228996d074bb331cb2edd6e9d90bcd170/crates/purrminal-telnet/src/lib.rs#L594) failed the final connection-closed check. [Dropping the last public handle](https://github.com/conefedu/purrminal/blob/75c74a9228996d074bb331cb2edd6e9d90bcd170/crates/purrminal-telnet/tests/server.rs#L229) failed while waiting for the idle reader to return EOF. |
+| Saved split layouts (one test) | The [changed/deleted profile case](https://github.com/conefedu/purrminal/blob/75c74a9228996d074bb331cb2edd6e9d90bcd170/src/workspace_named_layout.rs#L576) stopped while preparing its local profile witness, before it could check profile substitution. |
+
+These locations identify failing checks, not a diagnosis. The passing package tests do not establish a passing workspace, desktop/IME behavior, an installation lifecycle, or release readiness.
+
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
