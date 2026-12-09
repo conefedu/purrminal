@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   native:
-    if: github.repository == 'conefedu/purrminal' && github.event.repository.visibility == 'public'
+    if: github.repository == 'conefedu/purrminal' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/dot/named-split-readiness' && !github.event.deleted
     runs-on: windows-2025
     timeout-minutes: 120
     defaults:
@@ -23,6 +23,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_TERM_COLOR: never
+      CARGO_NET_OFFLINE: 'true'
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Check out the exact public source without credentials
         id: source
@@ -37,6 +39,23 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not fetch this public commit.' }
           git checkout --quiet --detach FETCH_HEAD
           if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checkout mismatch.' }
+
+      - name: Check receipt fixtures and fetch only locked public dependencies
+        id: locked
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B tools/check-windows-workspace-pilot.py
+          if ($LASTEXITCODE) { throw 'Windows workspace parser fixtures failed.' }
+          $fxc = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe'
+          $signature = Get-AuthenticodeSignature -LiteralPath $fxc
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
+            throw 'Expected the Microsoft-signed x64 SDK compiler.'
+          }
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Locked dependency fetch failed.' }
 
       - name: Run native MSVC, ConPTY I/O and geometry, staged release CLI, and ZIP gates
         id: preview
@@ -122,3 +141,15 @@ jobs:
             throw 'Expected exactly one passing, non-ignored Windows agent transport test.'
           }
           Write-Host 'Confirmed synthetic Windows SSH-agent pipe: one test passed; no real agent or keys used.'
+
+      - name: Run and account for the entire locked Windows workspace, independent of the preview
+        if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'purrminal-preview/target'
+          python -B tools/windows-workspace-pilot.py
+          if ($LASTEXITCODE) { throw 'Unfiltered Windows workspace did not pass.' }
+
+      - name: Confirm all independent Windows gates passed on this SHA
+        run: |
+          Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI and local ZIP verification. No upload or release."

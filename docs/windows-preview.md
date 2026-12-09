@@ -24,6 +24,22 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
 原生构建与 ConPTY 测试，再本地核验 ZIP；不缓存、不上传、不发布。
 结果只适用于对应源码 SHA；工作流启动不等于测试通过。
 
+### Full Windows workspace gate
+
+The same single, 120-minute job uses GitHub's [standard Windows x64 runner for public repositories](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories).
+It fetches locked dependencies once, then runs the original ConPTY, staged EXE, local ZIP and
+synthetic agent checks offline. A separate `cargo test --workspace --locked --offline --no-fail-fast`
+step uses that target directory and the same native MSVC host. A green preview step alone is **not**
+a green workspace. Each gate must succeed on the same event SHA; no archive or raw test log is uploaded.
+
+[The receipt checker](../tools/windows-workspace-pilot.py) compares every unit, integration and
+doctest target against Cargo metadata. It checks unfiltered libtest totals, named Windows-only cases
+and both ConPTY child receipts. Unix-only OpenSSH and socat fixtures that return early must emit their
+known marker under the right test. They are reported separately from exercised passes and ignored
+tests. An unexpected skip, a missing target/receipt or a failure blocks acceptance. This does not
+establish Windows live OpenSSH/SFTP, serial hardware, interactive desktop, IME or clean installation.
+The four historical runs below predate this full-workspace gate.
+
 The [first pilot](https://github.com/conefedu/purrminal/actions/runs/48192957481) checked
 [`1b15480`](https://github.com/conefedu/purrminal/commit/1b154802609f51e831c8057ff110665d44c8932a),
 not every subsequent development commit. This and the follow-up below predate
