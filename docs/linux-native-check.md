@@ -322,3 +322,16 @@ the suites overlap. These numbers do not cover GUI interactions or another OS.
 On the exact Linux x86-64 source [ecfc7f3](https://github.com/conefedu/purrminal/commit/ecfc7f358658b0f0051ecf3fbf63f2a394d34bb1), the full workspace found an extra regression: saving a configuration with opaque fields serialized the pane-resize step differently from a direct save (`0.10000000149011612` versus `0.1`). The run recorded 683 passed, 13 failed and 11 ignored.
 
 The rerun on [3897957](https://github.com/conefedu/purrminal/commit/38979571e8512fd737a83e58bdabc12527934027) passed both the original guard and a new default/custom-step regression. The full workspace finished with **685 passed, 12 failed and 11 ignored**. All 12 failures are the same OpenSSH PTY and agent fixture restrictions described above. The separate no-default-features app suite passed **377** with seven ignored (overlapping coverage). Neither run is a GUI or release acceptance.
+
+### Integrated R9 candidate
+
+The full stock Linux workspace ran on a fresh archive of
+[eea7755](https://github.com/conefedu/purrminal/commit/eea7755d67d71014c61bdab204cea3ff1c0addf1)
+with the same display-free, isolated settings and SSH/serial prerequisites.
+**694 passed, 12 failed, 12 ignored**; the twelve failed test names match R8.
+The new headless cursor-query test passed: a real Unix PTY child received two
+parser-generated cursor-position replies before it printed its completion
+marker. This is evidence for the test driver's reply handling, not Windows
+or GUI acceptance. The separate no-default-features app run passed **379**
+with seven ignored (overlapping coverage). Neither count includes filtered
+child-test receipts.
