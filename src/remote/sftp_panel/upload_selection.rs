@@ -129,17 +129,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn byte_name_paths(root: &std::path::Path) -> [PathBuf; 3] {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        [
+            root.join("wire-�"),
+            root.join(OsStr::from_bytes(b"wire-\xff")),
+            root.join(OsStr::from_bytes(b"wire-\xfe")),
+        ]
+    }
+
+    #[cfg(unix)]
     #[test]
     fn upload_selection_rejects_lossy_file_and_directory_collisions_before_queueing() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-        let temp = tempfile::tempdir().unwrap();
-        let literal = temp.path().join("wire-�");
-        let bad_file = temp.path().join(OsStr::from_bytes(b"wire-\xff"));
-        let bad_dir = temp.path().join(OsStr::from_bytes(b"wire-\xfe"));
-        fs::write(&literal, b"keep").unwrap();
-        fs::write(&bad_file, b"file").unwrap();
-        fs::create_dir(&bad_dir).unwrap();
-
+        // The planner only inspects path components. Unix OsStr can represent
+        // these paths even on a volume that cannot create the corresponding names.
+        let [literal, bad_file, bad_dir] = byte_name_paths(std::path::Path::new("selection"));
         // Both unrepresentable roots used to target the legitimate "/dst/wire-�".
         for bad in [&bad_file, &bad_dir] {
             assert_eq!(plan("/dst", &[literal.clone(), bad.clone()]), Err(SelectionError::NonUnicodeName(2)));
@@ -147,10 +151,35 @@ mod tests {
         }
         // An unrepresentable *parent* isn't sent to the peer: the exact local path
         // must remain usable for a child whose own name is representable.
-        let child = bad_dir.join("子.txt");
-        fs::write(&child, b"child").unwrap();
-        let paths = [child, literal];
+        let paths = [bad_dir.join("子.txt"), literal];
         assert_eq!(plan("/dst", &paths).unwrap(), vec![(&paths[0], "/dst/子.txt".into()), (&paths[1], "/dst/wire-�".into())]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upload_selection_handles_real_linux_byte_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let [literal, bad_file, bad_dir] = byte_name_paths(temp.path());
+        fs::write(&literal, b"keep").unwrap();
+        fs::write(&bad_file, b"file").unwrap();
+        fs::create_dir(&bad_dir).unwrap();
+        fs::write(bad_dir.join("子.txt"), b"child").unwrap();
+
+        // Plan paths returned by the filesystem, without assuming readdir order.
+        let read_paths = |dir: &std::path::Path| {
+            fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>()
+        };
+        let roots = read_paths(temp.path());
+        assert_eq!(roots.len(), 3);
+        assert!([&literal, &bad_file, &bad_dir].iter().all(|p| roots.contains(p)));
+        let first_bad = roots.iter().position(|p| p.file_name().unwrap().to_str().is_none()).unwrap();
+        assert_eq!(plan("/dst", &roots), Err(SelectionError::NonUnicodeName(first_bad + 1)));
+
+        let children = read_paths(&bad_dir);
+        let uploads = plan("/dst", &children).unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].1, "/dst/子.txt");
+        assert_eq!(fs::read(uploads[0].0).unwrap(), b"child");
     }
 
     #[cfg(windows)]
