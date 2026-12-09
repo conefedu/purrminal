@@ -16,6 +16,25 @@ fn destination(tab: u64, pane: Option<usize>, title: DestinationTitle) -> Destin
 }
 
 #[test]
+fn sessions_search_deletes_a_whole_character_before_restoring_the_target() {
+    let tab = destination(7, None, DestinationTitle::Literal("东区".into()));
+    let target = tab.target;
+    for forward in [false, true] {
+        let mut deck = Deck::new(11, Locale::SimplifiedChinese);
+        deck.set_scope(Scope::Sessions, vec![tab.clone()]);
+        deck.search.insert("东区👩🏽‍💻");
+        deck.reset();
+        assert!(deck.destination_rows().is_empty());
+        if forward { deck.search.move_to("left", false); }
+        assert!(deck.search.delete(forward));
+        deck.reset(); // Same commit-and-refresh path as the Sessions keyboard handler.
+        assert_eq!(deck.search.text(), "东区");
+        assert_eq!(deck.preview_target(), Some(target));
+        assert_eq!(deck.choice(), Some(Choice::Jump(target)));
+    }
+}
+
+#[test]
 fn committed_query_and_scope_snapshot_are_independent_of_navigation_and_preedit() {
     let named = |tab, name: &str| destination(tab, None, DestinationTitle::Literal(name.into()));
     let rows = vec![named(1, "east"), named(2, "west"), named(3, "east")];

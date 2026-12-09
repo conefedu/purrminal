@@ -59,17 +59,26 @@ impl Entry {
         if !extend { self.anchor = self.caret; }
     }
 
-    /// Report a deletion only if it removes text.
+    /// Keyboard deletion uses the same visible character boundaries as arrow movement.
     pub fn delete(&mut self, forward: bool) -> bool {
+        if self.composition.active() { return false; }
         let mut range = self.selection();
         if range.is_empty() {
-            if forward {
-                range.end += self.text[range.end..].chars().next().map_or(0, char::len_utf8);
-            } else {
-                range.start = self.text[..range.start].char_indices().next_back().map_or(0, |(i, _)| i);
+            if (forward && self.caret == self.text.len()) || (!forward && self.caret == 0) {
+                return false;
             }
+            // Use the complete string, not a prefix/suffix: a platform edit
+            // can leave the caret between scalars of a newly formed grapheme.
+            let mut clusters = self.text.grapheme_indices(true);
+            let adjacent = if forward {
+                clusters.find(|(i, g)| i + g.len() > self.caret)
+            } else {
+                clusters.rfind(|(i, _)| *i < self.caret)
+            };
+            let Some((start, grapheme)) = adjacent else { return false };
+            range = start..start + grapheme.len();
         }
-        !range.is_empty() && self.replace(range, "")
+        self.replace(range, "")
     }
 
     pub fn insert(&mut self, text: &str) -> bool { self.replace(self.selection(), text) }
@@ -179,6 +188,70 @@ mod tests {
     }
 
     #[test]
+    fn search_deletes_one_visible_character_in_either_direction() {
+        for cluster in ["e\u{301}", "🇨🇳", "👩🏽‍💻", "1\u{fe0f}\u{20e3}", "한", "中"] {
+            for forward in [false, true] {
+                let mut e = Entry::new(format!("A{cluster}中"));
+                e.move_to(if forward { "home" } else { "end" }, false);
+                e.move_to(if forward { "right" } else { "left" }, false);
+                assert!(e.delete(forward));
+                assert_eq!(e.text(), "A中", "{cluster:?}, forward={forward}");
+                assert_eq!(e.selection(), 1..1);
+                assert_eq!(e.selected_utf16(), (1..1, false));
+            }
+            let mut only = Entry::new(cluster.into());
+            assert!(only.delete(false));
+            assert!(!only.delete(false));
+            assert_eq!(only.text(), "");
+            only.insert(cluster);
+            only.move_to("home", false);
+            assert!(only.delete(true));
+            assert!(!only.delete(true));
+            assert_eq!(only.text(), "");
+        }
+    }
+
+    #[test]
+    fn deletion_respects_a_platform_caret_inside_a_visible_character() {
+        for forward in [false, true] {
+            let mut e = Entry::new("🇨🇳!".into());
+            // Insert a regional indicator: the collapsed UTF-16 caret is now
+            // between the two indicators of the *new* first flag.
+            e.commit(Some(0..0), "🇦");
+            assert_eq!(e.selected_utf16(), (2..2, false));
+            assert!(e.delete(forward));
+            assert_eq!(e.text(), "🇳!");
+            assert_eq!(e.selection(), 0..0);
+        }
+
+        // Native replacement requests still use their explicit UTF-16 ranges,
+        // not the larger cluster used for an unselected keyboard deletion.
+        let mut e = Entry::new("e\u{301}!".into());
+        e.commit(Some(1..2), "");
+        assert_eq!(e.text(), "e!");
+        assert_eq!(e.selected_utf16(), (1..1, false));
+    }
+
+    #[test]
+    fn deletion_preserves_preedit_and_replaces_an_explicit_selection_exactly() {
+        for forward in [false, true] {
+            let mut e = Entry::new("a🇨🇳中b".into());
+            e.move_to("left", false);
+            e.move_to("left", true);
+            e.move_to("left", true);
+            assert_eq!(e.copyable_selection(), Some("🇨🇳中"));
+            e.composition.mark("拼", None);
+            assert!(!e.delete(forward));
+            assert_eq!(e.presented(), "a拼b");
+            assert_eq!(e.text(), "a🇨🇳中b");
+            e.composition.clear();
+            assert!(e.delete(forward));
+            assert_eq!(e.text(), "ab");
+            assert_eq!(e.selection(), 1..1);
+        }
+    }
+
+    #[test]
     fn clipboard_selection_is_committed_nonempty_and_unicode_exact() {
         let mut e = Entry::new("A中🙂B".into());
         assert_eq!(e.copyable_selection(), None);
@@ -218,12 +291,13 @@ mod tests {
         e.move_to("left", false);
         assert_eq!(e.selected_utf16(), (0..0, false));
 
-        // Scalar Backspace and native replacement offsets remain unchanged.
+        // Keyboard deletion removes the same flag that navigation crossed.
         e.move_to("right", false);
         assert!(e.delete(false));
-        assert_eq!(e.text(), "🇦🇳!");
+        assert_eq!(e.text(), "🇳!");
+        // Native replacement still addresses the remaining scalar in UTF-16.
         e.commit(Some(0..2), "👩");
-        assert_eq!(e.text(), "👩🇳!");
+        assert_eq!(e.text(), "👩!");
     }
 
     #[test]
