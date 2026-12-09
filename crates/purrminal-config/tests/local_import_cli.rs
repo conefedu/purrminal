@@ -5,6 +5,98 @@ fn env<const N: usize>(items: [(&str, &str); N]) -> BTreeMap<String, String> {
     items.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
 }
 
+// Inspect the config actually written by the CLI; never start an imported program.
+fn convert_selection(yaml: &str) -> (Config, Option<String>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("in.yaml"), yaml).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(dir.path()).args(["in.yaml", "out.toml"]).output().unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("FIXTURE_COMMAND"));
+    let cfg = Config::from_toml_str(&fs::read_to_string(dir.path().join("out.toml")).unwrap()).unwrap();
+    let report = purrminal_config::import::import_tabby_yaml(yaml).unwrap();
+    assert_eq!(cfg, report.config);
+    (cfg, report.fallback_added, stderr)
+}
+
+#[test]
+fn default_selection_missing_or_skipped_never_promotes_a_saved_command() {
+    for (selection, unresolved) in [
+        ("terminal: {profile: plugin}", true),
+        ("terminal: {profile: missing}", true),
+        ("terminal: {profile: null}", false),
+        ("", false),
+    ] {
+        let yaml = format!("{selection}\n\
+            profileDefaults: {{local: {{options: {{args: [inherited], env: {{SYNTHETIC: setting}}}}}}}}\n\
+            hotkeys: {{profile: {{'local:default-3': [F17]}}}}\n\
+            profiles: [{{id: plugin, type: unsupported}}, {{id: 'local:default-2', type: unsupported}}, \
+                       {{id: 'local:default', name: Custom, type: local, options: {{command: FIXTURE_COMMAND}}}}]");
+        let (cfg, added, diagnostics) = convert_selection(&yaml);
+        assert_eq!(cfg.default_profile.as_deref(), Some("local:default-4"), "{selection}");
+        assert_eq!(added, cfg.default_profile);
+        assert_eq!(cfg.default_profile().kind, ProfileKind::Local(LocalOptions::default()));
+        assert!(cfg.profile("local:default-2").is_none());
+        assert!(cfg.profile("local:default-3").is_none());
+        assert!(cfg.hotkeys.contains_key("profile.local:default-3"));
+        let saved = cfg.profile("local:default").unwrap();
+        assert_eq!(saved.name, "Custom");
+        assert_eq!(saved.kind, ProfileKind::Local(LocalOptions {
+            command: "FIXTURE_COMMAND".into(), args: vec!["inherited".into()],
+            env: env([("SYNTHETIC", "setting")]), ..LocalOptions::default()
+        }));
+        assert_eq!(diagnostics.contains("using \"local:default-4\""), unresolved);
+    }
+}
+
+#[test]
+fn default_selection_never_reuses_a_skipped_stock_id_or_implicitly_chooses_a_remote() {
+    for ty in ["unsupported", "split-layout", "ssh"] {
+        for selected in [None, Some("local:default"), Some("other")] {
+            let selection = selected.map(|id| format!("terminal: {{profile: '{id}'}}")).unwrap_or_default();
+            let yaml = format!("{selection}\nprofiles: [{{id: 'local:default', type: {ty}, options: {{host: test.invalid}}}}, {{id: other, type: local}}]");
+            let (cfg, added, _) = convert_selection(&yaml);
+            assert_eq!(added.as_deref(), Some("local:default-2"));
+            let expected = match (selected, ty) {
+                (Some("other"), _) => "other",
+                (Some("local:default"), "ssh") => "local:default",
+                _ => "local:default-2",
+            };
+            assert_eq!(cfg.default_profile().id, expected, "{ty} / {selection}");
+            assert_eq!(cfg.profile("local:default").is_some(), ty == "ssh");
+            assert_eq!(cfg.profile("local:default-2").unwrap().kind, ProfileKind::Local(LocalOptions::default()));
+        }
+    }
+}
+
+#[test]
+fn default_selection_preserves_explicit_local_profile_and_plain_builtin_reference() {
+    for selected in ["local:default", "other"] {
+        let yaml = format!("terminal: {{profile: '{selected}'}}\nprofiles: [{{id: 'local:default', type: local, options: {{command: FIXTURE_COMMAND}}}}, {{id: other, type: local}}]");
+        let (cfg, added, diagnostics) = convert_selection(&yaml);
+        assert_eq!(cfg.default_profile().id, selected);
+        assert!(added.is_none());
+        assert!(!diagnostics.contains("warning:"), "{diagnostics}");
+    }
+    let (cfg, added, diagnostics) = convert_selection("terminal: {profile: 'local:default'}\n");
+    assert_eq!(added.as_deref(), Some("local:default"));
+    assert_eq!(cfg.default_profile.as_deref(), Some("local:default"));
+    assert_eq!(cfg.default_profile().kind, ProfileKind::Local(LocalOptions::default()));
+    assert!(!diagnostics.contains("warning:"), "{diagnostics}");
+}
+
+#[test]
+fn default_selection_does_not_coerce_an_invalid_selector_to_a_saved_id() {
+    for field in ["false", "7", "''", "{}", "[bad]"] {
+        let yaml = format!("terminal: {{profile: {field}}}\nprofiles: [{{id: 'false', type: local}}, {{id: '7', type: local}}, {{id: '', type: local}}]");
+        let (cfg, added, diagnostics) = convert_selection(&yaml);
+        assert_eq!(cfg.default_profile.as_deref(), Some("local:default"));
+        assert_eq!(added, cfg.default_profile);
+        assert!(diagnostics.contains("terminal.profile"), "{diagnostics}");
+    }
+}
+
 #[test]
 fn local_profiles_resolve_real_tabby_defaults_without_touching_the_fallback_shell() {
     let temp = tempfile::tempdir().unwrap();

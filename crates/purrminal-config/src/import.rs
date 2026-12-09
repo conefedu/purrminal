@@ -426,7 +426,7 @@ struct Importer {
     warnings: Vec<String>,
     serial_reviews: BTreeMap<String, SerialImportReview>,
     split_layout_reviews: Vec<SplitLayoutReview>,
-    split_used_shell_id: bool,
+    source_owns_shell_id: bool,
     skipped: Vec<String>,
 }
 
@@ -448,47 +448,46 @@ impl Importer {
         self.hotkeys(root, &mut cfg, Platform::current());
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);
-        let source_default = s(root, "terminal.profile");
-        self.profiles(root, &mut cfg, &mut reserved, source_default.as_deref())?;
+        let selector = get(root, "terminal.profile");
+        let source_default = selector.and_then(Value::as_str).filter(|id| !id.trim().is_empty());
+        self.profiles(root, &mut cfg, &mut reserved, source_default)?;
 
-        let skipped_default_row = self.split_layout_reviews.iter()
-            .find(|layout| layout.was_default)
-            .map(|layout| layout.source_row);
-        let default_is_split = skipped_default_row.is_some();
-        let had_source_default = source_default.is_some();
-        if let Some(p) = source_default {
-            cfg.default_profile = Some(p);
-        }
-        let mut fallback_id = "local:default".to_owned();
-        let mut fallback_added = None;
-        match cfg.profile(&fallback_id) {
-            Some(profile) if !default_is_split && matches!(profile.kind, ProfileKind::Local(_)) => {}
-            other => {
-                let mut builtin = Profile::default_local();
-                // Don't promote saved command options to default just because
-                // the saved profile uses the stock shell's ID, or reuse the
-                // ID of a skipped layout for a different kind of profile.
-                if other.is_some() || self.split_used_shell_id {
-                    builtin.id = allocate_import_id(&mut reserved, builtin.id);
+        // Resolve only a source selection against imported rows, before adding
+        // any generated ID. An absent or unresolved selector must never launch
+        // an unrelated saved program/connection just because it uses the stock ID.
+        let mut selected = source_default.filter(|id| cfg.profile(id).is_some()).map(str::to_owned);
+        let saved_local = cfg.profile("local:default")
+            .is_some_and(|p| matches!(p.kind, ProfileKind::Local(_)));
+        let fallback_added = if selected.is_some() && saved_local {
+            None
+        } else {
+            let mut shell = Profile::default_local();
+            if self.source_owns_shell_id {
+                // Preserve even a skipped row's identity (including shortcuts)
+                // rather than attaching the generated shell to that source ID.
+                shell.id = allocate_import_id(&mut reserved, shell.id);
+            }
+            if selected.is_none() {
+                let fallback_id = &shell.id;
+                if let Some(row) = self.split_layout_reviews.iter()
+                    .find(|layout| layout.was_default).map(|layout| layout.source_row)
+                {
+                    self.warn(format!("default named split layout at profile row {row} was not imported; using the local shell profile {fallback_id:?}"));
+                } else if let Some(id) = source_default {
+                    // local:default with no source row is the stock shell itself.
+                    if id != fallback_id {
+                        self.warn(format!("default profile {id:?} was not imported; using {fallback_id:?}"));
+                    }
+                } else if selector.is_some() {
+                    self.warn(format!("terminal.profile must be a non-empty text profile ID; using {fallback_id:?}"));
                 }
-                fallback_id = builtin.id.clone();
-                fallback_added = Some(fallback_id.clone());
-                cfg.profiles.insert(0, builtin);
+                selected = Some(shell.id.clone());
             }
-        }
-        if let Some(row) = skipped_default_row {
-            self.warn(format!(
-                "default named split layout at profile row {row} was not imported; using the local shell profile {fallback_id:?}"
-            ));
-            cfg.default_profile = Some(fallback_id);
-        } else if !had_source_default && self.split_used_shell_id {
-            cfg.default_profile = Some(fallback_id);
-        } else if let Some(d) = &cfg.default_profile {
-            if matches!(cfg.resolve_profile(d), Ok(None)) {
-                self.warn(format!("default profile {d:?} was not imported; using {fallback_id:?}"));
-                cfg.default_profile = Some(fallback_id);
-            }
-        }
+            let added = shell.id.clone();
+            cfg.profiles.insert(0, shell);
+            Some(added)
+        };
+        cfg.default_profile = selected;
         Ok(ImportReport {
             config: cfg,
             warnings: self.warnings,
@@ -837,6 +836,8 @@ impl Importer {
         let mut inherited_jumps = Vec::new();
         for (i, p) in seq.iter().enumerate() {
             let ty = s(p, "type").unwrap_or_default();
+            let id = s(p, "id");
+            self.source_owns_shell_id |= id.as_deref() == Some("local:default");
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
             let mut serial_review = None;
             let kind = match ty.as_str() {
@@ -888,8 +889,6 @@ impl Importer {
                 "split-layout" => {
                     let reason = split_layout::assess(p.get("options").unwrap_or(&Value::Null));
                     let source_row = i + 1;
-                    let id = s(p, "id");
-                    self.split_used_shell_id |= id.as_deref() == Some("local:default");
                     let was_default = id.as_deref().is_some_and(|id| Some(id) == source_default);
                     self.warn(format!("named split layout at profile row {source_row}: {}; skipped", split_layout_skip_reason(reason)));
                     self.skipped.push(name);
@@ -905,8 +904,7 @@ impl Importer {
                     continue;
                 }
             };
-            let id = s(p, "id")
-                .unwrap_or_else(|| allocate_import_id(reserved, format!("{ty}:imported:{i}")));
+            let id = id.unwrap_or_else(|| allocate_import_id(reserved, format!("{ty}:imported:{i}")));
             if let Some(review) = serial_review {
                 self.serial_reviews.insert(id.clone(), review);
             }
