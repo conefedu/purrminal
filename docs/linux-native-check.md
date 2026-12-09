@@ -294,3 +294,25 @@ Without changing the expected classifications, both cases then passed
 **24/24** in a four-worker repeat (12 per target). This is a targeted retest,
 not a successful rerun of the entire workspace after the fixture change.
 Native GUI, Windows and macOS acceptance are still separate.
+
+The next full stock-workspace run used an unmodified Git archive of
+[6752ae3](https://github.com/conefedu/purrminal/commit/6752ae3d8b7372e7c95394417f5097f7e2cef9f7)
+and included the fixed refusal fixture. It finished with **651 passed,
+12 failed, nine ignored**. Both refusal tests passed in the same full run.
+The twelve failures were the same four remote OpenSSH session cases plus
+six SSH PTY and two SSH-agent cases; the non-PTY SSH command and both
+staged SFTP file-preservation checks passed. The result is **not** a green
+workspace run. Totals exclude nested filtered libtest receipts. Earlier
+scoped X11 runs recorded in the [release ledger](RELEASE-READINESS.md) are
+independent of these display-free checks.
+
+### Integrated R7 candidate
+
+On an unmodified archive of
+[6a3e3b1](https://github.com/conefedu/purrminal/commit/6a3e3b1fb2a376c212c8144794239465da3ec076),
+the full stock Linux workspace completed with **667 passed, 12 failed, ten
+ignored**. All 12 failures were the same restricted SSH/SSH-agent fixtures
+above, not additional failures. The default application subset contributed
+404 passes (401 unit and three process tests). A separate
+`--no-default-features -p purrminal` run passed **369** (six ignored);
+the suites overlap. These numbers do not cover GUI interactions or another OS.
