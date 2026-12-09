@@ -309,7 +309,16 @@ fn imports_tabby_yaml() {
     );
 
     // Hotkeys: only overrides kept; sequences and per-profile maps preserved.
-    assert!(!c.hotkeys.contains_key("copy"), "same as default");
+    let platform = purrminal_keymap::Platform::current();
+    assert_eq!(
+        c.hotkeys.contains_key("copy"),
+        platform == purrminal_keymap::Platform::MacOS,
+        "Ctrl-Shift-C overrides the macOS copy default, not the Linux or Windows default"
+    );
+    assert_eq!(
+        c.keymap(platform).get("copy"),
+        &[purrminal_keymap::KeySequence::parse("Ctrl-Shift-C").unwrap()]
+    );
     assert_eq!(
         c.hotkeys["paste"],
         vec![Hotkey::Single("Ctrl-Alt-V".into())]

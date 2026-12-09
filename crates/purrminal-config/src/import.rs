@@ -6,6 +6,7 @@
 //! Tabby keeps passwords in the OS keychain or its encrypted vault, and an
 //! inline `options.password` is dropped with a warning.
 use crate::*;
+use purrminal_keymap::Platform;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +36,39 @@ fn split_layout_skip_reason(reason: SplitLayoutReason) -> &'static str {
         SplitLayoutReason::ValidLocalLayout => "ordinary profile conversion does not import named local layouts",
         SplitLayoutReason::ReviewLimit => "exceeds the offline inspection limit",
         SplitLayoutReason::LiveState => "contains session recovery state",
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    use purrminal_keymap::KeySequence;
+
+    #[test]
+    fn copy_import_omits_only_the_target_platform_default() {
+        for (platform, default, other) in [
+            (Platform::Linux, "Ctrl-Shift-C", "⌘-C"),
+            (Platform::Windows, "Ctrl-Shift-C", "⌘-C"),
+            (Platform::MacOS, "⌘-C", "Ctrl-Shift-C"),
+        ] {
+            for chord in [default, other] {
+                let yaml = format!("hotkeys: {{copy: ['{chord}']}}");
+                let root: Value = serde_yaml::from_str(&yaml).unwrap();
+                let mut cfg = Config::default();
+                Importer::default().hotkeys(&root, &mut cfg, platform);
+
+                assert_eq!(
+                    cfg.hotkeys.contains_key("copy"),
+                    chord != default,
+                    "{platform:?}: {chord}"
+                );
+                assert_eq!(
+                    cfg.keymap(platform).get("copy"),
+                    &[KeySequence::parse(chord).unwrap()],
+                    "{platform:?}: {chord}"
+                );
+            }
+        }
     }
 }
 
@@ -411,7 +445,7 @@ impl Importer {
         }
         self.appearance(root, &mut cfg);
         self.terminal(root, &mut cfg);
-        self.hotkeys(root, &mut cfg);
+        self.hotkeys(root, &mut cfg, Platform::current());
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);
         let source_default = s(root, "terminal.profile");
@@ -637,10 +671,11 @@ impl Importer {
         }
     }
 
-    fn hotkeys(&mut self, root: &Value, cfg: &mut Config) {
+    fn hotkeys(&mut self, root: &Value, cfg: &mut Config, platform: Platform) {
         let Some(map) = get(root, "hotkeys").and_then(Value::as_mapping) else {
             return;
         };
+        let default = purrminal_keymap::default_keymap(platform);
         for (k, v) in map {
             let Some(action) = k.as_str() else { continue };
             let Some(items) = v.as_sequence() else {
@@ -660,7 +695,6 @@ impl Importer {
                 continue;
             };
             let hk = parse_items(items);
-            let default = purrminal_keymap::default_keymap(purrminal_keymap::Platform::current());
             let parsed: Vec<_> = hk
                 .iter()
                 .filter_map(|h| purrminal_keymap::KeySequence::from_strokes(h.strokes()).ok())
