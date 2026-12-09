@@ -1,4 +1,4 @@
-# Linux hosted SSH and X11 pilot
+# Linux hosted workspace, SSH and X11 pilot
 
 The [workflow](../.github/workflows/linux-native-pilot.yml) runs only after
 a change to **that workflow file** is pushed to `dot/named-split-readiness`
@@ -8,6 +8,15 @@ not trigger it. It uses a standard Ubuntu 24.04 x64 VM, which GitHub
 It checks out the event commit anonymously, grants no token permissions,
 and does not upload artifacts, persist build caches or publish a package.
 
+* **Stock workspace:** a separate, unfiltered, locked, default-feature
+  `cargo test --workspace --no-fail-fast` runs on the checked-out revision,
+  before the X11-specific GPUI patches. The pilot checks the Cargo exit
+  code, inventory of binary/integration/doc-test targets from workspace
+  metadata, each outer harness summary and absence of optional fixture skip
+  messages. Nested tests launched by a test are not counted twice.
+  Intentionally ignored cases (e.g. privileged password fixtures and
+  timing benchmarks) remain ignored. The job checks for Node and installs
+  socat for its virtual serial tests. No raw workspace log is uploaded.
 * **OpenSSH:** both test binaries run unfiltered as the ordinary runner
   user with fresh test keys, loopback servers and private agent sockets.
   The job checks the exit status, named cases, aggregate count and lack of
@@ -15,17 +24,24 @@ and does not upload artifacts, persist build caches or publish a package.
   agent cases blocked by the [restricted Linux host](linux-native-check.md).
   Four staged-SFTP regressions are also named: a cancelled transfer must
   preserve existing files, and a transfer with a changing source size must
-  be rejected, in both directions. A hosted pass covers these two test
-  binaries, not the full workspace.
+  be rejected, in both directions. Native refusal and recursive directory
+  controls are also required. These two dedicated test binaries overlap
+  the stock workspace run; do not add their totals.
 * **X11:** independently of the SSH result, the job builds and verifies the
   staged development ELF with both pinned GPUI patches. A private Xvfb
   display, Mesa Lavapipe and real PTY children exercise split resizing by
   keyboard and mouse, including child dimensions and input routing. A
   build without this interaction step does not count as GUI evidence.
+  A second Xvfb run on the same executable checks Linux Duplicate tab
+  (the live shell's directory, not its command or environment), new windows
+  via shortcut and palette, the surviving source shell and an unchanged
+  session checkpoint. It uses only the fresh-window subset of the broader
+  interaction script; a pass does not certify all Settings UI flows.
   This is not a Wayland, IME, hardware GPU, installer or release test.
 
 For parser-only regression checks, run
-`python3 tools/linux-ssh-pilot.py --self-test`. Synthetic logs do not attest
+`python3 tools/linux-ssh-pilot.py --self-test` and
+`python3 tools/linux-workspace-pilot.py --self-test`. Synthetic logs do not attest
 to a running SSH server or a displayed window. Consult the **exact commit
 and step outcomes** of a completed hosted run before recording a native pass.
 

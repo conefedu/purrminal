@@ -6,10 +6,16 @@ import re
 import sys
 
 # Four remote PTY cases, six SSH PTY cases and two local ssh-agent cases.
-# Also require four staged-SFTP positive controls, including changing sources.
+# Also pin the refusal guards and the staged/recursive SFTP regression cases.
 # Additional tests in either binary must pass as well.
 REQUIRED = {
     "live_sshd": (
+        "refused_port_is_a_network_error",
+        "recursive_sftp_upload_honors_cancel_at_directories",
+        "recursive_sftp_download_honors_cancel_at_directories",
+        "recursive_sftp_upload_requires_a_directory_destination",
+        "recursive_sftp_download_requires_a_directory_destination",
+        "recursive_sftp_upload_rejects_unrepresentable_child_names_without_replacement",
         "flow_tracks_a_real_connection_with_host_key_prompt",
         "locked_key_routes_to_passphrase_prompt_then_connects",
         "sftp_browse_upload_download_with_progress_rows",
@@ -20,6 +26,8 @@ REQUIRED = {
         "staged_sftp_download_rejects_source_size_changes",
     ),
     "openssh": (
+        "connection_refused_and_async_api",
+        "exec_without_pty_and_std_read_interface",
         "agent_auth_and_agent_forwarding",
         "agent_keys_are_listed",
         "auth_failures_fallbacks_and_encrypted_keys",

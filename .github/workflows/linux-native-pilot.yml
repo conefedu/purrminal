@@ -1,4 +1,4 @@
-name: Linux native SSH and X11 pilot
+name: Linux native workspace, SSH and X11 pilot
 
 # Only a deliberate workflow change on the development branch triggers this.
 on:
@@ -51,7 +51,7 @@ jobs:
           apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-')
           "${apt[@]}" -q update
           "${apt[@]}" -qy install --no-install-recommends \
-            openssh-client openssh-server pkg-config clang libclang-dev cmake \
+            openssh-client openssh-server socat pkg-config clang libclang-dev cmake \
             libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             libfontconfig-dev libfreetype-dev mesa-vulkan-drivers fonts-dejavu-core \
@@ -59,7 +59,7 @@ jobs:
           # Existing OpenSSH fixtures have an optional early return.
           if systemctl is-active --quiet ssh.service ssh.socket; then echo 'Unexpected system SSH listener'; exit 1; fi
           test -x /usr/sbin/sshd
-          for p in ssh-keygen ssh-agent ssh-add xvfb-run xauth xdpyinfo xdotool import; do command -v "$p"; done
+          for p in ssh-keygen ssh-agent ssh-add socat node xvfb-run xauth xdpyinfo xdotool import; do command -v "$p"; done
 
       - name: Prepare a job-local Cargo directory and fetch locked dependencies
         id: locked
@@ -93,9 +93,29 @@ jobs:
           done
           exit "$failed"
 
+      - name: Run the complete stock default-feature Linux workspace
+        if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
+        run: |
+          umask 077
+          unset SSH_AUTH_SOCK SSH_AGENT_PID DISPLAY WAYLAND_DISPLAY
+          unset PURRMINAL_CONFIG PURRMINAL_SESSION PURRMINAL_RECENT PURRMINAL_UI_PROBE
+          unset PURRMINAL_VAULT PURRMINAL_VAULT_PASSPHRASE
+          export HOME="$RUNNER_TEMP/purrminal-workspace-home" SHELL=/bin/bash
+          export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+          export XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache" XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+          python3 tools/linux-workspace-pilot.py --self-test
+          meta="$RUNNER_TEMP/workspace-metadata.json"
+          log="$RUNNER_TEMP/workspace-tests.log"
+          cargo metadata --locked --offline --no-deps --format-version 1 > "$meta"
+          status=0
+          cargo test --workspace --locked --offline --no-fail-fast --target x86_64-unknown-linux-gnu \
+            -- --test-threads=1 --show-output --color never > "$log" 2>&1 || status=$?
+          python3 tools/linux-workspace-pilot.py "$status" "$meta" "$log"
+
       - name: Build the pinned X11 preview with both reviewed GPUI patches
         id: preview
-        # Independent X11 evidence even if the SSH suite alone failed.
+        # Independent X11 evidence even if a stock workspace/SSH test failed.
         if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
         run: |
           export PURRMINAL_EXPECTED_COMMIT="$GITHUB_SHA"
@@ -117,3 +137,29 @@ jobs:
           export VK_ICD_FILENAMES="${icds[0]}"
           timeout -k 5s 180s tools/check-split-resize.sh "$RUNNER_TEMP/purrminal-x11"
           echo 'X11 split/resize passed on the staged executable; no artifact uploaded.'
+
+      - name: Test duplicate tab and fresh windows in a separate private X11 display
+        if: ${{ !cancelled() && steps.preview.outcome == 'success' }}
+        run: |
+          unset DISPLAY XAUTHORITY WAYLAND_DISPLAY PURRMINAL_CHECK_DISPLAY
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export BIN="$RUNNER_TEMP/purrminal-preview/purrminal"
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} == 1 && -f "${icds[0]}" ]]
+          export VK_ICD_FILENAMES="${icds[0]}"
+          log="$RUNNER_TEMP/purrminal-fresh-windows.log"
+          status=0
+          timeout -k 5s 150s tools/check-interaction.sh "$RUNNER_TEMP/purrminal-fresh-windows" fresh-windows \
+            > "$log" 2>&1 || status=$?
+          for case in \
+            'fresh duplicate uses the live CWD without the source environment' \
+            'closing the duplicate leaves the source running' \
+            'fresh shortcut window has an independent default shell' \
+            'source shell and only tab survive the shortcut child' \
+            'fresh palette window has an independent default shell' \
+            'source shell and only tab survive the palette child' \
+            'fresh windows honor explicit-launch checkpoint isolation'; do
+            if [[ $(grep -Fxc "ok   - $case" "$log") == 1 ]]; then echo "PASS: $case"
+            else echo "Missing X11 receipt: $case"; status=1; fi
+          done
+          exit "$status"

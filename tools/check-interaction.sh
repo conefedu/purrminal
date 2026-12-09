@@ -3,16 +3,20 @@
 # Drives a real window on a private Xvfb display with xdotool and asserts the
 # app's state through PURRMINAL_UI_PROBE (a TOML snapshot the app rewrites
 # whenever its interactive state changes). Exit status 0 = all checks passed.
-# Usage: BIN=/path/to/purrminal tools/check-interaction.sh [ARTIFACT_DIR]
+# Usage: BIN=/path/to/purrminal tools/check-interaction.sh [ARTIFACT_DIR [all|fresh-windows]]
 set -euo pipefail
 script="$(realpath "$0")"
 repo="$(dirname "$(dirname "$script")")"
+scope="${2:-all}"
+if (( $# > 2 )) || [[ "$scope" != all && "$scope" != fresh-windows ]]; then
+    echo "usage: $0 [ARTIFACT_DIR [all|fresh-windows]]" >&2; exit 2
+fi
 art="${1:-${TMPDIR:-/tmp}/purrminal-check}"
 mkdir -p "$art"; art="$(realpath "$art")"
 bin="$(realpath "${BIN:-$repo/target/debug/purrminal}")"
 if [[ "${PURRMINAL_CHECK_DISPLAY:-}" != 1 ]]; then
     exec env BIN="$bin" PURRMINAL_CHECK_DISPLAY=1 \
-        xvfb-run -a -e "$art/display.log" -s '-screen 0 1380x820x24 -nolisten tcp' "$script" "$art"
+        xvfb-run -a -e "$art/display.log" -s '-screen 0 1380x820x24 -nolisten tcp' "$script" "$art" "$scope"
 fi
 : "${DISPLAY:?}"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/purr-check.XXXXXX")"
@@ -43,14 +47,6 @@ command = "/bin/bash"
 args = ["--noprofile", "--norc"]
 TOML
 
-"$bin" >"$art/app.log" 2>&1 & app_pid=$!
-window=""
-for _ in $(seq 1 80); do
-    window=$(xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null | head -1 || true)
-    [[ -n "$window" ]] && break; sleep 0.25
-done
-[[ -n "$window" ]] || { echo "FAIL: no window"; exit 1; }
-xdotool windowfocus --sync "$window"; sleep 0.8
 key() { xdotool key --clearmodifiers "$@"; }
 type_() { xdotool type --clearmodifiers --delay 20 -- "$1"; }
 
@@ -83,6 +79,42 @@ PY
     fi
 }
 
+launch() {
+    "$bin" "$@" >>"$art/app.log" 2>&1 & app_pid=$!
+    window=""
+    for _ in $(seq 1 80); do
+        window=$(xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null | head -1 || true)
+        [[ -n "$window" ]] && break; sleep 0.25
+    done
+    [[ -n "$window" ]] || { echo "FAIL: no window on relaunch"; exit 1; }
+    xdotool windowfocus --sync "$window"; sleep 0.8
+}
+
+pane_command() {
+    key F1; type_ "$1"
+    expect "palette selects $1" "p['palette']['selected'] == '$1'"
+    key Return
+    expect "palette dismisses after $1" '"palette" not in p'
+}
+
+write_checkpoint() {
+mkdir -p "$tmp/state/purrminal"
+cat > "$PURRMINAL_SESSION" <<'TOML'
+version = 1
+[[windows]]
+[[windows.tabs]]
+name = "Saved first"
+layout = { kind = "leaf", profile = "local:demo" }
+[[windows.tabs]]
+name = "Saved second"
+layout = { kind = "leaf", profile = "local:demo" }
+TOML
+cp "$PURRMINAL_SESSION" "$tmp/session.before"
+}
+
+# The full suite remains the default, and still runs the window case below.
+run_broad_checks() {
+launch
 expect "starts with one tab" 'len(p["tabs"]) == 1 and p["active_tab"] == 0 and "palette" not in p'
 
 # Palette: open, fuzzy filter, scope, close.
@@ -103,12 +135,6 @@ expect "running New tab opens a second tab" 'len(p["tabs"]) == 2 and p["active_t
 
 # Four-direction split and numbered focus via the actual key/palette dispatch.
 # Distinct OSC titles come from the three running shells, not the layout model.
-pane_command() {
-    key F1; type_ "$1"
-    expect "palette selects $1" "p['palette']['selected'] == '$1'"
-    key Return
-    expect "palette dismisses after $1" '"palette" not in p'
-}
 stamp_pane() { type_ "printf '\033]2;$1\007'"; key Return; }
 stamp_pane UX-source
 expect "source PTY receives typing" 'p["tabs"][1]["title"] == "UX-source"'
@@ -282,16 +308,6 @@ type = "local"
 command = "/bin/bash"
 args = ["--noprofile", "--norc"]
 TOML
-launch() {
-    "$bin" "$@" >>"$art/app.log" 2>&1 & app_pid=$!
-    window=""
-    for _ in $(seq 1 80); do
-        window=$(xdotool search --onlyvisible --name 'Purrminal$' 2>/dev/null | head -1 || true)
-        [[ -n "$window" ]] && break; sleep 0.25
-    done
-    [[ -n "$window" ]] || { echo "FAIL: no window on relaunch"; exit 1; }
-    xdotool windowfocus --sync "$window"; sleep 0.8
-}
 launch
 xdotool windowsize "$window" 900 500; xdotool windowmove "$window" 120 80
 sleep 1.5   # debounce, then the save
@@ -306,18 +322,7 @@ import -window root "$art/restored-geometry.png" 2>/dev/null || true
 # deleting the prior checkpoint. Never use state overrides from the caller.
 kill "$app_pid" 2>/dev/null; wait "$app_pid" 2>/dev/null || true; app_pid=""
 rm -f "$tmp/probe.toml"
-mkdir -p "$tmp/state/purrminal"
-cat > "$PURRMINAL_SESSION" <<'TOML'
-version = 1
-[[windows]]
-[[windows.tabs]]
-name = "Saved first"
-layout = { kind = "leaf", profile = "local:demo" }
-[[windows.tabs]]
-name = "Saved second"
-layout = { kind = "leaf", profile = "local:demo" }
-TOML
-cp "$PURRMINAL_SESSION" "$tmp/session.before"
+write_checkpoint
 printf '\n[terminal]\nrecover_tabs = false\n' >> "$PURRMINAL_CONFIG"
 launch
 expect "an opted-out launch opens a fresh single tab" 'not p["restore_session"] and len(p["tabs"]) == 1 and p["tabs"][0]["title"] not in ["Saved first", "Saved second"]'
@@ -337,6 +342,17 @@ if kill -0 "$app_pid" 2>/dev/null; then bad "closing the final tab did not exit"
 else wait "$app_pid" || true; app_pid=""; ok "closing the final tab exits"; fi
 if cmp -s "$tmp/session.before" "$PURRMINAL_SESSION"; then ok "closing the last tab preserves an opted-out checkpoint"
 else bad "closing the last tab changed or removed the opted-out checkpoint"; fi
+
+}
+
+if [[ "$scope" == all ]]; then
+    run_broad_checks
+else
+    # Standalone case, independent of hotkey editor/geometry/recovery checks.
+    unset PURRMINAL_NO_RESTORE
+    write_checkpoint
+    printf '\n[terminal]\nrecover_tabs = false\n' >> "$PURRMINAL_CONFIG"
+fi
 
 # A fresh window uses the default profile, not the source tab or this
 # process's explicit program. Opening another window must not end launch
