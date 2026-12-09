@@ -15,6 +15,12 @@ access to useful actions without permanent cards or sidebars consuming the outpu
   existing panes without resizing the PTY. Filter the fixed action list, use arrows
   to select, then use Ctrl+Enter (Cmd+Enter on macOS) or click to execute. Plain Enter
   does not dispatch an action. Escape returns to the source pane.
+- Action rows show the first configured shortcut that actually triggers the
+  action from the terminal. If another action wins the same keys, or a longer
+  chord keeps them pending, the deck uses the next working binding or leaves
+  the hint blank. **Rename tab** shows its direct inline-rename shortcut;
+  selecting the row still opens the deck’s own rename form. **Swap pane
+  positions** is deck-only and has no direct shortcut.
 - Search understands English action names and common Chinese aliases. Preedit stays
   separate from the committed query. Opening the profile picker does not connect;
   actions that spawn the default profile are disabled in the deck for remote defaults.

@@ -12,7 +12,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 use purrminal_config::{Bell, Config, Profile, TabsLocation, effective_font_size, step_font_size};
-use purrminal_keymap::{MatchResult, Matcher, Platform};
+use purrminal_keymap::{MatchResult, Matcher};
 
 use crate::actions::Action;
 use crate::config_file::ConfigFile;

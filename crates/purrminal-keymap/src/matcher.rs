@@ -73,6 +73,21 @@ impl Matcher {
         &self.keymap
     }
 
+    /// First binding, in configured order, that dispatches this action from
+    /// an idle matcher. Duplicate losers and prefixes held for a longer chord
+    /// are not usable shortcuts. Reading the hint never consumes live input.
+    pub fn first_reachable_binding(&self, action: &str) -> Option<&KeySequence> {
+        self.keymap.get(action).iter().find(|seq| {
+            let at = seq.0.iter().try_fold(0, |at, key| {
+                self.prefixes[at].next.get(key).copied()
+            });
+            at.is_some_and(|at| {
+                let node = &self.prefixes[at];
+                node.next.is_empty() && node.action.as_deref() == Some(action)
+            })
+        })
+    }
+
     pub fn set_keymap(&mut self, keymap: Keymap) {
         self.prefixes = index(&keymap);
         self.keymap = keymap;
@@ -180,6 +195,31 @@ mod tests {
             MatchResult::Action("copy".into())
         );
         assert!(m.pending().is_empty());
+    }
+
+    #[test]
+    fn shortcut_hint_uses_the_first_reachable_sequence_without_touching_a_pending_chord() {
+        let seq = |s: &str| KeySequence::parse(s).unwrap();
+        let mut map = Keymap::new();
+        map.bind("copy", seq("F3"));
+        map.bind("other", seq("F4 F5"));
+        // F3 belongs to copy by the normal tie break; F4 alone stays pending.
+        map.set("search", vec![seq("F3"), seq("F4"), seq("F7 F8"), seq("F9")]);
+        let mut m = Matcher::new(map);
+        assert_eq!(m.push(k("F7")), MatchResult::Pending);
+        assert_eq!(m.first_reachable_binding("search"), Some(&seq("F7 F8")));
+        assert_eq!(m.first_reachable_binding("copy"), Some(&seq("F3")));
+        assert_eq!(m.first_reachable_binding("absent"), None);
+        assert_eq!(m.pending(), &[k("F7")]);
+        assert_eq!(m.push(k("F8")), MatchResult::Action("search".into()));
+
+        let mut new_map = m.keymap().clone();
+        new_map.set("search", vec![seq("F3"), seq("F4")]);
+        m.set_keymap(new_map);
+        assert_eq!(m.first_reachable_binding("search"), None);
+        assert_eq!(m.feed(&seq("F3")), MatchResult::Action("copy".into()));
+        assert_eq!(m.feed(&seq("F4")), MatchResult::Pending);
+        assert_eq!(m.push(k("F5")), MatchResult::Action("other".into()));
     }
 
     #[test]

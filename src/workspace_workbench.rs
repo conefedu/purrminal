@@ -28,6 +28,17 @@ fn deck_row_id(choice: Choice) -> ElementId {
     }
 }
 
+// Row identities also include deck-local modes. Show only a shortcut the
+// live workspace matcher can run, not a raw (possibly unsupported) config id.
+fn deck_shortcut(matcher: &Matcher, action: DeckAction) -> Option<&purrminal_keymap::KeySequence> {
+    let id = match action {
+        DeckAction::RenameTab => "rename-tab", // same operation, inline outside the deck
+        DeckAction::SwapPanes => return None,  // no direct workspace binding
+        action => action.id(),
+    };
+    matcher.first_reachable_binding(id)
+}
+
 fn deck_confirm_button(id: &'static str, enabled: bool) -> Stateful<Div> {
     div().id(id).px_3().py_2().border_1()
         .border_color(rgb(if enabled { TEAL() } else { LINE() }))
@@ -605,7 +616,6 @@ impl Workspace {
         } else {
             entry_run_at(&deck.search, TEAL(), SELECTED(), 16., Some(anchor)).flex_1()
         };
-        let keymap = self.config.keymap(Platform::current());
         let actions = if deck.scope == Scope::Actions { deck.rows() } else { Vec::new() };
         let destinations = if sessions { deck.destination_rows() } else { Vec::new() };
         let preview = destinations.iter().find(|r| r.selected).map(|r| r.destination.target);
@@ -618,8 +628,8 @@ impl Workspace {
         let rows: Vec<(Choice, String, String, String, bool, bool)> = match deck.scope {
             Scope::Actions => actions.into_iter().skip(start).take(page).map(|row| {
                 let reason = self.deck_disabled_reason(row.action, cx);
-                let hotkey = keymap.get(row.action.id()).first().map(ToString::to_string);
-                let tag = if reason.is_none() { hotkey.unwrap_or_default() } else { self.tr("Unavailable").into() };
+                let tag = if reason.is_some() { self.tr("Unavailable").into() }
+                    else { deck_shortcut(&self.matcher, row.action).map(ToString::to_string).unwrap_or_default() };
                 (Choice::Action(row.action), row.title.to_owned(),
                     format!("{}  /  {}", self.tr(row.group), self.tr(reason.unwrap_or(row.detail))), tag, reason.is_none(), row.selected)
             }).collect(),
@@ -825,5 +835,50 @@ impl Workspace {
                 .when(search_modes, |d| d.child(content))
                 .when_some(edit_controls, |d, (controls, _)| d.child(controls))
                 .child(footer))
+    }
+}
+
+#[cfg(test)]
+mod deck_shortcut_tests {
+    use super::{deck_shortcut, DeckAction};
+    use crate::actions::effective_keymap;
+    use purrminal_config::{Config, Hotkey};
+    use purrminal_keymap::{KeySequence, MatchResult, Matcher, Platform};
+
+    #[test]
+    fn deck_shortcut_tracks_platform_rename_and_rebinding_not_a_deck_local_id() {
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOS] {
+            let mut config = Config::default();
+            let mut matcher = Matcher::new(effective_keymap(&config, platform));
+            let native = if platform == Platform::MacOS { "⌘-R" } else { "Ctrl-Shift-R" };
+            let sequence = KeySequence::parse(native).unwrap();
+            assert_eq!(deck_shortcut(&matcher, DeckAction::RenameTab), Some(&sequence));
+            assert_eq!(matcher.feed(&sequence), MatchResult::Action("rename-tab".into()));
+
+            let chord = Hotkey::Sequence(vec!["F7".into(), "F8".into()]);
+            config.hotkeys.insert("rename-tab".into(), vec![chord.clone()]);
+            config.hotkeys.insert("workspace-swap-panes".into(), vec![chord]);
+            matcher.set_keymap(effective_keymap(&config, platform));
+            let sequence = KeySequence::parse("F7 F8").unwrap();
+            assert_eq!(deck_shortcut(&matcher, DeckAction::RenameTab), Some(&sequence));
+            assert_eq!(matcher.feed(&sequence), MatchResult::Action("rename-tab".into()));
+            assert_eq!(deck_shortcut(&matcher, DeckAction::SwapPanes), None);
+            config.hotkeys.insert("rename-tab".into(), vec![]);
+            matcher.set_keymap(effective_keymap(&config, platform));
+            assert_eq!(deck_shortcut(&matcher, DeckAction::RenameTab), None);
+        }
+    }
+
+    #[test]
+    fn deck_shortcut_does_not_advertise_a_shadowed_action_binding() {
+        let mut config = Config::default();
+        let key = |value: &str| Hotkey::Single(value.into());
+        config.hotkeys.insert("copy".into(), vec![key("F7")]);
+        config.hotkeys.insert("search".into(), vec![key("F7"), key("F8")]);
+        let mut matcher = Matcher::new(effective_keymap(&config, Platform::Linux));
+        let sequence = KeySequence::parse("F8").unwrap();
+        assert_eq!(deck_shortcut(&matcher, DeckAction::Find), Some(&sequence));
+        assert_eq!(matcher.feed(&sequence), MatchResult::Action("search".into()));
+        assert_eq!(matcher.feed(&KeySequence::parse("F7").unwrap()), MatchResult::Action("copy".into()));
     }
 }
