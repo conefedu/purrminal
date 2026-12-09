@@ -79,9 +79,25 @@ try {
         throw "Missing a successful, exact ConPTY input/output test or its round-trip receipt. See $tested"
     }
 
+    Write-Host 'Native ConPTY child-acknowledged input/output passed.'
+
     $built = Join-Path $out 'build.log'
     cargo build --locked --release --target $target -p purrminal *> $built
     if ($LASTEXITCODE -ne 0) { throw "Release build failed. See $built" }
+
+    Write-Host 'Locked MSVC release build passed; checking ConPTY geometry independently.'
+    # The native child queries its own console after both resizes. Purrminal's
+    # local grid alone, skipped tests or a successful but unrelated test do not pass.
+    $resizeLog = Join-Path $out 'conpty-resize.log'
+    $resizeTest = 'session::tests::windows_conpty_geometry_reaches_the_child_after_grow_and_shrink'
+    cargo test --locked --target $target -p purrminal --bin purrminal $resizeTest -- --exact --show-output --color never *> $resizeLog
+    if ($LASTEXITCODE -ne 0 -or
+        !(Select-String -LiteralPath $resizeLog -CaseSensitive -Quiet -Pattern '^test session::tests::windows_conpty_geometry_reaches_the_child_after_grow_and_shrink \.\.\. ok$') -or
+        !(Select-String -LiteralPath $resizeLog -CaseSensitive -Quiet -Pattern '^PURRMINAL_CONPTY_RESIZE_VERIFIED$') -or
+        !(Select-String -LiteralPath $resizeLog -CaseSensitive -Quiet -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+        throw "Missing exact native child-observed ConPTY resize test/receipt; no ZIP produced. See $resizeLog"
+    }
+    Write-Host 'Native ConPTY grow/shrink and post-resize child input passed.'
 
     $exe = Join-Path $env:CARGO_TARGET_DIR "$target/release/purrminal.exe"
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
@@ -99,7 +115,8 @@ try {
         "SDK directory: $($fxc.Directory.Parent.Name)"
         "FXC SHA-256: $fxcHash"
         "EXE SHA-256: $exeHash"
-        'ConPTY: 1 native startup/output and child-acknowledged input test passed; resize not tested'
+        'ConPTY: native startup/output and child-acknowledged input test passed'
+        'ConPTY geometry: native child reported 80x16, 103x27, 43x9 with post-resize input'
         'Interactive desktop and IME: not tested by this script'
         $cargo.Trim()
         $rust.Trim()

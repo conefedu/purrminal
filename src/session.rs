@@ -1451,46 +1451,20 @@ printf '%s\n' "$PWD" "$0" "$1" "$TERM_PROGRAM" > proof
         }
     }
 
-    // Check the slave's view (stty reads the child's controlling terminal),
-    // not just Purrminal's cached size or the master's bookkeeping. No desktop
-    // display, external SSH host, or real user settings are involved.
+    mod pty_geometry;
+
     #[cfg(unix)]
     #[test]
     fn local_pty_geometry_reaches_the_child_after_grow_and_shrink() {
-        const PROBE: &str = r#"
-set -eu
-test -t 0
-report() {
-    size=$(stty size) || exit 1
-    printf 'PTY-SIZE:%s:%s\n' "$1" "$size"
-}
-report start
-for i in 1 2; do
-    IFS= read -r tag
-    report "$tag"
-done
-"#;
-        let spec = LaunchSpec {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), PROBE.into()],
-            cwd: None,
-            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-        };
-        let deadline = Instant::now() + INPUT_PROBE_TIMEOUT;
-        let mut s = Session::spawn(&spec, GridSize { cols: 80, rows: 16 }, test_options(100)).unwrap();
-        wait_for_pty_line(&s, "PTY-SIZE:start:16 80", deadline);
-        for (tag, cols, rows) in [("grow", 103, 27), ("shrink", 43, 9)] {
-            s.resize(GridSize { cols, rows }, 8, 16);
-            assert_eq!(s.size(), GridSize { cols, rows });
-            {
-                let term = s.term.lock().unwrap();
-                assert_eq!((term.columns(), term.screen_lines()), (cols, rows));
-            }
-            // The input never includes the expected geometry. Only the probe
-            // can print the complete receipt after asking its actual terminal.
-            assert!(matches!(s.write(format!("{tag}\n").as_bytes()), InputAdmission::Accepted));
-            wait_for_pty_line(&s, &format!("PTY-SIZE:{tag}:{rows} {cols}"), deadline);
-        }
+        pty_geometry::exercise();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_conpty_geometry_reaches_the_child_after_grow_and_shrink() {
+        pty_geometry::exercise();
+        // The packaging gate requires both this receipt and this exact test's success.
+        println!("PURRMINAL_CONPTY_RESIZE_VERIFIED");
     }
 
     fn drive_local_pty_input() {
