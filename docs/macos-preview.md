@@ -33,6 +33,12 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 
 随后，完整工作区命令在应用测试目标失败：398 项通过、1 项失败、10 项忽略。失败的是 `workspace::keymap_tests::unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone`；这组数字不是整个工作区的通过数。打包门槛阻止了后续 ad hoc 签名、解包 CLI 检查和 ZIP 交付，没有上传文件。这不是 Intel、图形窗口或 IME 的验收。
 
+### 第十二轮原生结果
+
+[第二次 Apple Silicon 实测](https://github.com/conefedu/purrminal/actions/runs/48243658882)使用 [c5810cd](https://github.com/conefedu/purrminal/commit/c5810cdbdd469b9d54161c4ceb601720e27d5300)。ARM64 release 可执行文件再次通过架构与系统动态库检查，三个真实 PTY 用例全部通过。应用单元测试 **407 通过、0 失败、11 忽略**；日志逐项确认上轮失败的快捷键用例以及新增的 Shift+PageUp/Down 平台默认值与用户覆盖用例均通过。这不是图形窗口按键实测。
+
+工作区命令随后在配置单元测试目标停止：**60 通过、1 失败**。日志将失败定位到 `tests::imports_tabby_yaml`（`crates/purrminal-config/src/tests.rs:312`）。核对该提交的源码可见，测试假定样本里的 `Ctrl-Shift-C` 与当前系统的复制默认键一致，无需保留为覆盖项；这对 Linux 和 Windows 成立，macOS 默认是 `Cmd-C`。尚未在原生 Mac 上验证这项测试的修正。工作区退出码为 101，未进入 ad hoc 签名、解包 CLI 或 ZIP 核验，没有上传产物。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。

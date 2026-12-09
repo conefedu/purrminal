@@ -366,3 +366,17 @@ file-selection results; these do not exercise a displayed settings window.
 The 106 config/CLI tests exercised authentication inheritance and literal key
 path selection without reading the referenced files. These are Linux results,
 not a repeat of the hosted Ubuntu X11 pilot or a cross-platform release pass.
+
+### Integrated R12 candidate
+
+On an unmodified archive of [c5810cd](https://github.com/conefedu/purrminal/commit/c5810cdbdd469b9d54161c4ceb601720e27d5300),
+the locked, offline Debian x86-64 workspace recorded **726 passed, 12 failed,
+15 ignored** (excluding a nested filtered test receipt). The same twelve
+OpenSSH PTY and SSH-agent fixtures failed as in R11; none reported a
+missing prerequisite. The overlapping no-default-features app run recorded
+**388 passed, zero failed, ten ignored**. Neither run opened a window.
+
+Both real SFTP loopback checks for a directory upload or download encountering
+an existing file passed. The Telnet hex-input tests verified bytes on the
+wire, not a rendered hex view. The separate [macOS pilot](macos-preview.md#第十二轮原生结果)
+tested the same commit and has its own results.
