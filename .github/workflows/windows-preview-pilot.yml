@@ -1,0 +1,64 @@
+name: Windows native preview pilot
+
+# A build-only acceptance probe, not a distribution workflow. Normal backups,
+# pull requests, tags and main pushes do not trigger it.
+on:
+  push:
+    branches: [dot/named-split-readiness]
+    paths: [.github/workflows/windows-preview-pilot.yml]
+
+permissions: {}
+
+jobs:
+  native:
+    if: github.repository == 'conefedu/purrminal' && github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the exact public source without credentials
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source commit.' }
+          git init -q
+          if ($LASTEXITCODE) { throw 'git init failed.' }
+          git config core.autocrlf false
+          git config core.longpaths true
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'Could not fetch this public commit.' }
+          git checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checkout mismatch.' }
+
+      - name: Run the native MSVC build and child-acknowledged ConPTY test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'purrminal-preview'
+          Write-Host "Native x64 runner image $env:ImageOS $env:ImageVersion; source $env:GITHUB_SHA"
+          try {
+            & .\tools\build-windows-preview.ps1 -ExpectedCommit $env:GITHUB_SHA -OutputDir $out
+          } catch {
+            # Only selected compiler/test diagnostics, not environment dumps or
+            # artifacts. The temporary machine and local output are discarded.
+            foreach ($name in @('conpty.log', 'build.log')) {
+              $log = Join-Path $out $name
+              if (Test-Path -LiteralPath $log -PathType Leaf) {
+                Select-String -LiteralPath $log -Pattern '(?i)^error|error LNK\d+|fatal error C\d+|^test result:|^---- .* stdout ----|panicked at|^\s*-->' |
+                  Select-Object -First 30 | ForEach-Object { Write-Host "diagnostic: $($_.Line)" }
+              }
+            }
+            throw
+          }
+          $zip = @(Get-ChildItem -LiteralPath $out -File -Filter '*.zip')
+          if ($zip.Count -ne 1) { throw 'Expected exactly one local preview ZIP.' }
+          $digest = (Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash
+          python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest
+          if ($LASTEXITCODE) { throw 'Local ZIP verification failed.' }
+          Write-Host "Build, input/output and local ZIP verified; SHA-256 $digest. No upload."
