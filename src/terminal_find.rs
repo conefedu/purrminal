@@ -98,20 +98,23 @@ fn literal_expression(query: &str) -> String {
 }
 
 fn visible_match<T>(term: &Term<T>, hit: &Match) -> bool {
-    let mut p = *hit.start();
-    if hit.is_empty() || p.line < term.topmost_line() || hit.end().line > term.bottommost_line()
-        || p.column >= term.columns() || hit.end().column >= term.columns()
+    let (start, end) = (*hit.start(), *hit.end());
+    let cols = term.columns();
+    if hit.is_empty() || start.line < term.topmost_line() || end.line > term.bottommost_line()
+        || start.column.0 >= cols || end.column.0 >= cols
     { return false; }
-    while p <= *hit.end() {
-        if term.grid()[p.line][p.column].flags.contains(Flags::HIDDEN) {
-            return false;
-        }
-        if p == *hit.end() {
-            break;
-        }
-        p = p.add(term, Boundary::None, 1);
-    }
-    true
+
+    // A one-cell hit is common while the first search character is typed.
+    if start == end { return !term.grid()[start.line][start.column].flags.contains(Flags::HIDDEN); }
+
+    // A wrapped hit is contiguous within each physical grid row. Look up
+    // each row once instead of normalizing a circular Point after every cell.
+    (start.line.0..=end.line.0).all(|line| {
+        let from = if line == start.line.0 { start.column.0 } else { 0 };
+        let until = if line == end.line.0 { end.column.0 + 1 } else { cols };
+        term.grid()[Line(line)][Column(from)..Column(until)]
+            .iter().all(|cell| !cell.flags.contains(Flags::HIDDEN))
+    })
 }
 
 fn search_visible<T>(term: &Term<T>, re: &mut RegexSearch, origin: Point, dir: Direction) -> Option<Match> {
@@ -829,3 +832,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod visibility_tests;
