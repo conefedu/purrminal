@@ -1711,6 +1711,23 @@ fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>
     term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
     census: Option<&Census>, spill: (usize, usize),
 ) -> PaintSnapshot {
+    snapshot_cells_with::<_, FAST, FAST>(term, palette, focused, find_hit, census, spill)
+}
+
+/// Clipped half-open columns of a (possibly wrapped) match on one physical row.
+fn wash_columns(span: &alacritty_terminal::term::search::Match, line: Line, cols: usize) -> Range<usize> {
+    if line < span.start().line || line > span.end().line { return 0..0; }
+    let from = if line == span.start().line { span.start().column.0.min(cols) } else { 0 };
+    let end = if line == span.end().line { span.end().column.0.saturating_add(1).min(cols) } else { cols };
+    from..end
+}
+
+// ROW_WASH=false is the pre-row-mask paint strategy, instantiated only by
+// the full-scan oracle and the like-for-like snapshot benchmark.
+fn snapshot_cells_with<T: alacritty_terminal::event::EventListener, const FAST: bool, const ROW_WASH: bool>(
+    term: &alacritty_terminal::term::Term<T>, palette: &Palette, focused: bool, find_hit: Option<&Hit>,
+    census: Option<&Census>, spill: (usize, usize),
+) -> PaintSnapshot {
     let content = term.renderable_content();
     let grid = term.grid();
     let rows = grid.screen_lines();
@@ -1723,31 +1740,15 @@ fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>
     // Painted row `r` shows grid line `r - top - offset`.
     let offset = offset + top as i32;
     let selection = content.selection;
-    let find_span = find_hit.and_then(|hit| hit.validated_paint_range(
-        term, Line(-offset), Line(total as i32 - 1 - offset),
-    ));
-    // Other matches in view get a quiet wash so the eye can scan them all.
-    // A viewport mask keeps this O(cells) however many matches are on screen.
-    let mut others = Vec::new();
-    if let Some(c) = census {
-        others = vec![false; total * cols];
-        for m in c.in_lines(Line(-offset), Line(total as i32 - 1 - offset)) {
-            if find_span.is_some_and(|cur| cur == m) {
-                continue;
-            }
-            for line in m.start().line.0..=m.end().line.0 {
-                let row = line + offset;
-                if row < 0 || row >= total as i32 {
-                    continue;
-                }
-                let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
-                let to = if line == m.end().line.0 { m.end().column.0 } else { cols - 1 };
-                for col in from..=to.min(cols - 1) {
-                    others[row as usize * cols + col] = true;
-                }
-            }
-        }
-    }
+    let first = Line(-offset);
+    let last = Line(total as i32 - 1 - offset);
+    let find_span = find_hit.and_then(|hit| hit.validated_paint_range(term, first, last));
+    // A census covers the scrollback, not just the viewport. Don't create any
+    // mask for history-only results or for the active match on its own.
+    let secondary = census.filter(|c| ROW_WASH && c.in_lines(first, last).any(|m| Some(m) != find_span));
+    let mut wash = Vec::new();
+    #[cfg(test)]
+    if !ROW_WASH { wash = paint_scan_tests::viewport_wash(census, find_span, total, cols, offset); }
     let other_bg = blend(0xf6bd65, palette.background, 0.30);
     let cursor_shape = content.cursor.shape;
     let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && cursor_shape != CursorShape::Hidden;
@@ -1771,7 +1772,7 @@ fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>
     let mut batches: Vec<(usize, TextBatch)> = Vec::new();
     // The pane already paints the theme background. OSC 11 can override the
     // terminal default independently; even empty cells then need a quad.
-    let trim_blanks = FAST && find_span.is_none() && census.is_none()
+    let trim_blanks = FAST && (ROW_WASH || (find_span.is_none() && census.is_none()))
         && colors[NamedColor::Background].is_none();
 
     for row in 0..total {
@@ -1782,10 +1783,30 @@ fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>
         let mut bg_run: Option<BgRect> = None;
         let mut run_rgb = 0;
         let selected_row = selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line));
+        let primary = find_span.map_or(0..0, |m| wash_columns(m, line, cols));
+        let marks = if ROW_WASH {
+            // Reuse at most one row. Leaving the slice empty on unaffected
+            // rows also leaves the blank-tail fast path enabled.
+            wash.clear();
+            if let Some(c) = secondary {
+                for m in c.in_lines(line, line) {
+                    if find_span == Some(m) { continue; }
+                    let range = wash_columns(m, line, cols);
+                    if range.is_empty() { continue; }
+                    if range.end > wash.len() { wash.resize(range.end, false); }
+                    wash[range].fill(true);
+                }
+            }
+            wash.as_slice()
+        } else {
+            wash.get(row * cols..(row + 1) * cols).unwrap_or_default()
+        };
         let end = if trim_blanks && !selected_row {
             // Skip only undecorated spaces on the native background. A
             // focused block cursor on an otherwise blank tail must remain.
             let marked = if block_cursor_row { cursor_col + cursor_cols } else { 0 }.min(cols);
+            // A hit may include plain spaces past the last printed glyph.
+            let marked = if ROW_WASH { marked.max(primary.end).max(marks.len()) } else { marked };
             let tail = &r[..][marked..];
             marked + tail.iter().rposition(|cell| {
                 cell.c != ' ' || !cell.flags.is_empty() || cell.bg != AnsiColor::Named(NamedColor::Background)
@@ -1815,10 +1836,10 @@ fn snapshot_cells<T: alacritty_terminal::event::EventListener, const FAST: bool>
             if selection.is_some_and(|s| s.contains(point)) {
                 bg = sel_bg;
             }
-            if others.get(row * cols + col).copied().unwrap_or(false) {
+            if marks.get(col).copied().unwrap_or(false) {
                 bg = other_bg;
             }
-            if find_span.is_some_and(|span| span.contains(&point)) {
+            if if ROW_WASH { primary.contains(&col) } else { find_span.is_some_and(|span| span.contains(&point)) } {
                 bg = 0xf6bd65;
                 fg = 0x1b1510;
             }

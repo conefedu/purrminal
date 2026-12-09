@@ -14,6 +14,29 @@ const PALETTE: Palette = Palette {
            0x405260, 0xdb5176, 0x48cf98, 0xe1dee3, 0x739fcf, 0xeb9abe, 0x63a9c8, 0xb1c0c9],
 };
 
+// Pre-row-mask implementation: an independent oracle for the visible
+// secondary wash, including matches that start above the spill viewport.
+pub(super) fn viewport_wash(
+    census: Option<&Census>, active: Option<&alacritty_terminal::term::search::Match>,
+    rows: usize, cols: usize, offset: i32,
+) -> Vec<bool> {
+    let Some(census) = census else { return Vec::new(); };
+    let mut marks = vec![false; rows * cols];
+    for m in census.in_lines(Line(-offset), Line(rows as i32 - 1 - offset)) {
+        if active == Some(m) { continue; }
+        for line in m.start().line.0..=m.end().line.0 {
+            let row = line + offset;
+            if row < 0 || row >= rows as i32 { continue; }
+            let from = if line == m.start().line.0 { m.start().column.0 } else { 0 };
+            let to = if line == m.end().line.0 { m.end().column.0 } else { cols - 1 };
+            for col in from..=to.min(cols - 1) {
+                marks[row as usize * cols + col] = true;
+            }
+        }
+    }
+    marks
+}
+
 fn check(term: &Term<VoidListener>, hit: Option<&Hit>, census: Option<&Census>, spill: (usize, usize)) {
     for focused in [true, false] {
         assert_eq!(
@@ -140,5 +163,117 @@ fn compare_viewport_snapshots() {
         full.sort_by(f64::total_cmp);
         fast.sort_by(f64::total_cmp);
         println!("120x40 {kind}: full {:.2} us/frame, optimized {:.2} us/frame", full[4], fast[4]);
+    }
+}
+
+fn selected(term: &mut Term<VoidListener>, literal: &str) -> (Hit, Census) {
+    let stamp = crate::terminal_stamp::GridId::fresh().at(1);
+    let mut q = Query::default();
+    q.update(literal);
+    let (state, census) = q.find_and_census_for_stamp(term, None, Direction::Right, stamp);
+    (state.hit().expect("fixture has a current hit").clone(),
+        census.unwrap().for_stamp(stamp).unwrap().clone())
+}
+
+#[test]
+fn find_washes_preserve_wrapped_blank_endpoints_selection_spill_and_osc11() {
+    let mut term = Term::new(Default::default(), &TermSize::new(12, 6), VoidListener);
+    feed(&mut term, &"history\r\n".repeat(15));
+    // The x is in the final column. The match wraps to a wide glyph and
+    // a plain space that trimming would otherwise drop after that glyph.
+    feed(&mut term, "\x1b[2J\x1b[1;12Hx猫 \x1b[3;12Hx猫 \x1b[5;12Hx猫 \x1b[6;12H");
+    let (hit, census) = selected(&mut term, "x猫 ");
+    assert_eq!(census.total, 3);
+    term.scroll_display(Scroll::Bottom);
+    let spans: Vec<_> = census.in_lines(Line(0), Line(5)).collect();
+    assert_eq!(spans.len(), 3);
+    assert!(spans.iter().all(|m| m.start().line < m.end().line && m.end().column == Column(2)));
+    let snap = snapshot_cells::<_, true>(&term, &PALETTE, false, Some(&hit), Some(&census), (0, 0));
+    for m in spans {
+        let bg = if hit.validated_range(&term) == Some(m) { super::hsla(0xf6bd65) }
+            else { super::hsla(super::blend(0xf6bd65, PALETTE.background, 0.30)) };
+        assert!(snap.bgs.iter().any(|r| r.row as i32 == m.end().line.0 && r.col == 0 && r.cols == 3 && r.color == bg));
+    }
+    for dynamic in [false, true] {
+        if dynamic { feed(&mut term, "\x1b]11;#151d27\x07"); }
+        for offset in 0..=9 {
+            term.scroll_display(Scroll::Bottom);
+            term.scroll_display(Scroll::Delta(offset));
+            for selected in [false, true] {
+                term.selection = selected.then(|| {
+                    let mut s = Selection::new(SelectionType::Block, Point::new(Line(-1), Column(1)), Side::Left);
+                    s.update(Point::new(Line(4), Column(8)), Side::Right);
+                    s
+                });
+                for spill in [(0, 0), (2, 0), (0, 3), (7, 7)] {
+                    for (primary, others) in [(Some(&hit), Some(&census)), (None, Some(&census)), (Some(&hit), None)] {
+                        check(&term, primary, others, spill);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_fixture(kind: &str) -> (Term<VoidListener>, Hit, Census) {
+    let mut term = Term::new(Default::default(), &TermSize::new(120, 40), VoidListener);
+    feed(&mut term, &"tag in earlier output\r\n".repeat(150));
+    let mut stream = String::from("\x1b[?25l\x1b[2J\x1b[H");
+    for y in 1..=40 {
+        stream.push_str(&format!("\x1b[{y};1H"));
+        match kind {
+            "dense" => stream.push_str(&"tag item ".repeat(13)),
+            "sparse" if y == 5 || y == 34 => stream.push_str("tag ... tag"),
+            "offscreen" | "sparse" if y < 12 => stream.push_str("building..."),
+            _ => (),
+        }
+    }
+    feed(&mut term, &stream);
+    let (hit, census) = selected(&mut term, "tag");
+    term.scroll_display(Scroll::Bottom);
+    let visible = census.in_lines(Line(0), Line(39)).count();
+    assert_eq!(visible, match kind { "dense" => 520, "sparse" => 4, _ => 0 });
+    (term, hit, census)
+}
+
+#[test]
+fn active_find_full_snapshots_agree_for_sparse_dense_and_offscreen_matches() {
+    for kind in ["offscreen", "sparse", "dense"] {
+        let (term, hit, census) = find_fixture(kind);
+        check(&term, Some(&hit), Some(&census), (0, 0));
+        // Compare also to the previous *optimized* painter with active find.
+        assert_eq!(super::snapshot_cells_with::<_, true, false>(&term, &PALETTE, false, Some(&hit), Some(&census), (0, 0)),
+            snapshot_cells::<_, true>(&term, &PALETTE, false, Some(&hit), Some(&census), (0, 0)));
+    }
+}
+
+#[test]
+#[ignore = "opt-in find snapshot CPU timing; excludes search, shaping, drawing and locks"]
+fn compare_find_viewport_snapshots() {
+    fn per_snapshot<const ROW: bool>(term: &Term<VoidListener>, hit: &Hit, census: &Census) -> f64 {
+        let reps = 192;
+        let start = Instant::now();
+        for _ in 0..reps {
+            black_box(super::snapshot_cells_with::<_, true, ROW>(black_box(term), &PALETTE, false,
+                Some(black_box(hit)), Some(black_box(census)), (0, 0)));
+        }
+        start.elapsed().as_secs_f64() * 1e6 / f64::from(reps)
+    }
+    for kind in ["offscreen", "sparse", "dense"] {
+        let (term, hit, census) = find_fixture(kind);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for i in 0..9 {
+            if i % 2 == 0 {
+                before.push(per_snapshot::<false>(&term, &hit, &census));
+                after.push(per_snapshot::<true>(&term, &hit, &census));
+            } else {
+                after.push(per_snapshot::<true>(&term, &hit, &census));
+                before.push(per_snapshot::<false>(&term, &hit, &census));
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!("find snapshot 120x40 {kind}: previous {:.2} us, row-limited {:.2} us", before[4], after[4]);
     }
 }
