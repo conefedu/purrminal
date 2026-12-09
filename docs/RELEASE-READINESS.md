@@ -76,6 +76,10 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [macOS 预览说明](macos-preview.md)提供 Apple Silicon 与 Intel 两种单架构构建入口。脚本以原生工作区测试、PTY 输入回执、包内二进制架构、解包后本地签名验证和 `--help` 为打包门槛。本次 Linux 合成包回归只验收打包工具，包括失败时不交付及离线校验；不代表已在 Mac 上构建/交互、已通过发行签名或已公证。
 
+### Ubuntu 24.04：OpenSSH 与 X11 分屏实测
+
+[原生验收](https://github.com/conefedu/purrminal/actions/runs/48219622551)在 [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec) 上通过：两套真实 OpenSSH 回归分别为 10/10、9/9，覆盖受限 Debian 环境不能完成的 12 项及四项 SFTP 文件保留检查。经核验的 Linux 预览程序在独立 Xvfb 桌面通过键盘和鼠标分屏缩放、子 PTY 尺寸及窗格输入路由检查。没有上传安装包。这不等于完整 Ubuntu 工作区通过；同一版在受限 Debian 上的完整回归仍是 705 通过、12 失败、13 忽略。详见[验收范围与实测记录](linux-native-pilot.md#verified-on-ubuntu-2404-x64)。Wayland、IME 及完整发布验收仍待验证。
+
 ### Linux X11 预览的来源与完整性检查（不是正式发布验收）
 
 在原生 Linux 上，把已审查的完整提交 SHA 传给 `PURRMINAL_EXPECTED_COMMIT`，用

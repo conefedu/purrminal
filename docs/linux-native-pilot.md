@@ -28,3 +28,22 @@ For parser-only regression checks, run
 `python3 tools/linux-ssh-pilot.py --self-test`. Synthetic logs do not attest
 to a running SSH server or a displayed window. Consult the **exact commit
 and step outcomes** of a completed hosted run before recording a native pass.
+
+## Verified on Ubuntu 24.04 x64
+
+[The native run](https://github.com/conefedu/purrminal/actions/runs/48219622551)
+checked [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec).
+All 10 `openssh` and nine `live_sshd` tests passed with their prerequisites
+present, including the 12 cases blocked on the restricted Debian host and
+four staged SFTP cases. This is a pass for those two test binaries, **not**
+a full Ubuntu workspace run. The separate [Debian workspace
+results](linux-native-check.md#integrated-r10-candidate) are unchanged.
+
+On the same revision, the runner verified the patched X11 preview's ELF,
+build-info and notice digests. With that executable displayed in Xvfb, the
+GUI test observed child PTY sizes under keyboard and mouse resizing on both
+axes, nested splits, minimum size, pointer release outside the window,
+reset, per-tab isolation, stable focus and no leaked input. For example,
+keyboard resizing changed the right pane from 56 to 32 columns; dragging
+the nested divider changed the two children from 14/14 to 19/9 rows.
+Nothing was uploaded. This is not a Wayland, IME or release sign-off.
