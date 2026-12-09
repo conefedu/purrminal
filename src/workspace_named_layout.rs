@@ -568,19 +568,34 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn plan_refuses_same_id_command_change_or_deletion_without_substitution() {
+        // Use a real host-native absolute command on every OS; nothing is launched here.
+        let program = std::env::current_exe().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let start = scratch.path().join("profile start");
+        std::fs::create_dir(&start).unwrap();
         let mut cfg = Config::default();
-        let actual = |marker: &str| Profile::new("saved", "Same name", ProfileKind::Local(LocalOptions {
-            command: "/bin/sh".into(), args: vec![marker.into()], cwd: Some("/start".into()),
-            ..Default::default()
-        }));
-        let witness = saved::fingerprint(&effective_options(&actual("A")).unwrap());
+        let actual = |marker: &str, cwd: &Path| {
+            Profile::new("saved", "Same name", ProfileKind::Local(LocalOptions {
+                command: program.to_str().unwrap().into(),
+                args: vec![marker.into()],
+                cwd: Some(cwd.to_str().unwrap().into()),
+                ..Default::default()
+            }))
+        };
+        let original = actual("A", &start);
+        let witness = saved::fingerprint(&effective_options(&original).unwrap());
+        cfg.profiles.push(original.clone());
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Ok(original.clone()));
+        cfg.profiles.pop();
         assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
-        cfg.profiles.push(actual("B"));
+        cfg.profiles.push(actual("B", &start));
         assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
         cfg.profiles.pop();
-        cfg.profiles.push(actual("A"));
-        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)).unwrap(), actual("A"));
-        cfg.profiles.push(actual("A"));
+        // A leaf's saved live CWD, not the profile's starting directory, will be restored.
+        let moved = actual("A", scratch.path());
+        cfg.profiles.push(moved.clone());
+        assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Ok(moved));
+        cfg.profiles.push(original);
         assert_eq!(verified_profile(&cfg, Some("saved"), Some(&witness)), Err(PROFILE_CHANGED));
         assert_eq!(verified_profile(&cfg, None, Some(&witness)), Err(PROFILE_CHANGED));
     }
