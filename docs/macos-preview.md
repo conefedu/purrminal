@@ -76,6 +76,19 @@ CI 在同一台标准 Apple Silicon 运行器上顺序构建事件提交和已�
 
 打包按设计停止：没有候选预览 ZIP，没有重建旧版，没有执行安装、升级、回滚或移除，上传产物为零。合成生命周期检查通过，不替代这些原生步骤。
 
+### 第十七轮：Apple Silicon 临时安装与回滚
+
+[原生运行记录](https://github.com/conefedu/purrminal/actions/runs/48321059935)在同一台 `macos-15` ARM64 运行器上分别构建了[候选版 cf74efc](https://github.com/conefedu/purrminal/commit/cf74efc5900bbc608b4c71ea6a289a064eefae06) 和[基线 dabed68](https://github.com/conefedu/purrminal/commit/dabed682f3de5e481a255fe8ec23398247dc1ee9)。两版都通过了三个真实 PTY 用例、锁定依赖的 release 工作区测试和解包后的临时签名与 CLI 核验。候选版的应用单元测试 **424 通过、0 失败、14 忽略**；上轮失败的 SFTP 上传选择用例 `upload_selection_rejects_lossy_file_and_directory_collisions_before_queueing` 在此目标中通过。它验证的是对不可表示文件名的判断，不要求 macOS 文件系统能创建该文件，也不是一次真实上传。
+
+| 这次运行构建的预览 ZIP | SHA-256 |
+| --- | --- |
+| 候选版 cf74efc | `aa735be3d48cfbc7eee52c571c6ba193684723b48033d5c9784bcd0e17816d3d` |
+| 重建的基线 dabed68 | `eb34a27ddc65fe4e797f6c9a157c5e830c468c89bb5cbfafae8101cb06b306d6` |
+
+在临时用户的 `Applications` 目录中，依次安装基线、替换为候选版、恢复先前保存的基线、移除应用。三次激活都验证了已安装应用的 ad hoc 签名、帮助输出及对临时配置里重名配置的拒绝；回滚后的可执行文件摘要与首次安装完全相同。配置、会话、命名布局及旁边的无关文件保留原样。没有上传产物，这两个摘要不是下载链接。
+
+此结果只属于上述两个提交，不涵盖其后合入的配色迁移及预览诊断修正。它也不代表 Finder 启动、GUI/IME、Intel、Gatekeeper、正式签名、公证、自动更新器或面向用户的发布已通过。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。

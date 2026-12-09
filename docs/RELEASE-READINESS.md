@@ -88,6 +88,8 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [第十六轮 Apple Silicon 验收](https://github.com/conefedu/purrminal/actions/runs/48311543747)在 [b4d92c4](https://github.com/conefedu/purrminal/commit/b4d92c4278fce275872a2afdd8af0cfc7f2c64db) 通过原生 release 构建和三个 PTY 用例，但应用单元测试为 420 通过、1 失败、14 忽略。SFTP 测试在创建非 UTF-8 文件名的测试文件时失败，尚未进入上传选择逻辑。候选 ZIP 未生成，旧版重建和临时目录的安装、升级、回滚、移除均未执行，没有上传产物。详见[实际失败位置与验收边界](macos-preview.md#第十六轮原生结果)。
 
+[第十七轮 Apple Silicon 验收](https://github.com/conefedu/purrminal/actions/runs/48321059935)在候选版 [cf74efc](https://github.com/conefedu/purrminal/commit/cf74efc5900bbc608b4c71ea6a289a064eefae06) 上通过了修正后的 SFTP 上传选择回归和完整 release 工作区测试。运行器在临时用户目录中完成了基线安装、候选版替换、恢复原基线和移除；签名、已安装的 CLI、回滚文件及保留的用户数据均按步骤核验。未上传产物；这不是正式安装器、自动更新器、Finder/IME 或公证验收。详见[两个 ZIP 的摘要与验收边界](macos-preview.md#第十七轮apple-silicon-临时安装与回滚)。
+
 ### Ubuntu 24.04：OpenSSH 与 X11 分屏实测
 
 [原生验收](https://github.com/conefedu/purrminal/actions/runs/48219622551)在 [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec) 上通过：两套真实 OpenSSH 回归分别为 10/10、9/9，覆盖受限 Debian 环境不能完成的 12 项及四项 SFTP 文件保留检查。经核验的 Linux 预览程序在独立 Xvfb 桌面通过键盘和鼠标分屏缩放、子 PTY 尺寸及窗格输入路由检查。没有上传安装包。这不等于完整 Ubuntu 工作区通过；同一版在受限 Debian 上的完整回归仍是 705 通过、12 失败、13 忽略。详见[验收范围与实测记录](linux-native-pilot.md#verified-on-ubuntu-2404-x64)。Wayland、IME 及完整发布验收仍待验证。
