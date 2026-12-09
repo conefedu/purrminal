@@ -49,6 +49,19 @@ pub struct Parser {
 
 impl Parser {
     pub fn feed(&mut self, input: &[u8]) -> Vec<Event> {
+        // Most terminal output has no Telnet framing at all. Only skip the
+        // state machine at a data boundary: a plain byte after a split IAC,
+        // for example, is a command, not application data.
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.st == St::Data && !input.contains(&IAC) {
+            return vec![Event::Data(input.to_vec())];
+        }
+        self.feed_bytes(input)
+    }
+
+    fn feed_bytes(&mut self, input: &[u8]) -> Vec<Event> {
         let mut out = vec![];
         let mut data = vec![];
         let flush = |data: &mut Vec<u8>, out: &mut Vec<Event>| {
@@ -145,6 +158,9 @@ pub fn escape_iac(data: &[u8]) -> Vec<u8> {
     }
     v
 }
+
+#[cfg(test)]
+mod perf_tests;
 
 #[cfg(test)]
 mod tests {
