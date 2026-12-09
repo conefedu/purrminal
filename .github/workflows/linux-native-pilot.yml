@@ -1,0 +1,119 @@
+name: Linux native SSH and X11 pilot
+
+# Only a deliberate workflow change on the development branch triggers this.
+on:
+  push:
+    branches: [dot/named-split-readiness]
+    paths: [.github/workflows/linux-native-pilot.yml]
+
+permissions: {}
+
+jobs:
+  native:
+    if: github.repository == 'conefedu/purrminal' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Fetch only the reviewed public commit, anonymously
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Linux x86_64 native pilot on $GITHUB_SHA"
+
+      - name: Install test prerequisites on the disposable VM
+        run: |
+          # No host-wide sshd. Only fixture-owned unprivileged loopback listeners.
+          test "$(id -u)" -ne 0
+          for unit in ssh.socket ssh.service; do
+            if systemctl is-active --quiet "$unit"; then sudo systemctl stop "$unit"; fi
+          done
+          sudo systemctl mask --runtime ssh.service ssh.socket
+          # Use only Ubuntu's signed Noble archives, not runner image PPAs.
+          sources="$RUNNER_TEMP/purrminal-ubuntu.list"
+          for pocket in noble noble-updates noble-security; do
+            printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu %s main universe\n' "$pocket"
+          done > "$sources"
+          apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-')
+          "${apt[@]}" -q update
+          "${apt[@]}" -qy install --no-install-recommends \
+            openssh-client openssh-server pkg-config clang libclang-dev cmake \
+            libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev mesa-vulkan-drivers fonts-dejavu-core \
+            xvfb xauth x11-utils xdotool imagemagick
+          # Existing OpenSSH fixtures have an optional early return.
+          if systemctl is-active --quiet ssh.service ssh.socket; then echo 'Unexpected system SSH listener'; exit 1; fi
+          test -x /usr/sbin/sshd
+          for p in ssh-keygen ssh-agent ssh-add xvfb-run xauth xdpyinfo xdotool import; do command -v "$p"; done
+
+      - name: Prepare a job-local Cargo directory and fetch locked dependencies
+        id: locked
+        run: |
+          umask 077
+          export CARGO_HOME="$RUNNER_TEMP/purrminal-cargo"
+          mkdir "$CARGO_HOME"
+          printf '[profile.dev]\nopt-level=0\n[profile.dev.package."*"]\nopt-level=0\n' > "$CARGO_HOME/config.toml"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/purrminal-target" >> "$GITHUB_ENV"
+          printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
+          rustc -vV
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+
+      - name: Run both real OpenSSH suites, including the 12 previously restricted cases
+        run: |
+          umask 077
+          unset SSH_AUTH_SOCK SSH_AGENT_PID DISPLAY WAYLAND_DISPLAY
+          export HOME="$RUNNER_TEMP/purrminal-ssh-home"
+          mkdir "$HOME"
+          python3 tools/linux-ssh-pilot.py --self-test
+          failed=0
+          for pair in purrminal-ssh:openssh purrminal-remote:live_sshd; do
+            target=${pair#*:}
+            # Keep libtest stdout separate so sshd stderr cannot split a named receipt.
+            status=0
+            cargo test --locked --offline --target x86_64-unknown-linux-gnu -p "${pair%:*}" --test "$target" \
+              -- --test-threads=1 --color never --show-output \
+              > "$RUNNER_TEMP/$target.out" 2> "$RUNNER_TEMP/$target.err" || status=$?
+            python3 tools/linux-ssh-pilot.py "$target" "$status" "$RUNNER_TEMP/$target.out" "$RUNNER_TEMP/$target.err" || failed=1
+          done
+          exit "$failed"
+
+      - name: Build the pinned X11 preview with both reviewed GPUI patches
+        id: preview
+        # Independent X11 evidence even if the SSH suite alone failed.
+        if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
+        run: |
+          export PURRMINAL_EXPECTED_COMMIT="$GITHUB_SHA"
+          export PURRMINAL_PREVIEW_JOBS=3 PURRMINAL_PREVIEW_TARGET_DIR="$CARGO_TARGET_DIR"
+          files=("$CARGO_HOME"/registry/cache/*/gpui-0.2.2.crate)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
+          export GPUI_CRATE_ARCHIVE="${files[0]}" CARGO_NET_OFFLINE=true
+          tools/build-linux-focus-preview.sh "$RUNNER_TEMP/purrminal-preview"
+          (cd "$RUNNER_TEMP/purrminal-preview" && sha256sum --strict --check SHA256SUMS)
+
+      - name: Test real X11 divider dragging, keyboard resize and input routing
+        if: ${{ !cancelled() && steps.preview.outcome == 'success' }}
+        run: |
+          unset DISPLAY XAUTHORITY WAYLAND_DISPLAY PURRMINAL_RESIZE_TEST_ISOLATED_DISPLAY
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export BIN="$RUNNER_TEMP/purrminal-preview/purrminal"
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} == 1 && -f "${icds[0]}" ]]
+          export VK_ICD_FILENAMES="${icds[0]}"
+          timeout -k 5s 180s tools/check-split-resize.sh "$RUNNER_TEMP/purrminal-x11"
+          echo 'X11 split/resize passed on the staged executable; no artifact uploaded.'
