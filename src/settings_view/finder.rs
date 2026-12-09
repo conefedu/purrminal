@@ -174,7 +174,7 @@ impl SettingsView {
             .child(div().flex().items_center().justify_between().gap_2()
                 .child(div().text_lg().child(self.tr("Find settings section")))
                 .child(self.action_button("finder-cancel", "Cancel", false, cx, |this, win, cx| this.finish_finder(None, win, cx))))
-            .child(crate::design::components::input_frame("settings-finder-input", self.tr("Find"), content, true, false)
+            .child(crate::design::components::input_frame("settings-finder-input", self.tr("Find"), content, true, false, self.motion())
                 .track_focus(&self.finder_input).cursor_text()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, win, _| win.focus(&this.finder_input))))
             .child(div().text_xs().text_color(rgb(DIM())).child(self.tr("↑/↓ select a section · Enter opens · Esc returns")))

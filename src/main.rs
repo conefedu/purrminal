@@ -93,6 +93,7 @@ fn main() {
         }
     };
     design::init_from_env();
+    motion::init_system_preference();
     let vault = std::sync::Arc::new(std::sync::Mutex::new(open_vault()));
     // Explicit launches do not adopt the saved layout and must not replace it.
     let checkpoint_isolated = initial.is_some();

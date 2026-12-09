@@ -37,15 +37,63 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// The one place interaction code asks whether motion is reduced.
-///
-/// TODO(lane/design): `design::motion_enabled()` (commit dfb6603 on
-/// origin/lane/design: Settings, then `PURRMINAL_REDUCE_MOTION`, then the
-/// desktop preference) has not landed on main yet. When it does, make this
-/// `!crate::design::motion_enabled()` and drop the `config` argument; every
-/// caller already goes through here.
+/// The process fallback is sampled once on GUI startup. It never stores a
+/// window's (possibly unsaved) config. CLI operations do not probe the desktop.
+static SYSTEM_REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn process_fallback(value: Option<&str>, desktop: impl FnOnce() -> bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) if ["1", "true", "yes", "on"].iter().any(|s| v.eq_ignore_ascii_case(s)) => true,
+        Some(v) if ["0", "false", "no", "off"].iter().any(|s| v.eq_ignore_ascii_case(s)) => false,
+        _ => desktop(),
+    }
+}
+
+pub fn init_system_preference() {
+    SYSTEM_REDUCED.get_or_init(|| process_fallback(
+        std::env::var("PURRMINAL_REDUCE_MOTION").ok().as_deref(), desktop_prefers_reduced,
+    ));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn desktop_prefers_reduced() -> bool { false }
+
+#[cfg(target_os = "linux")]
+fn desktop_prefers_reduced() -> bool {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    // Only desktops explicitly identifying as GNOME use this schema as their
+    // motion setting. Do not start a login shell, inherit vault credentials,
+    // or let a hung preferences service stall startup.
+    if !std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+        .split(':').any(|name| name.eq_ignore_ascii_case("GNOME")) { return false; }
+    let mut command = Command::new("/usr/bin/gsettings");
+    command.env_clear().args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+    for key in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+    }
+    let Ok(mut child) = command.spawn() else { return false };
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut value = String::new();
+                return status.success() && child.stdout.take().is_some_and(|out|
+                    out.take(32).read_to_string(&mut value).is_ok() && value.trim() == "false");
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 pub fn reduced(config: &purrminal_config::Config) -> bool {
-    config.appearance.reduced_motion
+    Motion::for_config(config).reduced
 }
 
 /// A damped harmonic spring integrated with semi-implicit Euler at a fixed
@@ -120,6 +168,20 @@ pub mod durations {
 impl Motion {
     pub fn new(reduced: bool) -> Self {
         Self { reduced }
+    }
+
+    /// A window can always request less motion; turning its own switch off
+    /// restores the process default instead of changing any sibling window.
+    pub fn for_config(config: &purrminal_config::Config) -> Self {
+        Self::for_window(config.appearance.reduced_motion, SYSTEM_REDUCED.get().copied().unwrap_or(false))
+    }
+
+    fn for_window(setting: bool, fallback: bool) -> Self {
+        Self::new(setting || fallback)
+    }
+
+    pub fn blink_cursor(self, configured: bool, focused: bool, active: bool) -> bool {
+        !self.reduced && configured && focused && active
     }
 
     /// Effective duration; zero under reduced motion.
@@ -250,6 +312,26 @@ mod tests {
         for _ in 0..6 { a.step(Duration::from_millis(16)); }
         for _ in 0..12 { b.step(Duration::from_millis(8)); }
         assert!((a.position - b.position).abs() < 0.05);
+    }
+
+    #[test]
+    fn launch_fallback_and_window_settings_do_not_override_each_other() {
+        for flag in ["1", " TRUE ", "Yes", "on"] {
+            assert!(process_fallback(Some(flag), || panic!("explicit override already decided")));
+        }
+        for flag in ["0", " false ", "NO", "Off"] {
+            assert!(!process_fallback(Some(flag), || panic!("explicit override already decided")));
+        }
+        assert!(process_fallback(Some("invalid"), || true));
+        assert!(!process_fallback(None, || false));
+        let a = Motion::for_window(true, false);
+        let b = Motion::for_window(false, false);
+        assert!(a.reduced && !b.reduced && Motion::for_window(false, true).reduced);
+        // Focus/activation and user's blink preference still apply in full motion.
+        for enabled in [true, false] { for focus in [true, false] { for active in [true, false] {
+            assert!(!a.blink_cursor(enabled, focus, active));
+            assert_eq!(b.blink_cursor(enabled, focus, active), enabled && focus && active);
+        } } }
     }
 
     #[test]

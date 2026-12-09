@@ -264,3 +264,23 @@ fn history_never_recalls_hidden_input_or_lines_from_a_previous_echo_generation()
     peer.read_to_end(&mut tail).unwrap();
     assert!(tail.is_empty());
 }
+
+#[test]
+fn middle_edits_and_pastes_are_local_until_one_enter() {
+    let (mut session, mut peer) = connected(TelnetInputMode::Readline, NewlineMode::CrLf);
+    let (ctl, mut keys, mut reader) = (session.control(), session.writer(), session.take_reader().unwrap());
+    ctl.use_readline_draft_view(std::sync::Arc::new(|| {}));
+    keys.write_all("a👩‍💻e\u{301}Z".as_bytes()).unwrap();
+    for b in b"\x1b[D\x1bOD\x1b[3~" { keys.write_all(&[*b]).unwrap(); }
+    assert_eq!(ctl.readline_draft_with_cursor(), Some(("a👩‍💻Z".into(), "a👩‍💻".len())));
+    keys.write_all(b"\x7f").unwrap(); // previous whole emoji
+    ctl.write_readline_paste("你").unwrap().unwrap();
+    keys.write_all(b"\x1bOH(\x1b[F)").unwrap();
+    assert_eq!(ctl.readline_draft_with_cursor(), Some(("(a你Z)".into(), "(a你Z)".len())));
+    ctl.write_protocol_reply(b"<reply>").unwrap().unwrap();
+    expect(&mut peer, b"<reply>"); // all edits remain local
+    keys.write_all(b"\r\n").unwrap();
+    expect(&mut peer, "(a你Z)\r\n".as_bytes());
+    expect_terminal(&mut reader, "(a你Z)\r\n".as_bytes()); // scrollback gets just the submitted line
+    ctl.close();
+}

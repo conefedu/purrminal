@@ -52,6 +52,7 @@ pub struct SftpPanel {
     pub pane: u64,
     pub title: String,
     translator: Translator,
+    motion: crate::motion::Motion,
     sftp: Option<Sftp>,
     pub home: Option<String>,
     pub cwd: String,
@@ -78,7 +79,7 @@ pub struct SftpPanel {
 }
 
 impl SftpPanel {
-    pub fn new(pane: u64, title: String, control: SshControl, locale: Locale, cx: &mut Context<Self>) -> Self {
+    pub fn new(pane: u64, title: String, control: SshControl, locale: Locale, motion: crate::motion::Motion, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = flume::unbounded::<Msg>();
         let pump = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(first) = rx.recv_async().await {
@@ -103,6 +104,7 @@ impl SftpPanel {
             pane,
             title,
             translator: Translator(locale),
+            motion,
             sftp: None,
             home: None,
             cwd: String::new(),
@@ -127,8 +129,9 @@ impl SftpPanel {
         }
     }
 
-    pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
-        if self.translator.0 != locale {
+    pub fn set_appearance(&mut self, locale: Locale, motion: crate::motion::Motion, cx: &mut Context<Self>) {
+        if self.translator.0 != locale || self.motion != motion {
+            self.motion = motion;
             self.translator = Translator(locale);
             cx.notify();
         }
@@ -871,7 +874,7 @@ impl SftpPanel {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(dc::input_frame(id, label, div().flex().items_center().font_family(MONO).text_size(px(12.5)).overflow_hidden().whitespace_nowrap().child(text.to_string()).child(dc::caret(ElementId::Name(format!("{id}-caret").into()))), true, error.is_some()))
+                .child(dc::input_frame(id, label, div().flex().items_center().font_family(MONO).text_size(px(12.5)).overflow_hidden().whitespace_nowrap().child(text.to_string()).child(dc::caret(ElementId::Name(format!("{id}-caret").into()), self.motion)), true, error.is_some(), self.motion))
                 .when_some(error, |d, e| d.child(div().text_size(px(11.)).text_color(hx(tc.danger)).child(l10n.t(e).to_string())))
         };
         let ok_l = cx.listener(|this, _: &ClickEvent, _, cx| this.submit_sheet(cx));

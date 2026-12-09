@@ -107,8 +107,9 @@ pub fn glyph(size: f32) -> Div {
 }
 
 /// Animated hero mark: ambient scan line and blinking cursor.
-pub fn hero(id: impl Into<ElementId>, size: f32) -> impl IntoElement {
+pub fn hero(id: impl Into<ElementId>, size: f32, policy: crate::motion::Motion) -> AnyElement {
     let style = MarkStyle { line: (size / 90.).max(1.5), wash: true, ears: true, color: tk().c.accent };
+    if policy.reduced { return mark(size, style).into_any_element(); }
     div().w(px(size)).h(px(size)).flex_shrink_0().with_animation(
         id,
         Animation::new(Duration::from_millis(3200)).repeat(),
@@ -116,7 +117,7 @@ pub fn hero(id: impl Into<ElementId>, size: f32) -> impl IntoElement {
             let cursor_on = (t * 4.).fract() < 0.6;
             el.child(canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window, style, Some(t), cursor_on)).size_full())
         },
-    )
+    ).into_any_element()
 }
 
 #[cfg(test)]

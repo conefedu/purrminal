@@ -888,11 +888,11 @@ impl Session {
     }
 
     /// A live presentation-only snapshot, never stored in the view or grid.
-    pub(crate) fn readline_draft(&self) -> Option<String> {
+    pub(crate) fn readline_draft(&self) -> Option<(String, usize)> {
         if !matches!(self.owner, Owner::Remote) { return None; }
         let control = self.remote_input_control()?;
         if control.is_closed() { return None; }
-        control.readline_draft().filter(|text| !text.is_empty())
+        control.readline_draft_with_cursor().filter(|(text, cursor)| !text.is_empty() && text.is_char_boundary(*cursor))
     }
 
     /// The terminal generated these bytes. Identical bytes from a key, IME
@@ -1944,7 +1944,7 @@ mod remote_lifecycle_tests {
             *control.visible.lock().unwrap() = visible.map(str::to_owned);
             redraw();
             assert!(matches!(pane.events.recv_timeout(WAIT), Ok(SessionEvent::ReadlineDraftChanged)));
-            assert_eq!(pane.readline_draft().as_deref(), visible.filter(|s| !s.is_empty()));
+            assert_eq!(pane.readline_draft(), visible.filter(|s| !s.is_empty()).map(|s| (s.to_owned(), s.len())));
             assert_eq!(pane.term.lock().unwrap().content_revision(), revision);
         }
         pane.retire_after_eof();

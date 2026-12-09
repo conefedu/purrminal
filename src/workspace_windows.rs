@@ -588,7 +588,7 @@ impl Workspace {
         for (id, view) in t.views {
             let copy_drag = self.copy_drag.clone();
             view.update(cx, |v, cx| {
-                v.rehome(copy_drag);
+                v.rehome(copy_drag, self.ix.motion);
                 v.font_size = font;
                 cx.notify();
             });

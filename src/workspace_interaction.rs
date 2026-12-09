@@ -224,7 +224,7 @@ impl Interaction {
         let recent_path = Recent::default_path();
         let recent = cx.default_global::<PaletteRecentStore>().shared(recent_path.as_deref());
         Self {
-            motion: Motion::new(crate::motion::reduced(config)),
+            motion: Motion::for_config(config),
             palette: None,
             palette_focus: cx.focus_handle(),
             palette_generation: 0,
@@ -326,7 +326,7 @@ impl Workspace {
             // Card, countdown bar and slide-in come from the design system toast;
             // this stack owns ordering and the exit fade.
             let exit = if t.presence.is_exiting() { v } else { 1. };
-            let card = dc::localized_toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(), locale,
+            let card = dc::localized_toast(ElementId::NamedInteger("toast".into(), t.id), t.tone.design(), locale, motion,
                 t.title.clone(), t.detail.clone().unwrap_or_default(), Duration::from_millis(t.hold_ms));
             stack = stack.child(div().id(("toast", t.id)).relative().left(px(lerp(24., 0., exit))).opacity(exit).child(card));
         }
@@ -924,7 +924,7 @@ impl Workspace {
             .child(div().flex().flex_row().gap(px(12.))
                 .child(hint("↑+↓", "select")).when_some(accept_key, |row, k| row.child(hint(k, "run")))
                 .child(hint("Tab", "source")).child(hint("Esc", "close")));
-        let field = dc::input_frame("pal-input", locale.text("Run"), input, true, false).flex_1();
+        let field = dc::input_frame("pal-input", locale.text("Run"), input, true, false, motion).flex_1();
         // Panel drops 10px and fades; the scrim fades separately. The corner
         // backdrop tracks the scrim so the chamfer reads against the dimmed view.
         let backdrop = crate::design::tokens::mix(c.canvas, c.scrim, 0.55 * v);

@@ -156,6 +156,27 @@ how the focus ring replays on every focus.
 Keep ambient motion off working surfaces: a repeating animation requests a
 frame every vsync.
 
+### Reduced motion / 减少动态效果
+
+Turn on **Settings → Appearance → Reduce motion** for a steady cursor and
+instant transitions in the current workspace; save settings to keep the choice.
+A neighboring open window retains its own live preference. Focus outlines,
+connection state, localized toasts and their normal dismissal delay still work.
+The Home/gallery mark stops scanning/blinking, controls settle immediately,
+and terminal cursor glide and smooth scrolling are disabled.
+
+With the switch off, the GUI uses its launch preference: set
+`PURRMINAL_REDUCE_MOTION=1` for reduced motion or `0` to explicitly allow full
+motion. Without a recognized override, Linux desktops identifying as GNOME
+use the startup `org.gnome.desktop.interface enable-animations` value if
+`/usr/bin/gsettings` is available; unsupported, missing, or timed-out desktop
+checks fall back to full motion. Restart the app to pick up environment or
+desktop changes. Native Windows/macOS accessibility preferences are not queried.
+
+在「设置 → 外观 → 减少动态效果」中开启后，当前窗口的光标保持常亮，焦点框与提示仍可见；
+其他已打开的窗口不受影响。关闭此开关时，应用沿用启动时的环境或受支持的 GNOME 偏好。
+例如，`PURRMINAL_REDUCE_MOTION=1` 可在启动时启用减少动效。
+
 ## Components
 
 All builders read `tk()` at render time.
@@ -163,13 +184,13 @@ All builders read `tk()` at render time.
 - **`panel(cuts, fill, backdrop, elevation)`**: chamfered container (`Panel`,
   supports `Styled` + `ParentElement`).
 - **`button(id, label, kind)`** → `Button` with `.size()`, `.on(backdrop)`,
-  `.shortcut()`, `.leading(glyph)`, `.focused(bool)`, `.disabled(bool)`,
+  `.shortcut()`, `.leading(glyph)`, `.focused(bool, motion)`, `.disabled(bool)`,
   then `.build()` (a `Stateful<Div>` for `.on_click`, `.track_focus`,
   `.tooltip`). Kinds: `Primary` (solid accent, one per view), `Secondary`
   (raised + outline, accent outline on hover), `Ghost` (toolbar actions),
   `Danger`. Sizes: `Small` 22px, `Medium` 28px, `Large` 36px. States: hover
   wash, press wash, 42% opacity disabled, animated focus brackets.
-- **`focus_ring(id)`**: corner brackets that spring from 8px to 3px outside the
+- **`focus_ring(id, motion)`**: corner brackets that spring from 8px to 3px outside the
   host. Render only while focused; host must be `relative()`.
 - **`tab_chip(...)`**: index tag, title, pane count, close; active tab is raised
   with a 2px accent rule and a cut outer corner.
@@ -177,10 +198,10 @@ All builders read `tk()` at render time.
 - **`kbd(key)` / `keys("Ctrl+Shift+T")`**: keycaps for shortcuts.
 - **`tooltip(title, shortcut)`**: pass to `.tooltip(...)`; `tooltip_card` for
   static use.
-- **`toast(id, tone, title, body, lifetime)`**: tone strip, caps tone label,
+- **`toast(id, tone, motion, title, body, lifetime)`**: tone strip, caps tone label,
   countdown rule; slides in with `enter`. Stack bottom-right, newest last,
   max 3.
-- **`input_frame(id, label, content, focused, invalid)`**: sunken field with a
+- **`input_frame(id, label, content, focused, invalid, motion)`**: sunken field with a
   caps label; accent outline and focus ring when focused, `danger` outline when
   invalid. Put error text below in `SMALL` `danger`.
 - **`list_row(id, glyph, title, subtitle, meta, selected)`**: 42px rows with a
@@ -188,7 +209,7 @@ All builders read `tk()` at render time.
 - **`section_header(index, title, meta)`**: `01  TITLE ──────── META ▬`.
 - **`status_segment(key, value, tone)`**, **`slash(color, h)`**,
   **`readout(key, value)`**: status bar and data plates.
-- **`toggle(id, on)`**, **`meter(fraction, segments, tone)`**, **`caret(id)`**,
+- **`toggle(id, on, motion)`**, **`meter(fraction, segments, tone)`**, **`caret(id, motion)`**,
   **`brackets(color, arm, weight)`**.
 
 ## The mark
@@ -196,7 +217,7 @@ All builders read `tk()` at render time.
 An original geometric cat head (`mark.rs`): a ten-point silhouette with two
 chamfered ears and a cut chin, inner-ear chevrons, a `>` prompt for the left eye
 and a block cursor for the right. Sizes: `glyph(18)` in the tab bar (no ear
-detail), 32–64px static, `hero(id, 110–150)` with a slow scan line in `signal`
+detail), 32–64px static, `hero(id, 110–150, motion)` with a slow scan line in `signal`
 and a blinking cursor. Always single color (`accent`, or `text` on accent fills)
 with an optional 7% wash. Do not add whiskers, mouths, gradients or tilt.
 

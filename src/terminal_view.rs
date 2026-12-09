@@ -635,7 +635,11 @@ impl TerminalView {
 
     /// Move this pane to another window's workspace: adopt its copy-drag
     /// arbiter and re-register window-bound listeners on next render.
-    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>) {
+    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>, motion: crate::motion::Motion) {
+        // Moving a view adopts the destination workspace motion policy.
+        self.reduced_motion = motion.reduced;
+        self.blink_task = None;
+        self.cursor_glide = None;
         self.copy_drag.cancel_owner(self.pane_id);
         self.copy_drag = copy_drag;
         self.ime_blur = None;
@@ -1366,7 +1370,8 @@ impl TerminalView {
             self.cursor_last = Some(cur);
             self.cursor_glide = None;
         }
-        let blinking = self.cursor_blink && focused && window.is_window_active();
+        let blinking = crate::motion::Motion::new(self.reduced_motion)
+            .blink_cursor(self.cursor_blink, focused, window.is_window_active());
         if !blinking {
             self.blink_task = None;
             return CursorPaint { alpha: 1.0, glide: glide_pos };
@@ -1535,10 +1540,10 @@ impl Render for TerminalView {
                             let view = entity.read(cx);
                             if view.uses_readline_draft && marked.is_none() && !view.exited && !view.input_failed
                                 && window.is_window_active() && ime_focus.is_focused(window)
-                                && let Some(text) = view.session.readline_draft()
+                                && let Some((text, caret)) = view.session.readline_draft()
                             {
                                 let label = view.locale.text("Draft");
-                                paint_readline_draft(&text, label, bounds, &font, font_size, px(line_h), &palette, window, cx);
+                                paint_readline_draft(&text, caret, label, bounds, &font, font_size, px(line_h), &palette, window, cx);
                             }
                             window.handle_input(&ime_focus, ElementInputHandler::new(cursor, entity), cx);
                             if let Some(line) = &marked {
@@ -2009,9 +2014,30 @@ fn fitted_draft_suffix(text: &str, hint: usize, mut fits: impl FnMut(&str) -> bo
     &text[later.get(j).copied().unwrap_or(text.len())..]
 }
 
+/// Select a whole-grapheme window around the edit point, not always the tail.
+/// The slice is reshaped independently: a font can shape a prefix differently.
+fn fitted_draft_window(
+    text: &str, caret: usize, mut fits: impl FnMut(&str, bool) -> bool,
+) -> std::ops::Range<usize> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    if fits(text, false) { return 0..text.len(); }
+    let left = &text[..caret];
+    let left_visible = fitted_draft_suffix(left, 0, |s| fits(s, caret != text.len()));
+    let mut start = caret - left_visible.len();
+    let ends: Vec<_> = text[caret..].grapheme_indices(true)
+        .map(|(i, g)| caret + i + g.len()).collect();
+    let count = ends.partition_point(|&end| fits(&text[start..end], false));
+    let end = count.checked_sub(1).map_or(caret, |i| ends[i]);
+    if end == text.len() {
+        start = text.len() - fitted_draft_suffix(text, 0, |s| fits(s, false)).len();
+        start = start.min(caret);
+    }
+    start..end
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_readline_draft(
-    text: &str, label: &'static str, pane: Bounds<Pixels>, font: &Font, font_size: Pixels,
+    text: &str, caret: usize, label: &'static str, pane: Bounds<Pixels>, font: &Font, font_size: Pixels,
     line_h: Pixels, palette: &Palette, window: &mut Window, cx: &mut App,
 ) {
     // A tiny single-row pane has no spare presentation space. Never resize
@@ -2032,29 +2058,33 @@ fn paint_readline_draft(
     let show_label = width >= label_span + font_size * 4.;
     let label_span = if show_label { label_span } else { px(0.) };
     let available = width - label_span;
+    let caret_width = px(1.);
+    let usable = (available - caret_width).max(px(0.));
     let full = shape(text, fg);
-    let mut dots = None;
+    let mut shown = 0..text.len();
+    let mut ellipsis = None;
     let mut line = full;
-    if line.width > available {
-        let ellipsis = shape("…", fg);
-        let budget = (available - ellipsis.width).max(px(0.));
-        let tail = |budget: Pixels| {
-            let hint = line.index_for_x(line.width - budget).unwrap_or(text.len());
-            fitted_draft_suffix(text, hint, |s| shape(s, fg).width <= budget)
-        };
-        let mut suffix = tail(budget);
-        if !suffix.is_empty() {
-            dots = Some(ellipsis);
+    if line.width > usable {
+        let dots = shape("…", fg);
+        let markers = if caret == 0 || caret == text.len() { 1. } else { 2. };
+        let budget = (usable - dots.width * markers).max(px(0.));
+        let select = |budget: Pixels| fitted_draft_window(text, caret, |s, half| {
+            shape(s, fg).width <= if half { budget * 0.5 } else { budget }
+        });
+        shown = select(budget);
+        if shown.is_empty() {
+            // With no room for both an indicator and a grapheme, prefer text.
+            shown = select(usable);
         } else {
-            // A very narrow split: the latest whole grapheme wins over "…".
-            suffix = tail(available);
-            if suffix.is_empty() && ellipsis.width <= available { dots = Some(ellipsis); }
+            ellipsis = Some(dots);
         }
-        line = shape(suffix, fg);
+        line = shape(&text[shown.clone()], fg);
     }
-    let dots_w = dots.as_ref().map_or(px(0.), |l| l.width);
+    let left_dots = ellipsis.as_ref().filter(|_| shown.start != 0);
+    let right_dots = ellipsis.as_ref().filter(|_| shown.end != text.len());
+    let dots_w = left_dots.map_or(px(0.), |l| l.width) + right_dots.map_or(px(0.), |l| l.width);
     let mut origin = point(pane.origin.x, pane.origin.y + pane.size.height - line_h);
-    let strip = Bounds::new(origin, size(pad * 2. + label_span + dots_w + line.width, line_h));
+    let strip = Bounds::new(origin, size(pad * 2. + label_span + dots_w + line.width + caret_width, line_h));
     window.with_content_mask(Some(ContentMask { bounds: pane }), |window| {
         window.paint_quad(fill(strip, hsla(blend(palette.background, fg, 0.14))));
         window.paint_quad(fill(Bounds::new(origin, size(px(2.), line_h)), hsla(palette.cursor)));
@@ -2063,11 +2093,17 @@ fn paint_readline_draft(
             let _ = label.paint(origin, line_h, window, cx);
             origin.x += label_span;
         }
-        if let Some(dots) = dots {
+        if let Some(dots) = left_dots {
             let _ = dots.paint(origin, line_h, window, cx);
-            origin.x += dots_w;
+            origin.x += dots.width;
         }
         let _ = line.paint(origin, line_h, window, cx);
+        let caret_x = origin.x + line.x_for_index(caret - shown.start);
+        window.paint_quad(fill(Bounds::new(point(caret_x, origin.y), size(caret_width, line_h)), hsla(palette.cursor)));
+        if let Some(dots) = right_dots {
+            origin.x += line.width + caret_width;
+            let _ = dots.paint(origin, line_h, window, cx);
+        }
     });
 }
 
@@ -2123,6 +2159,24 @@ mod input_notice_tests {
         assert_eq!(fitted_draft_suffix(text, 0, |s| s.len() <= 2), "");
         assert_eq!(fitted_draft_suffix("甲e\u{301}", 4, |s| s.len() <= 3), "e\u{301}");
         assert_eq!(Locale::SimplifiedChinese.text("Draft"), "草稿");
+    }
+
+    #[test]
+    fn clipped_readline_draft_follows_caret_on_whole_graphemes() {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        let text = "ABCDEFGHIJKLMNOPe\u{301}👩‍💻甲XYZ";
+        let boundaries: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i)
+            .chain(std::iter::once(text.len())).collect();
+        for &caret in &boundaries {
+            for budget in 0..8 {
+                let r = super::fitted_draft_window(text, caret, |s, half| {
+                    s.graphemes(true).count() <= if half { budget / 2 } else { budget }
+                });
+                assert!(boundaries.contains(&r.start) && boundaries.contains(&r.end));
+                assert!(r.start <= caret && caret <= r.end);
+                assert!(text[r].graphemes(true).count() <= budget);
+            }
+        }
     }
 
     #[test]

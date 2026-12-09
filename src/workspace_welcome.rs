@@ -74,7 +74,8 @@ impl Workspace {
     }
 
     pub(super) fn open_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gallery = cx.new(Gallery::new);
+        let motion = self.ix.motion;
+        let gallery = cx.new(|cx| Gallery::new(motion, cx));
         self.gallery_subscription = Some(cx.subscribe_in(&gallery, window, |this, _, ev, window, cx| match ev {
             crate::design::gallery::GalleryEvent::Close => this.close_gallery(window, cx),
             crate::design::gallery::GalleryEvent::ThemeChanged => cx.notify(),
@@ -264,7 +265,7 @@ impl Workspace {
                             .relative()
                             .p(px(14.))
                             .child(brackets(c.line_strong, 12., 1.))
-                            .child(mark::hero("home-mark", if tall { 150. } else { 110. })),
+                            .child(mark::hero("home-mark", if tall { 150. } else { 110. }, self.ix.motion)),
                     )
                     .child(
                         div()

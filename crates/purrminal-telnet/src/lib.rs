@@ -476,12 +476,16 @@ impl SessionControl for TelnetControl {
     }
 
     fn readline_draft(&self) -> Option<String> {
+        self.readline_draft_with_cursor().map(|(text, _)| text)
+    }
+
+    fn readline_draft_with_cursor(&self) -> Option<(String, usize)> {
         self.shared.draft_notify.get()?;
         // A negotiated hide must not wait behind an in-flight socket write.
         if !self.shared.echo_on() || self.shared.closing.load(Ordering::Acquire) { return None; }
         self.shared.with_editor(|edit, rev| {
             if !self.shared.echo_on_at(rev) { return Ok(None); }
-            let visible = edit.visible_draft().map(str::to_owned);
+            let visible = edit.visible_draft().map(|text| (text.to_owned(), edit.visible_cursor()));
             // A peer can negotiate without the editor lock. Do not publish a
             // snapshot if its ECHO generation changed while we cloned it.
             Ok(if self.shared.echo_revision.load(Ordering::SeqCst) == rev { visible } else { None })
@@ -497,8 +501,9 @@ impl SessionControl for TelnetControl {
 
     fn write_readline_paste(&self, text: &str) -> Option<io::Result<()>> {
         self.shared.with_editor(|edit, rev| {
-            if edit.paste(text, self.shared.echo_on_at(rev))? && self.shared.echo_revision.load(Ordering::SeqCst) == rev {
-                self.shared.display(text.as_bytes());
+            let local = edit.paste(text, self.shared.echo_on_at(rev))?;
+            if !local.is_empty() && self.shared.echo_revision.load(Ordering::SeqCst) == rev {
+                self.shared.display(&local);
             }
             Ok(())
         })

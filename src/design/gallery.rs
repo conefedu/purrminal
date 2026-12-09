@@ -31,6 +31,7 @@ struct Toast {
 const TOAST_LIFE: Duration = Duration::from_millis(4200);
 
 pub struct Gallery {
+    motion: crate::motion::Motion,
     focus: FocusHandle,
     /// Demo controls that take keyboard focus, in tab order.
     stops: Vec<FocusHandle>,
@@ -57,8 +58,9 @@ const TOAST_SAMPLES: [(Tone, &str, &str); 4] = [
 ];
 
 impl Gallery {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(motion: crate::motion::Motion, cx: &mut Context<Self>) -> Self {
         Gallery {
+            motion,
             focus: cx.focus_handle(),
             stops: (0..5).map(|_| cx.focus_handle()).collect(),
             toggles: [true, false, true],
@@ -67,6 +69,10 @@ impl Gallery {
             next_toast: 0,
             scroll: ScrollHandle::new(),
         }
+    }
+
+    pub fn set_motion(&mut self, motion: crate::motion::Motion, cx: &mut Context<Self>) {
+        if self.motion != motion { self.motion = motion; cx.notify(); }
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -337,7 +343,7 @@ impl Gallery {
                 button("btn-toast", "Fire toast", ButtonKind::Primary)
                     .leading("▸")
                     .shortcut("SPACE")
-                    .focused(f0)
+                    .focused(f0, self.motion)
                     .build()
                     .track_focus(&self.stops[0])
                     .tooltip(tooltip("Show a sample notification", Some("Space")))
@@ -350,7 +356,7 @@ impl Gallery {
                 button("btn-theme", "Next theme", ButtonKind::Secondary)
                     .leading("◐")
                     .shortcut("T")
-                    .focused(f1)
+                    .focused(f1, self.motion)
                     .build()
                     .track_focus(&self.stops[1])
                     .tooltip(tooltip("Cycle Graphite, Vellum, Ember, Halcyon", Some("T")))
@@ -397,15 +403,16 @@ impl Gallery {
             .flex_col()
             .gap(px(10.))
             .w(px(420.))
-            .child(input_frame("in-1", "Host", text_style(div(), typ::BODY).text_color(rgb(c.text_faint)).child("user@hostname:22"), false, false))
+            .child(input_frame("in-1", "Host", text_style(div(), typ::BODY).text_color(rgb(c.text_faint)).child("user@hostname:22"), false, false, self.motion))
             .child(input_frame(
                 "in-2",
                 "Find",
-                div().flex().flex_row().items_center().gap(px(1.)).child("cargo test --work").child(caret("in-2-caret")),
+                div().flex().flex_row().items_center().gap(px(1.)).child("cargo test --work").child(caret("in-2-caret", self.motion)),
                 true,
                 false,
+                self.motion,
             ))
-            .child(input_frame("in-3", "Port", div().child("70000"), false, true))
+            .child(input_frame("in-3", "Port", div().child("70000"), false, true, self.motion))
             .child(text_style(div(), typ::SMALL).text_color(rgb(c.danger)).child("Port must be between 1 and 65535."))
             .when(f_input, |d| d);
         let toggle_labels = ["Copy on select", "Audible bell", "Ligatures"];
@@ -420,12 +427,12 @@ impl Gallery {
                 .child(
                     div()
                         .relative()
-                        .child(toggle(("tg", i), on).track_focus(&self.stops[2 + i]).on_click(cx.listener(move |g, _, window, cx| {
+                        .child(toggle(("tg", i), on, self.motion).track_focus(&self.stops[2 + i]).on_click(cx.listener(move |g, _, window, cx| {
                             window.focus(&g.stops[2 + i]);
                             g.toggles[i] = !g.toggles[i];
                             cx.notify();
                         })))
-                        .when(focused, |d| d.child(focus_ring(("tg-ring", i)))),
+                        .when(focused, |d| d.child(focus_ring(("tg-ring", i), self.motion))),
                 )
                 .child(text_style(div(), typ::BODY).text_color(rgb(c.text)).child(toggle_labels[i]))
                 .child(text_style(div(), typ::MICRO).text_color(rgb(if on { c.accent } else { c.text_faint })).child(if on { "ON" } else { "OFF" }))
@@ -530,7 +537,7 @@ impl Gallery {
                     .flex_row()
                     .items_end()
                     .gap(px(28.))
-                    .child(mark::hero("gallery-hero", 120.))
+                    .child(mark::hero("gallery-hero", 120., self.motion))
                     .child(mark::mark(64., mark::MarkStyle { line: 1.5, wash: true, ears: true, color: c.text }))
                     .child(mark::mark(32., mark::MarkStyle { line: 1.3, wash: false, ears: true, color: c.text_muted }))
                     .child(mark::glyph(16.)),
@@ -607,7 +614,7 @@ impl Render for Gallery {
         let toasts: Vec<_> = self
             .toasts
             .iter()
-            .map(|t| toast(("toast", t.id as usize), t.tone, t.title, t.body, TOAST_LIFE))
+            .map(|t| toast(("toast", t.id as usize), t.tone, self.motion, t.title, t.body, TOAST_LIFE))
             .collect();
         let tokens = self.tokens_section();
         let controls = self.controls_section(window, cx);

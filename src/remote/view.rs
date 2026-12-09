@@ -10,6 +10,8 @@ use purrminal_remote::editor::{DraftKind, Field};
 use purrminal_remote::flow::{ErrorClass, FlowState, HostKeyView, Secret, Stage};
 
 use crate::i18n::Locale;
+use crate::motion::Motion;
+use crate::design::components::MotionFrame as _;
 use crate::terminal_ime::defer_key_to_platform;
 
 use super::style::*;
@@ -49,16 +51,16 @@ fn short_browse_layout(size: Size<Pixels>) -> bool {
     size.width <= px(520.) && size.height < px(340.)
 }
 
-fn caret() -> impl IntoElement {
+fn caret(motion: Motion) -> impl IntoElement {
     div()
         .w(px(7.))
         .h(px(14.))
         .bg(hx(tk().accent))
-        .with_animation("caret", Animation::new(Duration::from_millis(1000)).repeat(), |el, t| el.opacity(if t < 0.55 { 1. } else { 0.15 }))
+        .motion_frame(motion, "caret", || Animation::new(Duration::from_millis(1000)).repeat(), 0., |el, t| el.opacity(if t < 0.55 { 1. } else { 0.15 }))
 }
 
 /// Design-system input frame with a caps label, placeholder and caret.
-fn input_well(id: &'static str, glyph: &str, text: &str, placeholder: &str, focused: bool, invalid: bool) -> Stateful<Div> {
+fn input_well(id: &'static str, glyph: &str, text: &str, placeholder: &str, focused: bool, invalid: bool, motion: Motion) -> Stateful<Div> {
     let tc = tk();
     let content = div()
         .flex()
@@ -70,8 +72,8 @@ fn input_well(id: &'static str, glyph: &str, text: &str, placeholder: &str, focu
         .text_size(px(13.))
         .when(text.is_empty(), |d| d.child(div().text_color(hx(tc.text_faint)).child(placeholder.to_string())))
         .when(!text.is_empty(), |d| d.child(div().text_color(hx(tc.text)).child(text.to_string())))
-        .when(focused, |d| d.child(caret()));
-    dc::input_frame(id, glyph, content, focused, invalid).h(px(34.))
+        .when(focused, |d| d.child(caret(motion)));
+    dc::input_frame(id, glyph, content, focused, invalid, motion).h(px(34.))
 }
 
 fn highlighted(name: &str, hl: &[usize], base: u32) -> Div {
@@ -94,6 +96,8 @@ fn highlighted(name: &str, hl: &[usize], base: u32) -> Div {
 }
 
 impl RemoteHub {
+    fn motion(&self) -> Motion { Motion::for_config(&self.config) }
+
     // ---------------------------------------------------------------- keys
 
     pub(super) fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -648,7 +652,7 @@ impl RemoteHub {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        input_well("quick", "⟩", self.quick.text(), l10n.t("Quick connect"), focused, self.quick_error.is_some())
+                        input_well("quick", "⟩", self.quick.text(), l10n.t("Quick connect"), focused, self.quick_error.is_some(), self.motion())
                             .flex_1()
                             .when(short, |d| d.min_w_0())
                             .cursor_text()
@@ -992,9 +996,9 @@ impl RemoteHub {
                 .when(!has_query && !entry.composition.active(), |d| {
                     d.child(div().min_w_0().truncate().text_color(hx(tc.text_faint)).child(placeholder))
                 });
-            dc::input_frame("search", "⌕", content, true, false).h(px(34.))
+            dc::input_frame("search", "⌕", content, true, false, self.motion()).h(px(34.))
         } else {
-            input_well("search", "⌕", self.query.text(), placeholder, false, false)
+            input_well("search", "⌕", self.query.text(), placeholder, false, false, self.motion())
         };
         let search = search.cursor_text().on_click(cx.listener(|this, _, _, cx| {
             this.set_input_pane(Pane::Search);
@@ -1198,7 +1202,7 @@ impl RemoteHub {
                         .border_color(hx(color))
                         .when(done && !active, |d| d.bg(hxa(tc.accent, 0.15)))
                         .child(div().w(px(8.)).h(px(8.)).bg(hx(color)))
-                        .when(active && !failed, |d| {
+                        .when(active && !failed && !self.motion().reduced, |d| {
                             d.child(
                                 div()
                                     .absolute()
@@ -1307,7 +1311,7 @@ impl RemoteHub {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(input_well("secret", if is_pw { l10n.t("Pass") } else { l10n.t("Key") }, &card.secret.masked(), if is_pw { l10n.t("Password") } else { l10n.t("Passphrase") }, true, error.is_some()))
+                    .child(input_well("secret", if is_pw { l10n.t("Pass") } else { l10n.t("Key") }, &card.secret.masked(), if is_pw { l10n.t("Password") } else { l10n.t("Passphrase") }, true, error.is_some(), self.motion()))
                     .child(
                         div()
                             .flex()
@@ -1398,7 +1402,7 @@ impl RemoteHub {
                             .h(px(2.))
                             .w(relative(0.22))
                             .bg(hx(tc.signal))
-                            .with_animation("scan", Animation::new(Duration::from_millis(1300)).repeat().with_easing(ease_in_out), |el, p| el.left(relative(p * 1.1 - 0.22))),
+                            .motion_frame(self.motion(), "scan", || Animation::new(Duration::from_millis(1300)).repeat().with_easing(ease_in_out), 0.5, |el, p| el.left(relative(p * 1.1 - 0.22))),
                     ),
                 )
                 .child(div().flex().child(self.action_button("c-cancel", l10n.t("Cancel"), "Esc", false, cx.listener(|this, _, _, cx| this.cancel_connect(cx)))))
@@ -1533,7 +1537,7 @@ impl RemoteHub {
             .when(value.is_empty() && !focused, |d| d.child(div().truncate().text_color(hx(tc.text_faint)).child("/dev/ttyUSB0 · COM3")))
             .when(!value.is_empty(), |d| d.child(div().min_w_0().truncate().child(value.to_owned()))
                 .tooltip(dc::tooltip(value.to_owned(), None)))
-            .when(focused, |d| d.child(caret()))
+            .when(focused, |d| d.child(caret(self.motion())))
             .on_click(cx.listener(move |this, _, _, cx| this.focus_field(index, cx)));
         let label = l10n.label("Device");
         let control = if compact {
@@ -1702,7 +1706,7 @@ impl RemoteHub {
                                 .text_color(hx(if is_choice { tc.accent } else { tc.text }))
                                 .when(line.is_empty() && !focused && li == 0, |d| d.child(div().text_color(hx(tc.text_faint)).child(placeholder.to_string())))
                                 .when(!line.is_empty(), |d| d.child(line.clone()))
-                                .when(focused && !is_choice && last, |d| d.child(caret()))
+                                .when(focused && !is_choice && last, |d| d.child(caret(self.motion())))
                         }))
                         .when_some(err, |d, e| d.child(div().text_size(px(11.)).text_color(hx(tc.danger)).child(e))),
                 )
@@ -1921,7 +1925,7 @@ impl RemoteHub {
             let tone = if m.contains("fail") || m.contains("error") || m.contains("失败") || m.contains("错误") { Tone::Danger } else if m.contains("reconnected") || m.contains("saved") || m.contains("已重连") || m.contains("已保存") || m.contains("导入") { Tone::Success } else { Tone::Info };
             let (title, body) = m.split_once(" · ").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (m.clone(), String::new()));
             cards.push(dc::localized_toast(ElementId::Name(format!("remote-toast-{}", m.len()).into()), tone,
-                Locale::for_config(&self.config), title, body, Duration::from_secs(4)).into_any_element());
+                Locale::for_config(&self.config), self.motion(), title, body, Duration::from_secs(4)).into_any_element());
         }
         if cards.is_empty() {
             return None;

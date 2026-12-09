@@ -387,6 +387,8 @@ impl SettingsView {
         }
     }
 
+    fn motion(&self) -> crate::motion::Motion { crate::motion::Motion::for_config(&self.config) }
+
     fn tr<'a>(&self, text: &'a str) -> &'a str {
         Locale::for_config(&self.config).text(text)
     }
@@ -1143,7 +1145,9 @@ impl SettingsView {
                 |c, v| c.appearance.cursor_motion = v,
             ).flex_shrink_0())
             .child(self.choice_row(
-                ("Reduce motion", "Make every animation an instant change"),
+                ("Reduce motion", if !a.reduced_motion && self.motion().reduced {
+                    "Motion is reduced by your environment or desktop"
+                } else { "Keep cursors steady and remove decorative animations" }),
                 "reduced-motion", a.reduced_motion, &[(false, "Off"), (true, "On")], cx,
                 |c, v| c.appearance.reduced_motion = v,
             ).flex_shrink_0())
@@ -1734,7 +1738,7 @@ impl SettingsView {
         let searching = self.search_focus.is_focused(window);
         let content = self.search_content(&self.hk_search, &self.search_focus,
             "name, id or keys, e.g. ctrl+shift+t", compact, window, cx);
-        let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false)
+        let search = dc::input_frame("hk-search", self.tr("Find"), content, searching, false, self.motion())
             .track_focus(&self.search_focus)
             .cursor_text()
             .when(!compact, |search| search.flex_1())
@@ -1885,7 +1889,7 @@ impl SettingsView {
                         .child(keys.when(compact, |keys| keys.w_full()))
                         .child(actions.when(compact, |actions| actions.w_full()))))
                 .child(dc::chamfer(Cuts::diagonal(cut::SM), Some(c.surface), Some(stroke), Some(c.accent)))
-                .when(rec.is_some(), |d| d.child(dc::focus_ring(("hk-focus", idx))));
+                .when(rec.is_some(), |d| d.child(dc::focus_ring(("hk-focus", idx), self.motion())));
             out = out.child(row);
 
             // Conflict resolution: name every clash and offer the choices.

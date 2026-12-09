@@ -64,6 +64,12 @@ pub trait SessionControl: Send + Sync {
     fn readline_draft(&self) -> Option<String> {
         None
     }
+
+    /// One atomic snapshot: visible text and UTF-8 byte offset of the caret
+    /// within that text only. Older end-of-line editors need no changes.
+    fn readline_draft_with_cursor(&self) -> Option<(String, usize)> {
+        self.readline_draft().map(|text| { let end = text.len(); (text, end) })
+    }
 }
 
 /// What a connected session hands to the terminal view.

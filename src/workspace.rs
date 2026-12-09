@@ -367,11 +367,14 @@ impl Workspace {
     }
 
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        let motion = crate::motion::Motion::for_config(&config);
+        self.ix.motion = motion;
+        if let Some(gallery) = &self.gallery { gallery.update(cx, |g, cx| g.set_motion(motion, cx)); }
         let for_hub = config.clone();
         self.remote.update(cx, |hub, cx| hub.set_config(for_hub, cx));
         if let Some(panel) = &self.sftp {
             let locale = Locale::for_config(&config);
-            panel.update(cx, |panel, cx| panel.set_locale(locale, cx));
+            panel.update(cx, |panel, cx| panel.set_appearance(locale, motion, cx));
         }
         if config.terminal.bell != self.config.terminal.bell {
             self.clear_bell_cue();
@@ -392,7 +395,6 @@ impl Workspace {
                 }
             });
         }
-        self.ix.motion = crate::motion::Motion::new(crate::motion::reduced(&config));
         self.matcher.set_keymap(Self::keymap_for(&config));
         let configured_font = config.appearance.effective_font_size();
         // Keep temporary keyboard zoom for an unrelated settings edit.
@@ -657,7 +659,8 @@ impl Workspace {
         };
         let title = self.terminals.get(&pane).map(|t| t.read(cx).title.clone()).unwrap_or_default();
         let locale = self.locale();
-        let panel = cx.new(|cx| SftpPanel::new(pane, title, control, locale, cx));
+        let motion = self.ix.motion;
+        let panel = cx.new(|cx| SftpPanel::new(pane, title, control, locale, motion, cx));
         let sub = cx.subscribe_in(&panel, window, |this, _, ev: &SftpEvent, window, cx| match ev {
             SftpEvent::Close => {
                 this.sftp = None;
@@ -2778,8 +2781,8 @@ impl Workspace {
                 // Split chrome: every leaf keeps a 4px gutter so the design
                 // system's animated focus ring can spring in around the focused
                 // pane without being clipped or resizing the terminal.
-                let ring = (multi && *id == focused && !self.ix.motion.reduced)
-                    .then(|| crate::design::components::focus_ring(ElementId::NamedInteger("pane-ring".into(), *id)));
+                let ring = (multi && *id == focused)
+                    .then(|| crate::design::components::focus_ring(ElementId::NamedInteger("pane-ring".into(), *id), self.ix.motion));
                 let leaf = div()
                     .size_full()
                     .overflow_hidden()

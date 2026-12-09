@@ -358,15 +358,16 @@ handed to the device driver.
 
 For Telnet profiles, conversion also applies the exact group's defaults over
 the global defaults. Check the effective host and port before connecting.
-In Telnet `readline` mode you can type or paste a single text line, edit
-it with Backspace, and send it with Enter. Draft text is not sent as you
+In Telnet `readline` mode, Left/Right move by whole graphemes, Home/End jump
+to the start/end, Backspace erases before the caret, and Delete erases after
+it. Typing or pasting inserts at the caret. Press Enter to send the whole line. Draft text is not sent as you
 type or when you close the connection. Drafts are limited to 4,096 UTF-8
 bytes, and multiline paste is refused. Up/Down (or Ctrl-P/Ctrl-N) recalls
 submitted lines. Down past the newest returns to your unfinished draft;
 recalling a line never sends it. Each connection remembers at most 30
 lines or 32 KiB in memory, never on disk. Start a line with a space to
 exclude it. Hidden input is never recalled, and a remote echo change
-clears recall. Horizontal cursor movement and hex input are not supported.
+clears recall. Hex input is not supported.
 The focused terminal shows the draft
 separately from the output. Clearing it does not alter terminal text or
 scrollback. If the peer enables remote echo, previously hidden text will
@@ -381,11 +382,11 @@ configured for hex input: older imports stored them as plain `readline`, so
 the saved TOML alone cannot identify them.
 
 Telnet 配置会继承全局和直属组默认值。Readline 模式在按回车之前不会发送草稿；
-可输入或粘贴单行文本、按退格修改。草稿独立显示，不占终端行数，不写入滚动历史。
+可在光标处输入或粘贴单行文本。左右键按完整字符簇移动，Home / End 跳至行首或行尾，退格删前一个字符簇，Delete 删后一个。草稿独立显示，不占终端行数，不写入滚动历史。
 上下方向键（或 Ctrl-P / Ctrl-N）可调出已发送的行；越过最新一项就回到原草稿，
 仍须按 Enter 才发送。每个连接仅在内存中保留最多 30 行、32 KiB，不写入磁盘。
 行首加空格可跳过记录。隐藏输入不能调出，对端切换回显时清空历史。
-多行粘贴、十六进制输入和左右移动光标尚不支持。
+不支持多行粘贴和十六进制输入。
 Telnet 未加密。新转换的 `input_newlines` 是对端到终端，`output_newlines` 是终端到对端；
 原生配置没填接收换行规则时，仍保留原始接收字节。
 

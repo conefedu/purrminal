@@ -13,9 +13,26 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 use crate::i18n::Locale;
+use crate::motion::Motion;
 
 use super::tk;
 use super::tokens::{Cuts, Elevation, Spring, TypeStyle, cut, easing, mix, motion, typ};
+
+/// An actual still element, not a zero-duration repeating animation: GPUI
+/// should not request another frame or allocate an animation for this path.
+pub(crate) trait MotionFrame: IntoElement + 'static {
+    fn motion_frame(
+        self, policy: Motion, id: impl Into<ElementId>, animation: impl FnOnce() -> Animation,
+        still: f32, render: impl Fn(Self, f32) -> Self + 'static,
+    ) -> AnyElement {
+        if policy.reduced {
+            render(self, still).into_any_element()
+        } else {
+            self.with_animation(id, animation(), render).into_any_element()
+        }
+    }
+}
+impl<E: IntoElement + 'static> MotionFrame for E {}
 
 pub fn hx(c: u32) -> Hsla {
     rgb(c).into()
@@ -261,7 +278,7 @@ pub fn brackets(color: u32, arm: f32, weight: f32) -> impl IntoElement {
 /// Animated focus ring: corner brackets that spring in from 7px outside to
 /// 3px outside the host. Render it only while the host is focused; GPUI
 /// restarts the animation each time it reappears.
-pub fn focus_ring(id: impl Into<ElementId>) -> impl IntoElement {
+pub fn focus_ring(id: impl Into<ElementId>, policy: Motion) -> impl IntoElement {
     let accent = tk().c.accent;
     div()
         .absolute()
@@ -270,11 +287,10 @@ pub fn focus_ring(id: impl Into<ElementId>) -> impl IntoElement {
         .right(px(-3.))
         .bottom(px(-3.))
         .child(brackets(accent, 7., 1.5))
-        .with_animation(
-            id,
-            Animation::new(Spring::SNAPPY.settle_time()),
+        .motion_frame(
+            policy, id, || Animation::new(Spring::SNAPPY.settle_time()), 1.,
             |el, t| {
-                let d = Spring::SNAPPY.easing()(t);
+                let d = if t >= 1. { 1. } else { Spring::SNAPPY.easing()(t) };
                 let out = px(-3. - 5. * (1. - d));
                 el.top(out).left(out).right(out).bottom(out).opacity(d.clamp(0., 1.))
             },
@@ -305,7 +321,7 @@ pub struct Button {
     backdrop: u32,
     shortcut: Option<SharedString>,
     leading: Option<SharedString>,
-    focused: bool,
+    focus_motion: Option<Motion>,
     disabled: bool,
 }
 
@@ -318,7 +334,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Bu
         backdrop: tk().c.surface,
         shortcut: None,
         leading: None,
-        focused: false,
+        focus_motion: None,
         disabled: false,
     }
 }
@@ -340,8 +356,8 @@ impl Button {
         self.leading = Some(glyph.into());
         self
     }
-    pub fn focused(mut self, focused: bool) -> Self {
-        self.focused = focused;
+    pub fn focused(mut self, focused: bool, policy: Motion) -> Self {
+        self.focus_motion = focused.then_some(policy);
         self
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -399,7 +415,7 @@ impl Button {
             })
             .child(chamfer(cuts, Some(self.backdrop), stroke, if disabled { stroke } else { stroke_hover }));
         let id = self.id;
-        el.when(self.focused, |d| d.child(focus_ring(ElementId::Name(format!("{id:?}-focus").into()))))
+        el.when_some(self.focus_motion, |d, motion| d.child(focus_ring(ElementId::Name(format!("{id:?}-focus").into()), motion)))
     }
 }
 
@@ -541,13 +557,13 @@ pub fn tooltip_detail(title: impl Into<SharedString>, shortcut: Option<&str>, de
 
 /// A toast: tone strip, title, body, auto-dismiss progress. `elapsed` in 0..=1
 /// draws the countdown bar; the enter motion slides from the right.
-pub fn toast(id: impl Into<ElementId>, tone: Tone, title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration) -> impl IntoElement {
-    localized_toast(id, tone, Locale::English, title, body, lifetime)
+pub fn toast(id: impl Into<ElementId>, tone: Tone, policy: Motion, title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration) -> impl IntoElement {
+    localized_toast(id, tone, Locale::English, policy, title, body, lifetime)
 }
 
 /// The owning window supplies its locale; sibling windows can differ.
 pub(crate) fn localized_toast(
-    id: impl Into<ElementId>, tone: Tone, locale: Locale,
+    id: impl Into<ElementId>, tone: Tone, locale: Locale, policy: Motion,
     title: impl Into<SharedString>, body: impl Into<SharedString>, lifetime: Duration,
 ) -> impl IntoElement {
     let c = tk().c;
@@ -580,7 +596,7 @@ pub(crate) fn localized_toast(
                 .child(text_style(div(), typ::BODY).text_color(rgb(c.text)).font_weight(FontWeight::MEDIUM).child(title.into()))
                 .child(text_style(div(), typ::SMALL).text_color(rgb(c.text_muted)).child(body.into())),
         )
-        .child(
+        .when(!policy.reduced, |card| card.child(
             div()
                 .absolute()
                 .left(px(3.))
@@ -594,17 +610,16 @@ pub(crate) fn localized_toast(
                     Animation::new(lifetime),
                     |el, d| el.w(relative(1. - d)),
                 ),
-        );
-    div().child(card).with_animation(
-        id,
-        Animation::new(motion::SLOW).with_easing(easing::enter),
+        ));
+    div().child(card).motion_frame(
+        policy, id, || Animation::new(motion::SLOW).with_easing(easing::enter), 1.,
         |el, d| el.ml(px(40. * (1. - d))).opacity(d),
     )
 }
 
 /// Text input frame. `content` is the editable text element (for example a
 /// `line_edit` run); the frame supplies label, chamfer and focus treatment.
-pub fn input_frame(id: impl Into<ElementId>, label: impl AsRef<str>, content: impl IntoElement, focused: bool, invalid: bool) -> Stateful<Div> {
+pub fn input_frame(id: impl Into<ElementId>, label: impl AsRef<str>, content: impl IntoElement, focused: bool, invalid: bool, policy: Motion) -> Stateful<Div> {
     let c = tk().c;
     let id: ElementId = id.into();
     let stroke = if invalid { c.danger } else if focused { c.accent } else { c.line_strong };
@@ -623,14 +638,13 @@ pub fn input_frame(id: impl Into<ElementId>, label: impl AsRef<str>, content: im
         .child(div().w(px(1.)).h(px(12.)).bg(rgb(c.line)))
         .child(text_style(div(), typ::BODY).flex_1().min_w_0().text_color(rgb(c.text)).child(content))
         .child(chamfer(Cuts::diagonal(cut::SM), Some(c.surface), Some(stroke), Some(if focused || invalid { stroke } else { c.text_faint })))
-        .when(focused, |d| d.child(focus_ring(ElementId::Name(format!("{id:?}-ring").into()))))
+        .when(focused, |d| d.child(focus_ring(ElementId::Name(format!("{id:?}-ring").into()), policy)))
 }
 
 /// A blinking block caret for input demos and prompts.
-pub fn caret(id: impl Into<ElementId>) -> impl IntoElement {
-    div().w(px(7.)).h(px(15.)).bg(rgb(tk().c.accent)).with_animation(
-        id,
-        Animation::new(Duration::from_millis(1100)).repeat(),
+pub fn caret(id: impl Into<ElementId>, policy: Motion) -> impl IntoElement {
+    div().w(px(7.)).h(px(15.)).bg(rgb(tk().c.accent)).motion_frame(
+        policy, id, || Animation::new(Duration::from_millis(1100)).repeat(), 0.,
         |el, d| el.opacity(if d < 0.55 { 1. } else { 0.15 }),
     )
 }
@@ -744,7 +758,7 @@ pub fn readout(key: impl AsRef<str>, value: impl Into<SharedString>) -> Div {
 }
 
 /// Toggle switch drawn as a sliding plate.
-pub fn toggle(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+pub fn toggle(id: impl Into<ElementId>, on: bool, policy: Motion) -> Stateful<Div> {
     let c = tk().c;
     let id: ElementId = id.into();
     div()
@@ -764,11 +778,11 @@ pub fn toggle(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
                 .w(px(12.))
                 .h(px(12.))
                 .bg(rgb(if on { c.accent } else { c.text_faint }))
-                .with_animation(
-                    ElementId::Name(format!("{id:?}-{on}").into()),
-                    Animation::new(Spring::SNAPPY.settle_time()),
+                .motion_frame(
+                    policy, ElementId::Name(format!("{id:?}-{on}").into()),
+                    || Animation::new(Spring::SNAPPY.settle_time()), 1.,
                     move |el, t| {
-                        let d = Spring::SNAPPY.easing()(t);
+                        let d = if t >= 1. { 1. } else { Spring::SNAPPY.easing()(t) };
                         let (a, b) = if on { (2., 18.) } else { (18., 2.) };
                         el.left(px(a + (b - a) * d))
                     },
@@ -789,6 +803,43 @@ pub fn meter(fraction: f32, segments: usize, tone: Tone) -> Div {
 mod tests {
     use super::{Locale, Tone, caps};
     use gpui::SharedString;
+
+    #[test]
+    fn reduced_motion_uses_the_still_phase_without_instantiating_a_clock() {
+        use gpui::{Div, div};
+        use std::{cell::Cell, rc::Rc};
+        use super::{Motion, MotionFrame};
+
+        let phase = Rc::new(Cell::new(None));
+        let track = phase.clone();
+        let mut el = div().motion_frame(Motion::new(true), "sample",
+            || panic!("a still surface shouldn't create a GPUI animation"), 0.5,
+            move |el, t| { track.set(Some(t)); el });
+        assert_eq!(phase.get(), Some(0.5));
+        assert!(el.downcast_mut::<Div>().is_some(), "no AnimationElement to schedule a frame");
+    }
+
+    #[test]
+    fn sibling_windows_independently_build_static_or_animated_elements() {
+        use super::{Motion, caret, focus_ring, localized_toast};
+        use crate::design::mark::hero;
+        use gpui::{AnimationElement, Div, IntoElement};
+        use std::time::Duration;
+
+        for reduce in [true, false, true] {
+            let policy = Motion::new(reduce);
+            for mut element in [
+                caret("caret", policy).into_any_element(),
+                focus_ring("ring", policy).into_any_element(),
+                hero("mark", 64., policy),
+                localized_toast("saved", Tone::Success, Locale::SimplifiedChinese, policy,
+                    "已保存", "工作区", Duration::from_secs(4)).into_any_element(),
+            ] {
+                assert_eq!(element.downcast_mut::<Div>().is_some(), reduce);
+                assert_eq!(element.downcast_mut::<AnimationElement<Div>>().is_some(), !reduce);
+            }
+        }
+    }
 
     #[test]
     fn tone_washes_stay_between_surface_and_tone() {

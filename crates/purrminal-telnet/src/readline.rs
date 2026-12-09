@@ -1,5 +1,5 @@
-//! End-of-line editor with private, per-connection command recall.
-//! No horizontal cursor movement, completion, hex decoding, or remote redraw.
+//! Grapheme-aware local line editor with private, per-connection command recall.
+//! No completion, hex decoding, or remote redraw.
 //! All state, including split UTF-8 and bracketed-paste frames, is per session.
 
 use std::{collections::VecDeque, io};
@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 const LIMIT: usize = 4096;
 const HISTORY_LINES: usize = 30;
 const HISTORY_BYTES: usize = 32 * 1024;
+#[cfg(test)]
 const BEGIN: &[u8] = b"\x1b[200~";
 const END: &[u8] = b"\x1b[201~";
 const TOO_LONG: &[u8] =
@@ -25,6 +26,37 @@ pub(crate) enum Output<'a> {
     /// The line's socket write succeeded. Recheck ECHO before local display.
     Committed(&'a [u8]),
     Peer(&'a [u8]),
+}
+
+#[derive(Clone, Copy)]
+enum Key { Older, Newer, Left, Right, Home, End, Delete, Backspace }
+
+#[derive(Clone, Copy)]
+enum Escape { Start, Csi, Ss3, Tilde(Key), Paste(usize) }
+enum EscapeResult { Pending(Escape), Key(Key), Paste, Invalid }
+
+impl Escape {
+    fn step(self, b: u8) -> EscapeResult {
+        use EscapeResult::{Invalid, Key as Edit, Pending};
+        match (self, b) {
+            (Self::Start, b'[') => Pending(Self::Csi),
+            (Self::Start, b'O') => Pending(Self::Ss3),
+            (Self::Csi | Self::Ss3, b'A') => Edit(Key::Older),
+            (Self::Csi | Self::Ss3, b'B') => Edit(Key::Newer),
+            (Self::Csi | Self::Ss3, b'C') => Edit(Key::Right),
+            (Self::Csi | Self::Ss3, b'D') => Edit(Key::Left),
+            (Self::Csi | Self::Ss3, b'H') => Edit(Key::Home),
+            (Self::Csi | Self::Ss3, b'F') => Edit(Key::End),
+            (Self::Csi, b'1' | b'7') => Pending(Self::Tilde(Key::Home)),
+            (Self::Csi, b'4' | b'8') => Pending(Self::Tilde(Key::End)),
+            (Self::Csi, b'3') => Pending(Self::Tilde(Key::Delete)),
+            (Self::Tilde(key), b'~') => Edit(key),
+            (Self::Csi, b'2') => Pending(Self::Paste(0)),
+            (Self::Paste(i @ 0..=1), b'0') => Pending(Self::Paste(i + 1)),
+            (Self::Paste(2), b'~') => EscapeResult::Paste,
+            _ => Invalid,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -62,7 +94,7 @@ struct History {
     lines: VecDeque<String>,
     bytes: usize,
     // Index into oldest-first lines + the user's original, unsubmitted draft.
-    browsing: Option<(usize, String)>,
+    browsing: Option<(usize, String, usize)>,
 }
 
 impl History {
@@ -77,30 +109,31 @@ impl History {
         self.bytes += line.len();
     }
 
-    fn navigate(&mut self, older: bool, draft: &str) -> Option<String> {
+    fn navigate(&mut self, older: bool, draft: &str, cursor: usize) -> Option<(String, usize)> {
         let len = self.lines.len();
         if len == 0 { return None; }
         if self.browsing.is_none() {
             if !older { return None; }
-            self.browsing = Some((len, draft.to_owned()));
+            self.browsing = Some((len, draft.to_owned(), cursor));
         }
-        let (index, _) = self.browsing.as_mut()?;
+        let (index, _, _) = self.browsing.as_mut()?;
         if older {
             if *index == 0 { return None; }
             *index -= 1;
         } else {
             *index += 1;
             if *index == len {
-                return self.browsing.take().map(|(_, original)| original);
+                return self.browsing.take().map(|(_, original, cursor)| (original, cursor));
             }
         }
-        self.lines.get(*index).cloned()
+        self.lines.get(*index).map(|line| (line.clone(), line.len()))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Readline {
     draft: String,
+    cursor: usize, // UTF-8 byte offset at a grapheme boundary of the editable segment
     history: History,
     // Sticky until Enter/clear. Never record a partly concealed line, even
     // after backspacing over hidden glyphs. Never navigate while editing one.
@@ -119,8 +152,7 @@ pub(crate) struct Readline {
     partial_len: usize,
     // ESC [ starts both ordinary arrows and a bracketed paste; ESC O
     // starts application-mode arrows but must never start a paste.
-    begin_match: usize,
-    application_arrow: bool,
+    escape: Option<Escape>,
     frame: Option<PasteFrame>,
     blocked: bool,
     saw_cr: bool,
@@ -133,6 +165,7 @@ impl Readline {
             // Even a late opt-in must not re-echo text already handled by
             // the legacy terminal view.
             self.suppress_draft();
+            self.cursor = self.draft.len();
         }
     }
 
@@ -142,6 +175,7 @@ impl Readline {
             // history or saved browsing draft may cross that boundary.
             self.history = History::default();
             self.suppress_draft();
+            self.cursor = self.draft.len();
             self.echo_revision = revision;
         }
     }
@@ -149,7 +183,7 @@ impl Readline {
     fn suppress_draft(&mut self) {
         self.hidden_prefix = self.draft.len();
         self.private_line |= !self.draft.is_empty();
-        if self.partial_len != 0 || self.begin_match != 0 || self.frame.is_some() {
+        if self.partial_len != 0 || self.escape.is_some() || self.frame.is_some() {
             self.staged_hidden = true;
         }
     }
@@ -159,14 +193,18 @@ impl Readline {
             .then(|| &self.draft[self.hidden_prefix..])
     }
 
+    pub(crate) fn visible_cursor(&self) -> usize {
+        self.cursor.saturating_sub(self.hidden_prefix)
+    }
+
     /// Raw clipboard *text*, before terminal paste encoding. Rejections are
     /// atomic, including lone and trailing newlines. No prefix is sent/added.
-    /// Returns whether the caller should locally echo this exact text.
-    pub(crate) fn paste(&mut self, text: &str, echo: bool) -> io::Result<bool> {
+    /// Return trusted legacy echo/redraw, not peer output.
+    pub(crate) fn paste(&mut self, text: &str, echo: bool) -> io::Result<Vec<u8>> {
         if text.is_empty() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
-        if self.blocked || self.partial_len != 0 || self.begin_match != 0 || self.frame.is_some() {
+        if self.blocked || self.partial_len != 0 || self.escape.is_some() || self.frame.is_some() {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "finish or clear the current line first"));
         }
         if text.len() > LIMIT - self.draft.len() {
@@ -175,21 +213,60 @@ impl Readline {
         if text.chars().any(char::is_control) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "paste must not contain line breaks or control characters"));
         }
-        self.append(text, echo);
+        let mut local = Vec::new();
+        self.insert(text, echo, &mut local);
         self.saw_cr = false;
-        Ok(echo && !self.view_owned)
+        Ok(local)
     }
 
-    fn append(&mut self, text: &str, echo: bool) {
-        self.draft.push_str(text);
+    fn width(&self, start: usize, end: usize) -> usize {
+        UnicodeWidthStr::width(&self.draft[start..end])
+    }
+
+    /// For legacy terminal-stream feedback only. Keep all motion relative to
+    /// the visible, self-owned text, never move into the peer prompt/hidden prefix.
+    fn start_rewrite(&self, local: &mut Vec<u8>) -> usize {
+        local.extend(std::iter::repeat_n(8, self.width(self.hidden_prefix, self.cursor)));
+        self.width(self.hidden_prefix, self.draft.len())
+    }
+
+    fn finish_rewrite(&self, old_width: usize, local: &mut Vec<u8>) {
+        let text = &self.draft[self.hidden_prefix..];
+        let width = UnicodeWidthStr::width(text);
+        local.extend_from_slice(text.as_bytes());
+        local.extend(std::iter::repeat_n(b' ', old_width.saturating_sub(width)));
+        local.extend(std::iter::repeat_n(8, old_width.max(width).saturating_sub(self.width(self.hidden_prefix, self.cursor))));
+    }
+
+    fn snap_cursor(&mut self, floor: usize) {
+        // Inserting a joining character, or deleting between two clusters,
+        // can form a *new* grapheme across the old cursor on either side.
+        if self.cursor != self.draft.len() && self.cursor != floor {
+            let p = self.cursor - floor;
+            self.cursor = self.draft[floor..].grapheme_indices(true)
+                .find(|(i, _)| *i >= p).map_or(self.draft.len(), |(i, _)| floor + i);
+        }
+    }
+
+    fn insert(&mut self, text: &str, echo: bool, local: &mut Vec<u8>) {
+        if text.is_empty() { return; }
+        if echo { self.cursor = self.cursor.max(self.hidden_prefix); }
+        let at_end = self.cursor == self.draft.len();
+        let redraw = (echo && !self.view_owned && !at_end).then(|| self.start_rewrite(local));
+        self.draft.insert_str(self.cursor, text);
+        self.cursor += text.len();
         if !echo {
             self.hidden_prefix = self.draft.len();
-            self.private_line |= !text.is_empty();
+            self.private_line = true;
         }
+        self.snap_cursor(if echo { self.hidden_prefix } else { 0 });
+        if let Some(width) = redraw { self.finish_rewrite(width, local); }
+        else if echo && !self.view_owned { local.extend_from_slice(text.as_bytes()); }
     }
 
     fn clear(&mut self) {
         self.draft.clear();
+        self.cursor = 0;
         self.hidden_prefix = 0;
         self.history.browsing = None;
         self.private_line = false;
@@ -207,23 +284,75 @@ impl Readline {
     }
 
     fn erase_to(&mut self, cut: usize, echo: bool, local: &mut Vec<u8>) {
+        // Used for tail backspace, clear, and history replacement.
         if echo && !self.view_owned {
+            local.extend_from_slice(&self.draft.as_bytes()[self.cursor.max(self.hidden_prefix)..]);
             let visible = &self.draft[cut.max(self.hidden_prefix)..];
             for _ in 0..UnicodeWidthStr::width(visible) {
                 local.extend_from_slice(b"\x08 \x08");
             }
         }
         self.draft.truncate(cut);
+        self.cursor = cut;
         self.hidden_prefix = self.hidden_prefix.min(cut);
     }
 
     fn recall(&mut self, older: bool, echo: bool, local: &mut Vec<u8>) {
         if self.blocked || !echo || self.private_line { return; }
-        if let Some(line) = self.history.navigate(older, &self.draft) {
+        if let Some((line, cursor)) = self.history.navigate(older, &self.draft, self.cursor) {
             self.erase_to(0, true, local);
-            if !self.view_owned { local.extend_from_slice(line.as_bytes()); }
+            if !self.view_owned {
+                local.extend_from_slice(line.as_bytes());
+                local.extend(std::iter::repeat_n(8, UnicodeWidthStr::width(&line[cursor..])));
+            }
             self.draft = line;
+            self.cursor = cursor;
         }
+    }
+
+    fn edit(&mut self, key: Key, echo: bool, local: &mut Vec<u8>) {
+        if self.blocked { return; }
+        if matches!(key, Key::Older | Key::Newer) {
+            self.recall(matches!(key, Key::Older), echo, local);
+            return;
+        }
+        let floor = if echo { self.hidden_prefix } else { 0 };
+        self.cursor = self.cursor.max(floor);
+        let prev = |floor: usize| self.draft[floor..self.cursor].grapheme_indices(true)
+            .next_back().map_or(floor, |(i, _)| floor + i);
+        let next = || self.draft[self.cursor..].graphemes(true).next().map_or(self.cursor, |g| self.cursor + g.len());
+        let dest = match key {
+            Key::Home => floor,
+            Key::End => self.draft.len(),
+            Key::Left => prev(floor),
+            Key::Right => next(),
+            Key::Backspace | Key::Delete => {
+                let (from, to) = if matches!(key, Key::Backspace) {
+                    // Preserve backspace across a previously concealed prefix,
+                    // without drawing its contents or erasing the peer prompt.
+                    (prev(if self.cursor == floor { 0 } else { floor }), self.cursor)
+                } else { (self.cursor, next()) };
+                if from == to { return; }
+                if to == self.draft.len() && self.cursor == to {
+                    self.erase_to(from, echo, local);
+                } else {
+                    let old = (echo && !self.view_owned).then(|| self.start_rewrite(local));
+                    let hidden_removed = self.hidden_prefix.min(to).saturating_sub(from);
+                    self.draft.replace_range(from..to, "");
+                    self.hidden_prefix -= hidden_removed;
+                    self.cursor = from;
+                    self.snap_cursor(if echo { self.hidden_prefix } else { 0 });
+                    if let Some(width) = old { self.finish_rewrite(width, local); }
+                }
+                return;
+            }
+            Key::Older | Key::Newer => unreachable!(),
+        };
+        if echo && !self.view_owned {
+            if dest < self.cursor { local.extend(std::iter::repeat_n(8, self.width(dest, self.cursor))); }
+            else { local.extend_from_slice(&self.draft.as_bytes()[self.cursor..dest]); }
+        }
+        self.cursor = dest;
     }
 
     /// Dropping this editor (including at EOF) never flushes a draft.
@@ -252,40 +381,28 @@ impl Readline {
                         if !self.blocked {
                             let text = std::str::from_utf8(&frame.text).ok();
                             if let Some(s) = text.filter(|s| !frame.refused && !s.chars().any(char::is_control)) {
-                                self.append(s, echo && !self.staged_hidden);
-                                if echo && !self.staged_hidden && !self.view_owned { local.extend_from_slice(s.as_bytes()); }
+                                self.insert(s, echo && !self.staged_hidden, &mut local);
                             } else {
                                 local.extend_from_slice(BAD_PASTE);
                                 // Only the legacy echo shares the notice's cursor.
-                                if !self.view_owned { self.hidden_prefix = self.draft.len(); }
+                                if !self.view_owned { self.hidden_prefix = self.draft.len(); self.cursor = self.draft.len(); }
                             }
                         }
                         self.staged_hidden = false;
                     }
                     continue;
                 }
-                if self.begin_match != 0 {
-                    if self.begin_match == 1 && b == b'O' {
-                        self.begin_match = 2;
-                        self.application_arrow = true;
-                        continue;
-                    }
-                    if self.begin_match == 2 && matches!(b, b'A' | b'B') {
-                        self.begin_match = 0;
-                        self.recall(b == b'A', echo && !self.staged_hidden, &mut local);
-                        self.staged_hidden = false;
-                        continue;
-                    }
-                    if !self.application_arrow && b == BEGIN[self.begin_match] {
-                        self.begin_match += 1;
-                        if self.begin_match == BEGIN.len() {
-                            self.begin_match = 0;
-                            self.frame = Some(PasteFrame::default());
+                if let Some(escape) = self.escape.take() {
+                    match escape.step(b) {
+                        EscapeResult::Pending(next) => { self.escape = Some(next); continue; }
+                        EscapeResult::Paste => { self.frame = Some(PasteFrame::default()); continue; }
+                        EscapeResult::Key(key) => {
+                            self.edit(key, echo && !self.staged_hidden, &mut local);
+                            self.staged_hidden = false;
+                            continue;
                         }
-                        continue;
+                        EscapeResult::Invalid => self.reject(UNSUPPORTED, &mut local),
                     }
-                    self.begin_match = 0;
-                    self.reject(UNSUPPORTED, &mut local);
                 }
                 if b == b'\n' && self.saw_cr {
                     self.saw_cr = false;
@@ -297,8 +414,7 @@ impl Readline {
                 }
                 match b {
                     0x1b => {
-                        self.begin_match = 1;
-                        self.application_arrow = false;
+                        self.escape = Some(Escape::Start);
                         self.staged_hidden = !echo;
                     }
                     3 | 21 => { // Ctrl-C cancels; Ctrl-U kills the entire line.
@@ -338,12 +454,13 @@ impl Readline {
                         }
                     }
                     _ if self.blocked => {}
-                    16 | 14 => self.recall(b == 16, echo, &mut local), // Ctrl-P / Ctrl-N
-                    8 | 127 => {
-                        if let Some((cut, _)) = self.draft.grapheme_indices(true).next_back() {
-                            self.erase_to(cut, echo, &mut local);
-                        }
-                    }
+                    16 => self.edit(Key::Older, echo, &mut local),
+                    14 => self.edit(Key::Newer, echo, &mut local),
+                    1 => self.edit(Key::Home, echo, &mut local),
+                    5 => self.edit(Key::End, echo, &mut local),
+                    2 => self.edit(Key::Left, echo, &mut local),
+                    6 => self.edit(Key::Right, echo, &mut local),
+                    8 | 127 => self.edit(Key::Backspace, echo, &mut local),
                     0..=31 => self.reject(UNSUPPORTED, &mut local),
                     _ => {
                         if self.partial_len == 0 {
@@ -351,19 +468,15 @@ impl Readline {
                         }
                         self.partial[self.partial_len] = b;
                         self.partial_len += 1;
-                        match std::str::from_utf8(&self.partial[..self.partial_len]) {
+                        let partial = self.partial;
+                        match std::str::from_utf8(&partial[..self.partial_len]) {
                             Ok(s) => {
                                 if s.chars().any(char::is_control) {
                                     self.reject(UNSUPPORTED, &mut local);
                                 } else if s.len() > LIMIT - self.draft.len() {
                                     self.reject(TOO_LONG, &mut local);
                                 } else {
-                                    self.draft.push_str(s);
-                                    if !echo || self.staged_hidden {
-                                        self.hidden_prefix = self.draft.len();
-                                        self.private_line = true;
-                                    }
-                                    else if !self.view_owned { local.extend_from_slice(s.as_bytes()); }
+                                    self.insert(s, echo && !self.staged_hidden, &mut local);
                                     self.partial_len = 0;
                                     self.staged_hidden = false;
                                 }
@@ -433,7 +546,7 @@ mod tests {
     #[test]
     fn invalid_keyboard_input_never_submits_a_truncated_line() {
         for unsupported in [
-            b"ab\xffcd".as_slice(), b"ab\xc3", b"ab\xe2(\xa1", b"x\x1b[Cfoo",
+            b"ab\xffcd".as_slice(), b"ab\xc3", b"ab\xe2(\xa1", b"x\x1b[Zfoo",
             b"x\x1bOPfoo", b"x\0foo", b"ab\xc2\x85cd",
         ] {
             let mut r = Readline::default();
@@ -455,18 +568,18 @@ mod tests {
     #[test]
     fn typed_paste_rejects_atomically_and_preserves_source_and_draft() {
         let mut r = Readline::default();
-        assert!(!r.paste("key", false).unwrap());
+        assert!(r.paste("key", false).unwrap().is_empty());
         for text in ["\n", "x\r", "\r\ny", "x\x1b[201~y", "x\0y", "a\u{0085}b", "\x7f"] {
             assert_eq!(r.paste(text, true).unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert_eq!(&r.draft, "key");
         }
         assert_eq!(r.paste(&"a".repeat(LIMIT - 2), true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(r.paste("我", true).unwrap());
+        assert_eq!(r.paste("我", true).unwrap(), "我".as_bytes());
         assert_eq!(feed(&mut r, b"\r", false).1, ["key我\n".as_bytes()]);
         feed(&mut r, &[0xc3], true);
         assert_eq!(r.paste("later", true).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         feed(&mut r, &[0xa9], false);
-        assert!(!r.paste("", false).unwrap());
+        assert!(r.paste("", false).unwrap().is_empty());
         assert_eq!(feed(&mut r, b"\r", false).1, ["é\n".as_bytes()]);
     }
 
@@ -502,7 +615,7 @@ mod tests {
         r.own_view();
         assert_eq!(feed(&mut r, "A我e\u{301}\x7f".as_bytes(), true), (vec![], vec![]));
         assert_eq!(r.visible_draft(), Some("A我"));
-        assert!(!r.paste("!", true).unwrap());
+        assert!(r.paste("!", true).unwrap().is_empty());
         assert_eq!(feed(&mut r, b"\x15", true), (vec![], vec![]));
         assert_eq!(r.visible_draft(), None);
         feed(&mut r, b"once", true);
@@ -627,4 +740,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cursor_keys_insert_and_delete_at_graphemes_for_every_byte_split() {
+        let input = "A👩‍💻e\u{301}Z\x1bOD\x1b[D\x1b[3~\x08\x1b[200~色\x1b[201~\x1b[H(\x1bOF)\r".as_bytes();
+        for cut in 0..=input.len() {
+            let mut r = Readline::default();
+            r.own_view();
+            let (_, mut lines) = feed(&mut r, &input[..cut], true);
+            lines.extend(feed(&mut r, &input[cut..], true).1);
+            assert_eq!(lines, ["(A色Z)\n".as_bytes()], "split {cut}");
+        }
+        // An insertion can join into *following* text. Keep the cursor on a
+        // whole cluster; deleting next/back never leaves a dangling sequence.
+        let mut r = Readline::default();
+        r.own_view();
+        feed(&mut r, "👩💻X\x01\x06".as_bytes(), true);
+        r.paste("\u{200d}", true).unwrap();
+        assert_eq!((r.draft.as_str(), r.cursor), ("👩‍💻X", "👩‍💻".len()));
+        assert_eq!(feed(&mut r, b"\x7f\r", true).1, [b"X\n"]);
+        // Removing the separating letter makes a single flag at the splice.
+        feed(&mut r, "🇦X🇧!\x01\x06\x1b[3~".as_bytes(), true);
+        assert_eq!((r.draft.as_str(), r.cursor), ("🇦🇧!", "🇦🇧".len()));
+    }
+
+    #[test]
+    fn history_restores_exact_draft_caret_and_hidden_prefix_never_enters_redraw() {
+        let mut r = Readline::default();
+        r.own_view();
+        feed(&mut r, b"old\rabcd\x02\x02\x10\x01\x1b[3~\x0e", true);
+        assert_eq!((r.visible_draft(), r.visible_cursor()), (Some("abcd"), 2));
+        assert_eq!(feed(&mut r, b"!\r", true).1, [b"ab!cd\n"]);
+
+        let mut r = Readline::default();
+        feed(&mut r, b"HIDDEN\x02\x02", false);
+        r.sync_echo(2);
+        let (local, wire) = feed(&mut r, b"abcd\x01\x06\x1b[3~X\x10\r", true);
+        assert!(!local.windows(3).any(|part| part == b"HID" || part == b"DEN"));
+        assert_eq!(wire, [b"HIDDENaXcd\n"]);
+        assert!(r.history.lines.is_empty());
+    }
+
+    #[test]
+    fn legacy_redraw_paste_and_clear_do_not_touch_the_prompt() {
+        let mut r = Readline::default();
+        let mut screen = b"prompt> ".to_vec();
+        let prompt = screen.len();
+        let mut x = prompt;
+        fn display(screen: &mut Vec<u8>, x: &mut usize, floor: usize, bytes: &[u8]) {
+            for &b in bytes {
+                match b {
+                    8 => { assert!(*x > floor, "backspace touched prompt"); *x -= 1; }
+                    b' '..=b'~' => {
+                        if *x == screen.len() { screen.push(b); }
+                        else { screen[*x] = b; }
+                        *x += 1;
+                    }
+                    _ => panic!("unexpected terminal control {b}"),
+                }
+            }
+        }
+        for (key, paste) in [
+            (b"ABCDE".as_slice(), ""), (b"\x1b[1~\x1b[C", ""), (b"", "xy"),
+            (b"\x1b[3~\x7f", ""), (b"\x1b[4~!", ""), (b"\x02\x02\x15", ""),
+        ] {
+            let (local, lines) = feed(&mut r, key, true);
+            assert!(lines.is_empty());
+            display(&mut screen, &mut x, prompt, &local);
+            let local = r.paste(paste, true).unwrap();
+            display(&mut screen, &mut x, prompt, &local);
+            assert_eq!(&screen[..prompt], b"prompt> ");
+            assert_eq!(std::str::from_utf8(&screen[prompt..]).unwrap().trim_end(), r.draft);
+            assert_eq!(x - prompt, r.cursor);
+        }
+    }
+
 }
