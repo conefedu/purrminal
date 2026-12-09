@@ -675,38 +675,59 @@ impl Importer {
         let Some(map) = get(root, "hotkeys").and_then(Value::as_mapping) else {
             return;
         };
-        let default = purrminal_keymap::default_keymap(platform);
-        for (k, v) in map {
-            let Some(action) = k.as_str() else { continue };
-            let Some(items) = v.as_sequence() else {
-                // `profile`, `profile-selectors` etc. are nested maps keyed by id.
-                if let Some(nested) = v.as_mapping() {
-                    for (pid, seq) in nested {
-                        if let (Some(pid), Some(seq)) = (pid.as_str(), seq.as_sequence()) {
-                            if pid != "__nonStructural" {
-                                let hk = parse_items(seq);
-                                if !hk.is_empty() {
-                                    cfg.hotkeys.insert(format!("{action}.{pid}"), hk);
-                                }
-                            }
-                        }
-                    }
-                }
+        self.hotkey_branch(map, None, cfg, &purrminal_keymap::default_keymap(platform));
+    }
+
+    // Tabby v1.0.238 HotkeysService.getHotkeysConfigRecursive treats a
+    // scalar string as one alternative and recursively joins namespace keys.
+    // Arrays inside the alternatives list are ordered multi-stroke chords.
+    fn hotkey_branch(
+        &mut self,
+        map: &serde_yaml::Mapping,
+        prefix: Option<&str>,
+        cfg: &mut Config,
+        default: &purrminal_keymap::Keymap,
+    ) {
+        for (key, value) in map {
+            let Some(key) = key.as_str() else { continue };
+            if key == "__nonStructural" {
                 continue;
-            };
-            let hk = parse_items(items);
-            let parsed: Vec<_> = hk
-                .iter()
-                .filter_map(|h| purrminal_keymap::KeySequence::from_strokes(h.strokes()).ok())
-                .collect();
-            if parsed.len() != hk.len() {
-                self.warn(format!(
-                    "hotkey {action}: some bindings could not be parsed"
-                ));
             }
-            // Only store real overrides to keep the TOML short.
-            if default.get(action) != parsed.as_slice() {
-                cfg.hotkeys.insert(action.to_string(), hk);
+            if key == "<<" {
+                self.warn("hotkeys: YAML merge keys were not imported; expand them in a separate copy before importing");
+                continue;
+            }
+            let action = match prefix {
+                Some(prefix) => format!("{prefix}.{key}"),
+                None => key.to_owned(),
+            };
+            if let Value::Mapping(branch) = value {
+                self.hotkey_branch(branch, Some(&action), cfg, default);
+                continue;
+            }
+            let items = match value {
+                Value::Sequence(items) => items.as_slice(),
+                Value::Null => &[],
+                _ => std::slice::from_ref(value),
+            };
+            let mut bindings = Vec::new();
+            let mut parsed = Vec::new();
+            for item in items {
+                let Some(binding) = hotkey_binding(item) else { continue };
+                if let Ok(sequence) = purrminal_keymap::KeySequence::from_strokes(binding.strokes()) {
+                    bindings.push(binding);
+                    parsed.push(sequence);
+                }
+            }
+            if bindings.len() != items.len() {
+                self.warn(format!("hotkey {action}: skipped invalid bindings in full; use a keystroke string or a list of keystroke strings for each alternative"));
+            }
+            // Keep an explicit disable, even for an action that the core
+            // keymap doesn't bind: the desktop may add its own default.
+            if bindings.is_empty() || default.get(&action) != parsed.as_slice() {
+                cfg.hotkeys.insert(action, bindings);
+            } else {
+                cfg.hotkeys.remove(&action);
             }
         }
     }
@@ -1098,19 +1119,15 @@ impl Importer {
     }
 }
 
-fn parse_items(items: &[Value]) -> Vec<Hotkey> {
-    items
-        .iter()
-        .filter_map(|i| match i {
-            Value::String(s) => Some(Hotkey::Single(s.clone())),
-            Value::Sequence(v) => {
-                let v: Vec<String> = v
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect();
-                (!v.is_empty()).then_some(Hotkey::Sequence(v))
-            }
-            _ => None,
-        })
-        .collect()
+/// Never filter out a bad stroke inside a chord: doing so can activate an
+/// entirely different (shorter) shortcut, e.g. on a destructive action.
+fn hotkey_binding(item: &Value) -> Option<Hotkey> {
+    match item {
+        Value::String(key) => Some(Hotkey::Single(key.clone())),
+        Value::Sequence(strokes) if !strokes.is_empty() => {
+            let keys: Option<Vec<_>> = strokes.iter().map(|v| v.as_str().map(str::to_owned)).collect();
+            keys.map(Hotkey::Sequence)
+        }
+        _ => None,
+    }
 }
