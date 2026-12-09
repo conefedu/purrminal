@@ -74,9 +74,9 @@ EXE 摘要与 PE32+ / AMD64 标识、该提交的说明书和已知许可文本�
 用 `python3 tools/check-windows-preview-cli-smoke.py` 检查启动门槛（需 PowerShell 7.2+ 和 rustc）。
 Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE 通过。
 
-### macOS 本机预览（原生运行仍待验证）
+### macOS Apple Silicon：原生构建和 PTY 已通过，预览包未通过
 
-[macOS 预览说明](macos-preview.md)提供 Apple Silicon 与 Intel 两种单架构构建入口。脚本以原生工作区测试、PTY 输入回执、包内二进制架构、解包后本地签名验证和 `--help` 为打包门槛。本次 Linux 合成包回归只验收打包工具，包括失败时不交付及离线校验；不代表已在 Mac 上构建/交互、已通过发行签名或已公证。
+[首次原生运行](https://github.com/conefedu/purrminal/actions/runs/48233914431)在 [33282e4](https://github.com/conefedu/purrminal/commit/33282e443e756066588735dbdbcdd41ce6ce87f0) 构建了只链接系统库的 ARM64 release 可执行文件，三个子进程 PTY 测试通过。工作区命令随后在应用测试目标遇到快捷键回归（398 通过、1 失败、10 忽略），未进入本地签名、解包 CLI 或 ZIP 阶段。[macOS 预览说明](macos-preview.md#首次原生结果)列出具体用例。Intel、原生窗口、IME 和正式签名／公证仍未验收。
 
 ### Ubuntu 24.04：OpenSSH 与 X11 分屏实测
 

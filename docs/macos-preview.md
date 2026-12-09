@@ -27,6 +27,12 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 
 日志分别记录原生 release 构建、三个指定 PTY 测试、工作区测试命令、解包后的签名与 CLI 验证、最终 ZIP 摘要。只把实际出现的成功记录算作对应提交的证据；这不证明每个可选 OpenSSH / 串口用例都实际运行。即使全部通过，也不是 Intel 机器、Finder 启动、图形界面、输入法、正式签名或公证的验收。
 
+### 首次原生结果
+
+[Apple Silicon 实测](https://github.com/conefedu/purrminal/actions/runs/48233914431)使用 [33282e4](https://github.com/conefedu/purrminal/commit/33282e443e756066588735dbdbcdd41ce6ce87f0)。原生 ARM64 release 可执行文件通过架构及系统动态库检查。三个指定的真实 PTY 测试均通过：子进程确认收到输入、依次看到放大和缩小后的尺寸，并收到终端光标位置回复。
+
+随后，完整工作区命令在应用测试目标失败：398 项通过、1 项失败、10 项忽略。失败的是 `workspace::keymap_tests::unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone`；这组数字不是整个工作区的通过数。打包门槛阻止了后续 ad hoc 签名、解包 CLI 检查和 ZIP 交付，没有上传文件。这不是 Intel、图形窗口或 IME 的验收。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。
