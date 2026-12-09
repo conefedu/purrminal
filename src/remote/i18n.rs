@@ -8,7 +8,7 @@
 
 use std::fmt::Display;
 use crate::i18n::Locale;
-use purrminal_config::{Parity, SshAuth, TelnetInputMode};
+use purrminal_config::{Parity, SshAuth, TelnetInputMode, TelnetOutputMode};
 use purrminal_remote::catalog::CatalogSection;
 
 /// A cheap, immutable language selector belonging to one UI owner.
@@ -119,6 +119,27 @@ impl Translator {
         })
     }
 
+    pub(super) fn telnet_output_label(self, mode: TelnetOutputMode) -> &'static str {
+        self.t(match mode {
+            TelnetOutputMode::Normal => "Terminal text",
+            TelnetOutputMode::Hex => "Hex bytes",
+        })
+    }
+
+    pub(super) fn telnet_output_hint(self, mode: TelnetOutputMode) -> &'static str {
+        self.t(match mode {
+            TelnetOutputMode::Normal => "Show received text",
+            TelnetOutputMode::Hex => "Show hex and ASCII",
+        })
+    }
+
+    pub(super) fn telnet_output_help(self, mode: TelnetOutputMode) -> &'static str {
+        self.t(match mode {
+            TelnetOutputMode::Normal => "Display received text and interpret terminal controls. Sending is unchanged.",
+            TelnetOutputMode::Hex => "Display received bytes in hex with printable ASCII alongside. Sending is unchanged.",
+        })
+    }
+
     /// Quick-connect parse errors.
     pub(super) fn quick_error(self, e: &purrminal_remote::quick::QuickError) -> String {
         use purrminal_remote::quick::QuickError as Q;
@@ -199,7 +220,7 @@ mod tests {
     /// editor fields, flow stages, error titles and hints).
     const RUNTIME: &[&str] = &[
         "Results", "Favorites", "Recent", "Ungrouped", "From ~/.ssh/config",
-        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Parity", "Input mode",
+        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Parity", "Input mode", "Receive display",
         "LINK", "KEX", "TRUST", "AUTH", "SHELL", "SERIAL", "TELNET",
         "Session ended", "Connection refused", "Host did not answer", "Host not found", "Network unreachable", "Timed out", "No known_hosts file",
         "Unverified host", "Host key changed", "Host key rejected", "Authentication failed", "Key is locked", "Cannot load key", "ssh-agent unavailable",
@@ -276,6 +297,15 @@ mod tests {
             assert_eq!(zh.telnet_mode_label(mode), localized);
             assert_ne!(en.telnet_mode_help(mode), zh.telnet_mode_help(mode));
             assert_ne!(en.telnet_mode_hint(mode), zh.telnet_mode_hint(mode));
+        }
+        for (mode, label, localized) in [
+            (TelnetOutputMode::Normal, "Terminal text", "终端文本"),
+            (TelnetOutputMode::Hex, "Hex bytes", "十六进制字节"),
+        ] {
+            assert_eq!(en.telnet_output_label(mode), label);
+            assert_eq!(zh.telnet_output_label(mode), localized);
+            assert_ne!(en.telnet_output_help(mode), zh.telnet_output_help(mode));
+            assert_ne!(en.telnet_output_hint(mode), zh.telnet_output_hint(mode));
         }
         for (parity, old_name, localized) in [
             (Parity::None, "None", "无校验"),

@@ -2,7 +2,7 @@
 //! per-field validation, jump host candidates and forward specs.
 
 use crate::forwards;
-use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetInputMode, TelnetOptions};
+use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetInputMode, TelnetOptions, TelnetOutputMode};
 
 pub const BAUD_PRESETS: [u32; 10] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 921_600];
 
@@ -12,6 +12,16 @@ pub fn cycle_telnet_input_mode(mode: TelnetInputMode, delta: i32) -> TelnetInput
     const MODES: [TelnetInputMode; 4] = [Normal, LocalEcho, Readline, ReadlineHex];
     let pos = match mode { Normal => 0, LocalEcho => 1, Readline => 2, ReadlineHex => 3 };
     MODES[(pos + delta.rem_euclid(MODES.len() as i32) as usize) % MODES.len()]
+}
+
+pub fn cycle_telnet_output_mode(mode: TelnetOutputMode, delta: i32) -> TelnetOutputMode {
+    if delta % 2 == 0 {
+        return mode;
+    }
+    match mode {
+        TelnetOutputMode::Normal => TelnetOutputMode::Hex,
+        TelnetOutputMode::Hex => TelnetOutputMode::Normal,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,6 +41,7 @@ pub enum Field {
     DataBits,
     Parity,
     TelnetInputMode,
+    TelnetOutputMode,
 }
 
 impl Field {
@@ -51,6 +62,7 @@ impl Field {
             Field::DataBits => "Data bits",
             Field::Parity => "Parity",
             Field::TelnetInputMode => "Input mode",
+            Field::TelnetOutputMode => "Receive display",
         }
     }
 }
@@ -88,6 +100,7 @@ pub struct Draft {
     pub databits: String,
     pub parity: Parity,
     pub telnet_input_mode: TelnetInputMode,
+    pub telnet_output_mode: TelnetOutputMode,
     /// Untouched options carried over from the original profile.
     base: Option<Profile>,
 }
@@ -123,6 +136,7 @@ impl Draft {
             databits: "8".into(),
             parity: Parity::None,
             telnet_input_mode: TelnetOptions::default().input_mode,
+            telnet_output_mode: TelnetOutputMode::default(),
             base: None,
         }
     }
@@ -151,6 +165,7 @@ impl Draft {
                 host: o.host.clone(),
                 port: o.port.to_string(),
                 telnet_input_mode: o.input_mode,
+                telnet_output_mode: o.output_mode,
                 ..Draft::new(DraftKind::Telnet)
             },
         };
@@ -167,7 +182,7 @@ impl Draft {
         let mut f = vec![Field::Name, Field::Group, Field::Tags];
         match self.kind {
             DraftKind::Ssh => f.extend([Field::Host, Field::Port, Field::User, Field::Auth, Field::Keys, Field::JumpHost, Field::Forwards]),
-            DraftKind::Telnet => f.extend([Field::Host, Field::Port, Field::TelnetInputMode]),
+            DraftKind::Telnet => f.extend([Field::Host, Field::Port, Field::TelnetInputMode, Field::TelnetOutputMode]),
             DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::Parity]),
         }
         f
@@ -186,7 +201,7 @@ impl Draft {
             Field::SerialPort => &mut self.serial_port,
             Field::Baud => &mut self.baud,
             Field::DataBits => &mut self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -202,7 +217,7 @@ impl Draft {
             Field::SerialPort => &self.serial_port,
             Field::Baud => &self.baud,
             Field::DataBits => &self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -319,6 +334,7 @@ impl Draft {
                 o.host = self.host.trim().into();
                 o.port = self.port.trim().parse().unwrap_or(23);
                 o.input_mode = self.telnet_input_mode;
+                o.output_mode = self.telnet_output_mode;
                 ProfileKind::Telnet(o)
             }
             DraftKind::Serial => {
@@ -515,7 +531,8 @@ mod tests {
         assert!(t.validate(&c).is_empty());
         let ProfileKind::Telnet(options) = t.to_profile(&c).kind else { panic!() };
         assert_eq!(options.input_mode, TelnetInputMode::LocalEcho);
-        assert_eq!(t.fields(), [Field::Name, Field::Group, Field::Tags, Field::Host, Field::Port, Field::TelnetInputMode]);
+        assert_eq!(options.output_mode, TelnetOutputMode::Normal);
+        assert_eq!(t.fields(), [Field::Name, Field::Group, Field::Tags, Field::Host, Field::Port, Field::TelnetInputMode, Field::TelnetOutputMode]);
         assert!(t.text(Field::TelnetInputMode).is_none() && t.text_mut(Field::TelnetInputMode).is_none());
         assert!(!s.fields().contains(&Field::TelnetInputMode));
         assert!(!Draft::new(DraftKind::Ssh).fields().contains(&Field::TelnetInputMode));
@@ -553,6 +570,24 @@ mod tests {
     }
 
     #[test]
+    fn telnet_exposes_separate_send_and_receive_selectors() {
+        for kind in [DraftKind::Telnet, DraftKind::Ssh, DraftKind::Serial] {
+            let mut draft = Draft::new(kind);
+            let choices: Vec<_> = draft.fields().into_iter()
+                .filter(|f| matches!(f.label(), "Input mode" | "Receive display"))
+                .collect();
+            if kind == DraftKind::Telnet {
+                assert_eq!(choices.iter().map(|f| f.label()).collect::<Vec<_>>(), ["Input mode", "Receive display"]);
+                for field in choices {
+                    assert!(draft.text(field).is_none() && draft.text_mut(field).is_none());
+                }
+            } else {
+                assert!(choices.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn telnet_choices_wrap_in_both_directions() {
         use TelnetInputMode::{LocalEcho, Normal, Readline, ReadlineHex};
         for (before, after) in [(Normal, LocalEcho), (LocalEcho, Readline), (Readline, ReadlineHex), (ReadlineHex, Normal)] {
@@ -561,6 +596,19 @@ mod tests {
             assert_eq!(cycle_telnet_input_mode(before, 0), before);
             assert_eq!(cycle_telnet_input_mode(after, i32::MAX), before);
             assert_eq!(cycle_telnet_input_mode(before, i32::MIN), before);
+        }
+    }
+
+    #[test]
+    fn telnet_receive_choices_wrap_in_both_directions() {
+        use TelnetOutputMode::{Hex, Normal};
+        for (before, after) in [(Normal, Hex), (Hex, Normal)] {
+            for step in [1, -1, i32::MAX] {
+                assert_eq!(cycle_telnet_output_mode(before, step), after);
+            }
+            for step in [0, 2, -2, i32::MIN] {
+                assert_eq!(cycle_telnet_output_mode(before, step), before);
+            }
         }
     }
 

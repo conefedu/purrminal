@@ -380,7 +380,7 @@ impl RemoteHub {
             }
             ("left", _) => return self.cycle_field(-1, cx),
             ("right", _) => return self.cycle_field(1, cx),
-            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode) => return self.cycle_field(1, cx),
+            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode) => return self.cycle_field(1, cx),
             // A held Enter in the picker can be delivered as fresh keydowns
             // on X11. Stay on Device after applying it; only a separate Tab
             // or explicit Save/Connect action may leave this draft state.
@@ -1480,17 +1480,28 @@ impl RemoteHub {
 
     /// The compact form occupies only 60% of the modal. Stack the field label
     /// above the switch there, so both arrows and every mode name remain usable.
-    fn telnet_input_field(&self, edit: &EditState, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn telnet_mode_field(&self, edit: &EditState, field: Field, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
         let l10n = self.translator();
         let tc = tk();
-        let mode = edit.draft.telnet_input_mode;
+        let (label, prev, next, hint, help) = match field {
+            Field::TelnetInputMode => {
+                let mode = edit.draft.telnet_input_mode;
+                let label = |delta| l10n.telnet_mode_label(purrminal_remote::editor::cycle_telnet_input_mode(mode, delta));
+                (label(0), label(-1), label(1), l10n.telnet_mode_hint(mode), l10n.telnet_mode_help(mode))
+            }
+            Field::TelnetOutputMode => {
+                let mode = edit.draft.telnet_output_mode;
+                let label = |delta| l10n.telnet_output_label(purrminal_remote::editor::cycle_telnet_output_mode(mode, delta));
+                (label(0), label(-1), label(1), l10n.telnet_output_hint(mode), l10n.telnet_output_help(mode))
+            }
+            _ => unreachable!("not a Telnet mode field"),
+        };
         let focused = edit.field == index;
-        let step = |id, glyph: &'static str, key, delta| {
-            let target = purrminal_remote::editor::cycle_telnet_input_mode(mode, delta);
-            div().id(id).flex().items_center().justify_center().w(px(25.)).h(px(24.))
+        let step = |id: &'static str, glyph: &'static str, key, delta, target| {
+            div().id((id, index)).flex().items_center().justify_center().w(px(25.)).h(px(24.))
                 .flex_shrink_0().cursor_pointer().text_color(hx(tc.accent))
                 .hover(|d| d.bg(hx(tc.accent_wash)))
-                .child(glyph).tooltip(dc::tooltip(l10n.telnet_mode_label(target), Some(key)))
+                .child(glyph).tooltip(dc::tooltip(target, Some(key)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.focus_field(index, cx);
@@ -1498,21 +1509,21 @@ impl RemoteHub {
                 }))
         };
         let switch = div().flex().items_center().border_1().border_color(hx(if focused { tc.accent } else { tc.line_strong }))
-            .child(step("edit-telnet-mode-prev", "‹", "←", -1))
-            .child(div().id("edit-telnet-mode-value").font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
-                .tooltip(dc::tooltip_detail(l10n.telnet_mode_label(mode), Some("← →"), l10n.telnet_mode_help(mode)))
-                .child(l10n.telnet_mode_label(mode)))
-            .child(step("edit-telnet-mode-next", "›", "→", 1));
+            .child(step("edit-telnet-mode-prev", "‹", "←", -1, prev))
+            .child(div().id(("edit-telnet-mode-value", index)).font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
+                .tooltip(dc::tooltip_detail(label, Some("← →"), help))
+                .child(label))
+            .child(step("edit-telnet-mode-next", "›", "→", 1, next));
         div().id(("field", index)).relative().flex().flex_shrink_0().min_w_0().px(px(14.)).py(px(if short { 4. } else { 7. }))
             .gap(px(if compact { 2. } else { 12. }))
             .when(compact, |d| d.flex_col())
             .when(focused, |d| d.bg(hx(tc.raised))
                 .child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(tc.accent))))
-            .child(div().when(!compact, |d| d.w(px(110.)).flex_shrink_0().pt(px(2.))).child(l10n.label(Field::TelnetInputMode.label())))
+            .child(div().when(!compact, |d| d.w(px(110.)).flex_shrink_0().pt(px(2.))).child(l10n.label(field.label())))
             .child(div().flex().flex_col().items_start().min_w_0().gap(px(2.)).when(!compact, |d| d.flex_1())
                 .child(switch)
                 .child(div().w_full().whitespace_normal().text_size(px(11.)).text_color(hx(tc.text_muted))
-                    .child(if short { l10n.telnet_mode_hint(mode) } else { l10n.telnet_mode_help(mode) })))
+                    .child(if short { hint } else { help })))
             .on_click(cx.listener(move |this, _, _, cx| this.focus_field(index, cx)))
     }
 
@@ -1656,8 +1667,8 @@ impl RemoteHub {
             if *f == Field::SerialPort {
                 return self.serial_device_field(edit, i, compact_footer, short, cx);
             }
-            if *f == Field::TelnetInputMode {
-                return self.telnet_input_field(edit, i, compact_footer, short, cx);
+            if matches!(f, Field::TelnetInputMode | Field::TelnetOutputMode) {
+                return self.telnet_mode_field(edit, *f, i, compact_footer, short, cx);
             }
             let focused = i == edit.field;
             let err = edit.errors.iter().find(|e| e.field == *f).map(|e| l10n.td(&e.message));

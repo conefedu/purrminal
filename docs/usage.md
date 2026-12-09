@@ -126,10 +126,11 @@ bytes and check the profile’s transmit newline rule: it applies **after**
 decoding. Incomplete pairs or non-hex characters discard the whole line
 without sending any part. This option changes sending only.
 
-To view received bytes as hex, set `output_mode = "hex"` under the Telnet
-profile's `[profiles.options]` in TOML, or import Tabby's `outputMode: hex`.
-There is no output-mode selector in the editor yet; editing the profile keeps
-its saved setting. The preview indicates when hex display is enabled. Each
+In the same editor, **Receive display** controls incoming data independently.
+Use the arrows or Space to choose **Hex bytes**, then save. Choose **Terminal
+text** to return to the default display. You can also set `output_mode = "hex"`
+under the Telnet profile's `[profiles.options]` in TOML or import Tabby's
+`outputMode: hex`. The saved profile preview indicates when hex is enabled. Each
 decoded application chunk is shown immediately in rows of up to 16 bytes,
 with a chunk-local offset and a printable ASCII column. The receive newline
 rule is applied first; use `input_newlines = "keep"` in TOML (or explicitly
@@ -150,9 +151,10 @@ IPv6 with a port, keep the address in brackets, as in `telnet://[::1]:2323`.
 要发送换行请写出对应字节，发送方向的换行规则在解码后生效。
 半个字节或非法字符会取消整行，不会发送前缀。此选项只影响发送。
 
-要以十六进制查看接收数据，请在 Telnet 配置的 TOML `[profiles.options]` 下设置
-`output_mode = "hex"`，或导入 Tabby 的 `outputMode: hex`。目前编辑器没有接收模式
-选择器，但编辑配置时会保留已保存的设置，预览也会标明十六进制显示。每个应用数据块
+同一编辑器中的**接收显示**只影响收到的数据，不改变发送模式。用左右箭头或空格选择
+**十六进制字节**后保存；选择**终端文本**可恢复默认显示。也可在 TOML 的
+`[profiles.options]` 下设置 `output_mode = "hex"`，或导入 Tabby 的 `outputMode: hex`。
+已保存的配置预览会标明十六进制显示。每个应用数据块
 会立即显示块内偏移、每行最多 16 个字节和可打印 ASCII 字符。接收换行规则先于显示生效；
 要保留原始应用字节，请在 TOML 设 `input_newlines = "keep"`，或在 Tabby YAML
 显式设 `outputNewlines: null`。协商字节不会显示，转义的 IAC 只显示一个 `ff`，

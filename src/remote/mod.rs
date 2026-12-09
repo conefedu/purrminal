@@ -136,6 +136,17 @@ pub struct EditState {
 }
 
 impl EditState {
+    /// Arrow keys, Space and the two pointer buttons share this draft-only edit.
+    fn step_telnet_choice(&mut self, field: Field, delta: i32) -> bool {
+        use purrminal_remote::editor::{cycle_telnet_input_mode, cycle_telnet_output_mode};
+        match field {
+            Field::TelnetInputMode => self.draft.telnet_input_mode = cycle_telnet_input_mode(self.draft.telnet_input_mode, delta),
+            Field::TelnetOutputMode => self.draft.telnet_output_mode = cycle_telnet_output_mode(self.draft.telnet_output_mode, delta),
+            _ => return false,
+        }
+        true
+    }
+
     fn sync_buffer(&mut self) {
         if let Some(f) = self.draft.fields().get(self.field) {
             if let Some(t) = self.draft.text_mut(*f) {
@@ -212,6 +223,44 @@ mod profile_write_tests {
         assert_eq!(edit.draft.id.as_deref(), Some(profile.id.as_str()));
         assert_eq!(fs::read(&path).unwrap(), latest_bytes);
         assert_eq!(Config::load(&path).unwrap().profile(&profile.id), Some(&profile));
+    }
+
+    #[::core::prelude::v1::test]
+    fn telnet_receive_display_edits_only_the_draft_until_saved_and_reopens() {
+        use purrminal_config::{import::import_tabby_yaml, TelnetInputMode, TelnetOutputMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // A Tabby profile that sends hex and also *independently* displays hex.
+        let imported = import_tabby_yaml("profiles:\n  - {type: telnet, id: rig, name: Rig, options: {host: localhost, inputMode: readline-hex, outputMode: hex}}")
+            .unwrap().config;
+        imported.save(&path).unwrap();
+        for (before, after, delta) in [
+            (TelnetOutputMode::Hex, TelnetOutputMode::Normal, -1),
+            (TelnetOutputMode::Normal, TelnetOutputMode::Hex, 1),
+        ] {
+            let (current, file) = ConfigFile::load(Some(path.clone()));
+            let original = current.profile("rig").unwrap();
+            let mut edit = editor(Draft::from_profile(original).unwrap(), &original.name);
+            let field = Field::TelnetOutputMode;
+            edit.field = edit.draft.fields().iter().position(|f| *f == field).unwrap();
+            edit.buffer = FieldInput::draft(field, "");
+            assert_eq!(edit.draft.telnet_output_mode, before);
+            assert_eq!(edit.draft.telnet_input_mode, TelnetInputMode::ReadlineHex);
+
+            let disk_before = fs::read(&path).unwrap();
+            assert!(edit.step_telnet_choice(field, delta));
+            assert_eq!(edit.draft.telnet_output_mode, after);
+            assert_eq!(fs::read(&path).unwrap(), disk_before);
+
+            let mut expected = original.clone();
+            let ProfileKind::Telnet(options) = &mut expected.kind else { panic!("Telnet profile") };
+            options.output_mode = after;
+            let (_, saved) = edit.save(&current, &file).unwrap();
+            assert_eq!(saved, expected);
+            let reopened = Config::load(&path).unwrap();
+            assert_eq!(reopened.profile("rig"), Some(&expected));
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -1192,10 +1241,7 @@ impl RemoteHub {
                 let cur = opts.iter().position(|a| *a == edit.draft.parity).unwrap_or(0);
                 edit.draft.parity = opts[step(opts.len(), cur)];
             }
-            Field::TelnetInputMode => {
-                edit.draft.telnet_input_mode = purrminal_remote::editor::cycle_telnet_input_mode(edit.draft.telnet_input_mode, delta);
-                self.short_edit_scroll.scroll_to_item(edit.field);
-            }
+            field if edit.step_telnet_choice(field, delta) => self.short_edit_scroll.scroll_to_item(edit.field),
             Field::Baud => {
                 let cur = edit.buffer.text().trim().parse::<u32>().ok();
                 let presets = purrminal_remote::editor::BAUD_PRESETS;
