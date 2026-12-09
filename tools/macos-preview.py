@@ -167,6 +167,112 @@ def confirm_pty_run(log):
             "expected one passing, non-ignored native test each for input, resize and cursor replies")
 
 
+
+KEYMAP_CASES = (
+    "workspace::keymap_tests::unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone",
+    "workspace::keymap_tests::shift_page_bindings_respect_platform_defaults_and_user_overrides",
+)
+APP_TARGET = re.compile(r"Running unittests src/main\.rs \([^()]*[/\\]purrminal-[0-9a-f]+\)")
+SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+                     r"\d+ measured; (\d+) filtered out; finished in [\d.]+s")
+TEST_ID = r"[A-Za-z_][A-Za-z0-9_:]{0,200}"
+TEST_ROW = re.compile(rf"test ({TEST_ID}) \.\.\. (ok|FAILED|ignored)(?:, .*)?")
+PANIC = re.compile(rf"thread '({TEST_ID})'(?: \(\d+\))? panicked at (.+\.rs):([1-9]\d{{0,7}}):([1-9]\d{{0,5}}):")
+
+
+def scan_cargo_log(lines, tracked=()):
+    """Extract harness metadata, never forward arbitrary fixture/compiler text."""
+    from collections import deque
+    notes, app_runs = deque(maxlen=35), []
+    suite = listing = False
+    app = block = pending = None
+    failed = set()
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if pending:
+            category = ("assert_eq!" if line.startswith("assertion `left == right` failed") else
+                        "assert_ne!" if line.startswith("assertion `left != right` failed") else
+                        "assert!" if line.startswith("assertion failed:") else "panic")
+            notes.append(f"{pending}: {category}")
+            pending = None
+        if len(line) > 4096:
+            continue
+        heading = line.lstrip()
+        if heading.startswith(("Running ", "Doc-tests ")):
+            suite, listing, block = True, False, None
+            failed.clear()
+            app = None
+            if APP_TARGET.fullmatch(heading):
+                app = {"rows": {name: [] for name in KEYMAP_CASES}, "summary": None}
+                app_runs.append(app)
+        elif suite and re.fullmatch(r"running \d+ tests?", line):
+            listing = True
+        elif suite and line in ("successes:", "failures:"):
+            listing, block = False, None
+        elif suite and (sm := SUMMARY.fullmatch(line)):
+            result, passed, failures, ignored, filtered = sm.groups()
+            notes.append(f"test result: {result}. {passed} passed; {failures} failed; "
+                         f"{ignored} ignored; {filtered} filtered out")
+            if app is not None:
+                app["summary"] = sm.groups()
+            suite, listing, block = False, False, None
+        elif listing and (row := TEST_ROW.fullmatch(line)):
+            name, status = row.groups()
+            if app is not None and name in KEYMAP_CASES:
+                app["rows"][name].append(status)
+            if status == "FAILED":
+                failed.add(name)
+                notes.append(f"test {name} ... FAILED")
+            elif name in PTY_CASES and status == "ok":
+                notes.append(f"test {name} ... ok")
+        elif suite and not listing and (group := re.fullmatch(rf"---- ({TEST_ID}) stdout ----", line)):
+            block = group[1] if group[1] in failed else None
+        elif block and (panic := PANIC.fullmatch(line)) and panic[1] == block:
+            # Rust normally emits a repo-relative location. Don't disclose an
+            # arbitrary path (including a host path or dependency source tree).
+            if panic[2] in tracked:
+                pending = f"{block} at {panic[2]}:{panic[3]}:{panic[4]}"
+        elif not suite and (error := re.match(r"^error(?:\[(E\d{4})\])?:", line)):
+            notes.append("Cargo/compiler error" + (f" {error[1]}" if error[1] else ""))
+        elif not suite and line.startswith(("ld: ", "clang: error:")):
+            notes.append("native linker/compiler diagnostic")
+    if pending:
+        notes.append(f"{pending}: panic")
+    return notes, app_runs
+
+
+def confirm_workspace_run(log):
+    """Use the unfiltered native app suite itself, not a second synthetic rerun."""
+    with log.open(encoding="utf-8", errors="replace") as lines:
+        _, app_runs = scan_cargo_log(lines)
+    require(len(app_runs) == 1 and app_runs[0]["summary"], "missing or ambiguous native app test target")
+    app = app_runs[0]
+    outcome, passed, failures, ignored, filtered = app["summary"]
+    require(outcome == "ok" and failures == filtered == "0" and int(passed) >= len(KEYMAP_CASES)
+            and all(app["rows"][name] == ["ok"] for name in KEYMAP_CASES),
+            "expected both named keymap tests to pass exactly once in the unfiltered native app suite")
+    for name in KEYMAP_CASES:
+        print(f"macOS receipt: native app test {name} ... ok", flush=True)
+    print(f"macOS receipt: native app target {passed} passed, 0 failed, {ignored} ignored.", flush=True)
+
+
+def diagnose(out):
+    tracked = {name.decode("ascii") for name in git("ls-files", "-z", "--", "*.rs").split(b"\0")
+               if re.fullmatch(rb"[A-Za-z0-9_./-]+\.rs", name)}
+    for filename in ("build.log", "pty.log", "tests.log"):
+        path = out / filename
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            notes, apps = scan_cargo_log(lines, tracked)
+        for note in notes:
+            print(f"{filename}: {note}")
+        for app in apps:
+            for name, statuses in app["rows"].items():
+                if len(statuses) == 1:
+                    print(f"{filename}: native app test {name} ... {statuses[0]}")
+
+
 def build(commit, out):
     require(sys.platform == "darwin", "build requires a native Mac; offline verify works on other platforms")
     arch = platform.machine()
@@ -231,6 +337,7 @@ def build(commit, out):
         with log.open("wb") as f:
             run("cargo", "test", *flags, "--workspace", "--", "--color", "never", cwd=src, env=env,
                 stdout=f, stderr=subprocess.STDOUT)
+        confirm_workspace_run(log)
         print("macOS receipt: locked release workspace test command passed.", flush=True)
         (stage / INFO).write_bytes(plistlib.dumps(plist(version)))
         for name, original in TEXT.items():
@@ -286,10 +393,14 @@ def main():
     reader.add_argument("--sha256", required=True)
     for sub in (builder, reader):
         sub.add_argument("--commit", required=True)
+    diagnostic = commands.add_parser("diagnose", help="print value-free metadata from local build logs")
+    diagnostic.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "build":
             build(args.commit.lower(), args.output)
+        elif args.command == "diagnose":
+            diagnose(args.output)
         else:
             verify(args.zip, args.commit.lower(), args.arch, args.sha256.lower())
             print("macOS preview ZIP structure and provenance matched (not a native run or signature verification).")

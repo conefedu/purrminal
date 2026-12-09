@@ -81,20 +81,10 @@ jobs:
           python3 tools/macos-preview.py verify "$out/$name" --commit "$GITHUB_SHA" --arch arm64 --sha256 "$digest"
           echo "Native Apple Silicon preview verified; local ZIP SHA-256 $digest. No upload."
 
-      - name: Summarize a failed build without printing terminal content
+      - name: Report safe failure locations and native keymap results (no upload)
         if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
         run: |
-          # Keep the original failure. Publish selected diagnostics, not the
-          # full compiler/fixture output, device state or a binary artifact.
-          python3 - <<'PY'
-          import os, re
-          from pathlib import Path
-          out = Path(os.environ["RUNNER_TEMP"]) / "purrminal-preview"
-          pattern = re.compile(r"^(?:error(?:\[E\d+\])?:|ld: |clang: error:|test result: |test [\w:]+ \.\.\. FAILED$|test session::tests::[\w:]+ \.\.\. ok$)")
-          for name in ("build.log", "pty.log", "tests.log"):
-              if (out / name).is_file():
-                  with (out / name).open(errors="replace") as stream:
-                      selected = [line.rstrip()[:320] for line in stream if pattern.match(line)]
-                  for line in selected[-35:]:
-                      print(f"{name}: {line}")
-          PY
+          set -euo pipefail
+          # Preserve the original failure without printing assertion values,
+          # fixture stdout, machine paths or arbitrary diagnostic strings.
+          python3 tools/macos-preview.py diagnose "$RUNNER_TEMP/purrminal-preview"

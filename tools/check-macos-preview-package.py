@@ -161,6 +161,7 @@ class MacPreview(unittest.TestCase):
                     self.assertEqual(operations, ["build", "pty"])
                     if not workspace_ok:
                         raise subprocess.CalledProcessError(101, args)
+                    kwargs["stdout"].write(self.workspace_record().encode())
                     operations.append("workspace")
                 elif cmd[1] == "test":
                     self.assertEqual(operations, ["build"])
@@ -249,6 +250,55 @@ class MacPreview(unittest.TestCase):
                 path.write_text("".join(bad))
                 with self.assertRaisesRegex(ValueError, "native test each"):
                     preview.confirm_pty_run(path)
+
+
+    @staticmethod
+    def workspace_record(rows=None, *, target="purrminal", summary=None):
+        if rows is None:
+            rows = [f"test {name} ... ok" for name in preview.KEYMAP_CASES]
+        return ("     Running unittests src/main.rs (/tmp/private/target/release/deps/" + target + "-abc123)\n"
+                + "\nrunning 3 tests\n" + "\n".join(rows) + "\n"
+                + (summary or "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; "
+                              "0 filtered out; finished in 0.03s") + "\n")
+
+    def test_workspace_requires_named_native_app_cases_without_rerunning_them(self):
+        path = self.root / "workspace.log"
+        good = self.workspace_record()
+        path.write_text(good)
+        with redirect_stdout(io.StringIO()) as log:
+            preview.confirm_workspace_run(path)
+        for case in preview.KEYMAP_CASES:
+            self.assertIn(case + " ... ok", log.getvalue())
+        first, second = [f"test {name} ... ok" for name in preview.KEYMAP_CASES]
+        for text in (good + good, self.workspace_record([first]), self.workspace_record([first, first, second]),
+                     self.workspace_record([first, second.replace(" ... ok", " ... ignored, optional")]),
+                     good.replace("0 filtered out", "1 filtered out"), good.replace("result: ok", "result: FAILED"),
+                     good.replace("0 failed", "1 failed"), self.workspace_record(target="other"),
+                     self.workspace_record([first, "failures:", second]), good.split("test result:")[0]):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                path.write_text(text)
+                preview.confirm_workspace_run(path)
+
+    def test_diagnostics_report_only_safe_location_kind_and_totals(self):
+        case, green = preview.KEYMAP_CASES
+        secret = "DO-NOT-PRINT-VALUE"
+        text = self.workspace_record([f"test {case} ... FAILED", f"test {green} ... ok",
+            "", "failures:", f"---- {case} stdout ----",
+            f"thread '{case}' (53) panicked at src/workspace.rs:3432:9:",
+            f"assertion `left == right` failed: {secret}", f"  left: {secret}", f" right: {secret}",
+            "::warning::" + secret, "test other_secret ... FAILED",
+            f"thread '{case}' panicked at /private/{secret}.rs:1:2:", "assertion failed: " + secret],
+            summary="test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+        (self.root / "tests.log").write_text(text)
+        (self.root / "build.log").write_text(f"error[E0599]: {secret}\nld: {secret}\n")
+        result = subprocess.run([sys.executable, SCRIPT, "diagnose", self.root],
+                                capture_output=True, cwd=self.root, text=True, check=True)
+        self.assertIn(f"{case} at src/workspace.rs:3432:9: assert_eq!", result.stdout)
+        self.assertIn(f"native app test {green} ... ok", result.stdout)
+        self.assertIn("1 passed; 1 failed; 0 ignored", result.stdout)
+        self.assertIn("Cargo/compiler error E0599", result.stdout)
+        for withheld in (secret, "/private/", "::warning::", "other_secret", "left:", "right:"):
+            self.assertNotIn(withheld, result.stdout + result.stderr)
 
     @unittest.skipIf(sys.platform == "darwin", "non-Mac guard")
     def test_non_macos_build_cli_is_refused_without_creating_output(self):
