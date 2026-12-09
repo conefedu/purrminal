@@ -39,6 +39,12 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 
 工作区命令随后在配置单元测试目标停止：**60 通过、1 失败**。日志将失败定位到 `tests::imports_tabby_yaml`（`crates/purrminal-config/src/tests.rs:312`）。核对该提交的源码可见，测试假定样本里的 `Ctrl-Shift-C` 与当前系统的复制默认键一致，无需保留为覆盖项；这对 Linux 和 Windows 成立，macOS 默认是 `Cmd-C`。尚未在原生 Mac 上验证这项测试的修正。工作区退出码为 101，未进入 ad hoc 签名、解包 CLI 或 ZIP 核验，没有上传产物。
 
+### 第十三轮原生结果
+
+[第三次 Apple Silicon 实测](https://github.com/conefedu/purrminal/actions/runs/48279557407)使用 [c425e05](https://github.com/conefedu/purrminal/commit/c425e05f22ed9011d06a414b21f7b682bd9e8e35)。ARM64 release 可执行文件通过系统动态库检查，三个真实 PTY 用例通过。原生工作区日志确认两项应用快捷键回归通过；配置目标中的 `tests::imports_tabby_yaml` 和 `import::hotkey_tests::copy_import_omits_only_the_target_platform_default` 也都通过。上轮的配置测试阻塞已解除。
+
+本次命令在某个测试目标失败后仍运行其余目标。剩余两项失败分别是远程连接目标的 `refused_port_is_a_network_error`（该目标 12 通过、1 失败），以及 OpenSSH 目标的 `connection_refused_and_async_api`（9 通过、1 失败）。它们都调用同一个本地回环测试辅助函数。OpenSSH 用例的日志明确指向 `crates/purrminal-ssh/tests/common/mod.rs:64`：测试先要求系统报告连接被拒绝，再检查客户端的错误处理，失败发生在这项前置检查。日志没有给出实际系统错误，也没有给出另一用例的断言位置，不能据此断定两者完全同因或产品连接有错。工作区命令未通过，未生成或上传 ZIP，不算签名、安装或 GUI 验收。
+
 ## 离线核验已有 ZIP
 
 在包含已审核提交的仓库运行；核验器在 macOS、Linux 或 Windows 上均只读取，不解包、不执行。请分别确认审核过的源码 SHA、预期的架构和**独立可信来源提供的** ZIP SHA-256，而不是把刚下载 ZIP 的现场摘要当作可信值。

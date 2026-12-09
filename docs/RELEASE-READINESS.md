@@ -81,6 +81,8 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [第十二轮 ARM64 原生运行](https://github.com/conefedu/purrminal/actions/runs/48243658882)在 [c5810cd](https://github.com/conefedu/purrminal/commit/c5810cdbdd469b9d54161c4ceb601720e27d5300) 上通过 release 构建、三个 PTY 测试和两项快捷键回归。应用单元测试 407 通过、0 失败、11 忽略。新的阻塞在配置单元测试：60 通过、1 失败（`imports_tabby_yaml` 的复制快捷键默认值断言）。未进入预览包签名阶段，也未生成或上传 ZIP；详见[本轮原生结果](macos-preview.md#第十二轮原生结果)。
 
+[第十三轮 ARM64 实测](https://github.com/conefedu/purrminal/actions/runs/48279557407)已在 [c425e05](https://github.com/conefedu/purrminal/commit/c425e05f22ed9011d06a414b21f7b682bd9e8e35) 通过原生 release 构建、三个 PTY 用例、两项快捷键和两项配置导入回归。继续运行所有工作区目标后，两个连接拒绝测试失败；其中一个明确停在回环测试环境的前置断言，未进入产品错误分类。打包停止，未生成或上传 ZIP。详见[本轮原生结果](macos-preview.md#第十三轮原生结果)。
+
 ### Ubuntu 24.04：OpenSSH 与 X11 分屏实测
 
 [原生验收](https://github.com/conefedu/purrminal/actions/runs/48219622551)在 [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec) 上通过：两套真实 OpenSSH 回归分别为 10/10、9/9，覆盖受限 Debian 环境不能完成的 12 项及四项 SFTP 文件保留检查。经核验的 Linux 预览程序在独立 Xvfb 桌面通过键盘和鼠标分屏缩放、子 PTY 尺寸及窗格输入路由检查。没有上传安装包。这不等于完整 Ubuntu 工作区通过；同一版在受限 Debian 上的完整回归仍是 705 通过、12 失败、13 忽略。详见[验收范围与实测记录](linux-native-pilot.md#verified-on-ubuntu-2404-x64)。Wayland、IME 及完整发布验收仍待验证。
