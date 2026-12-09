@@ -52,7 +52,7 @@ Tabby 的随附插件、插件管理和主题属于对照范围；原版第三�
 
 ### Windows x64：子进程实际读到的 ConPTY 尺寸
 
-新版 `tools/build-windows-preview.ps1` 将三项结果分开：原生子进程收发回执、MSVC release 构建、ConPTY 尺寸。最后一项使用无配置文件的系统 Windows PowerShell 子进程，在 80×16、扩大到 103×27、缩小到 43×9 三次，以 [Console.WindowWidth](https://learn.microsoft.com/dotnet/api/system.console.windowwidth) 和 [WindowHeight](https://learn.microsoft.com/dotnet/api/system.console.windowheight) 读取自己的控制台，而不是回读应用的缓存。输入只含本次查询的标记、不含预期尺寸，回显不能算通过。缺少实际测试成功行、专门的回执或正确的单项通过数时，不生成 ZIP；详见本机 `conpty-resize.log`。Linux 上使用 `stty` 验证相同父端流程，**不是 Windows resize 通过的证据**。须在含本门槛的确切提交上得到原生 Windows 测试结果；更早的 CI 运行、GUI 拖动、中文输入法分别记录。
+新版 `tools/build-windows-preview.ps1` 将三项结果分开：原生子进程收发回执、MSVC release 构建、ConPTY 尺寸。最后一项使用无配置文件的系统 Windows PowerShell 子进程，在 80×16、扩大到 103×27、缩小到 43×9 三次，以 [Console.WindowWidth](https://learn.microsoft.com/dotnet/api/system.console.windowwidth) 和 [WindowHeight](https://learn.microsoft.com/dotnet/api/system.console.windowheight) 读取自己的控制台，而不是回读应用的缓存。输入只含本次查询的标记、不含预期尺寸，回显不能算通过。缺少实际测试成功行、专门的回执或正确的单项通过数时，不生成 ZIP；详见本机 `conpty-resize.log`。Linux 上使用 `stty` 验证相同父端流程，**不是 Windows resize 通过的证据**。[原生 Windows x64 核验](https://github.com/conefedu/purrminal/actions/runs/48211733712)已在 [1fdb655](https://github.com/conefedu/purrminal/commit/1fdb655b40ddfb20b124afb54ef56aea26b85028) 通过：默认 shell 输出、子进程输入回执、MSVC release 构建、三个尺寸与缩放后输入均有回执，ZIP 仅在运行器本地核验，没有上传。这一提交早于后续暂存 EXE 的 CLI 检查；真实桌面拖动、中文输入法也仍须单独验收。
 
 ### Windows x64 预览的独立包检查（不是实机验收）
 
