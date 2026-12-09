@@ -63,3 +63,28 @@ reset, per-tab isolation, stable focus and no leaked input. For example,
 keyboard resizing changed the right pane from 56 to 32 columns; dragging
 the nested divider changed the two children from 14/14 to 19/9 rows.
 Nothing was uploaded. This is not a Wayland, IME or release sign-off.
+
+## R15: full workspace and fresh windows
+
+[The Ubuntu 24.04 x64 run](https://github.com/conefedu/purrminal/actions/runs/48301482042)
+on [3ae7fe3](https://github.com/conefedu/purrminal/commit/3ae7fe3d51f0562bfe757b20d136cc2f4f4ffca8)
+recorded **765 passed, zero failed and 18 ignored** in the locked,
+default-feature stock workspace. The outer Cargo target inventory and
+exit status matched; nested child-test output was not counted twice.
+Both dedicated OpenSSH targets passed all their required cases:
+**10/10** in `openssh` and **14/14** in `live_sshd`, with no missing
+prerequisites. These targets overlap the workspace total.
+
+The staged X11 preview passed the executable, build-info and notice
+checksums and the keyboard/mouse split-resize and input-routing checks.
+A separate private Xvfb display produced all seven fresh-window receipts:
+the duplicate opened in the live source shell's current directory without
+inheriting its shell-only marker, and closing it left the source running.
+Both the shortcut and the palette opened independent default shells;
+after each closed, the original shell and its single tab survived. The
+explicit launch's saved layout stayed byte-for-byte unchanged.
+
+The runner uploaded no artifacts. This is a result for a software-rendered X11
+preview, not Wayland, IME, hardware graphics or public release acceptance.
+The [confined Debian run](linux-native-check.md#integrated-r15-candidate)
+on the same revision still had twelve SSH fixture failures.

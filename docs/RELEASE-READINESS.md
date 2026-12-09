@@ -90,6 +90,8 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [原生验收](https://github.com/conefedu/purrminal/actions/runs/48219622551)在 [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec) 上通过：两套真实 OpenSSH 回归分别为 10/10、9/9，覆盖受限 Debian 环境不能完成的 12 项及四项 SFTP 文件保留检查。经核验的 Linux 预览程序在独立 Xvfb 桌面通过键盘和鼠标分屏缩放、子 PTY 尺寸及窗格输入路由检查。没有上传安装包。这不等于完整 Ubuntu 工作区通过；同一版在受限 Debian 上的完整回归仍是 705 通过、12 失败、13 忽略。详见[验收范围与实测记录](linux-native-pilot.md#verified-on-ubuntu-2404-x64)。Wayland、IME 及完整发布验收仍待验证。
 
+[第十五轮 Ubuntu 原生验收](https://github.com/conefedu/purrminal/actions/runs/48301482042)在 [3ae7fe3](https://github.com/conefedu/purrminal/commit/3ae7fe3d51f0562bfe757b20d136cc2f4f4ffca8) 完成了默认功能的完整工作区回归：**765 项通过、0 项失败、18 项忽略**。两套 OpenSSH 回环另行核验 10/10 与 14/14，覆盖范围与完整回归重叠，不相加。补丁版预览程序通过 X11 分屏缩放和输入路由；独立 Xvfb 窗口中的七项检查确认，复制标签页使用原 shell 的实时目录但不带入其专属环境标记，快捷键和命令面板新开的窗口各有独立默认 shell，关闭它们不会终止原会话或改写显式启动前的布局存档。未上传安装包，不代表 Wayland、IME 或正式发布验收。同一提交在[受限 Debian](linux-native-check.md#integrated-r15-candidate) 的完整回归仍有 12 项失败。
+
 ### Linux X11 预览的来源与完整性检查（不是正式发布验收）
 
 在原生 Linux 上，把已审查的完整提交 SHA 传给 `PURRMINAL_EXPECTED_COMMIT`，用
