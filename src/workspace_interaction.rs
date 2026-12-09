@@ -11,6 +11,16 @@ use std::cell::RefCell;
 use crate::design::components as dc;
 use crate::design::tokens::{Cuts, cut, elevation, typ};
 
+/// Tab tooltips, menu/badge labels and palette rows describe the same matcher
+/// that receives input. Querying its index does not change a pending chord.
+fn live_shortcut_label(matcher: &Matcher, id: &str) -> Option<String> {
+    matcher.first_reachable_binding(id).map(|sequence| sequence.shortcut_label())
+}
+
+#[cfg(test)]
+#[path = "workspace_interaction/shortcut_label_tests.rs"]
+mod shortcut_label_tests;
+
 /// Interface colors for this layer, read live from the design system tokens
 /// (`design::tk()`), so a UI theme switch restyles palette, menus and toasts too.
 #[allow(non_snake_case)]
@@ -339,8 +349,7 @@ impl Workspace {
     // ───────────────────────────── palette ─────────────────────────────
 
     pub(super) fn shortcut_label(&self, id: &str) -> Option<String> {
-        let km = Self::keymap_for(&self.config);
-        km.bindings.get(id).and_then(|seqs| seqs.first()).map(|s| s.to_string().replace('-', "+"))
+        live_shortcut_label(&self.matcher, id)
     }
 
     fn compact_layout_offsets(items: &[PaletteItem]) -> HashMap<usize, usize> {

@@ -275,11 +275,10 @@ impl Keystroke {
     }
 }
 
-impl fmt::Display for Keystroke {
-    /// Tabby notation (`Ctrl-Alt-Shift-Meta-Key`), round-trips through `parse`.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Keystroke {
+    fn write_separated(&self, out: &mut impl fmt::Write, sep: char) -> fmt::Result {
         let m = self.modifiers;
-        let mut parts: Vec<String> = Vec::new();
+        let mut has_modifier = false;
         for (on, name) in [
             (m.ctrl, "Ctrl"),
             (m.alt, "Alt"),
@@ -287,17 +286,31 @@ impl fmt::Display for Keystroke {
             (m.meta, "Meta"),
         ] {
             if on {
-                parts.push(name.into());
+                if has_modifier {
+                    out.write_char(sep)?;
+                }
+                out.write_str(name)?;
+                has_modifier = true;
             }
         }
         if let Some(k) = &self.key {
-            parts.push(match k {
-                Key::Char(c) => c.to_string(),
-                Key::Named(n) => n.tabby_name().into(),
-                Key::F(n) => format!("F{n}"),
-            });
+            if has_modifier {
+                out.write_char(sep)?;
+            }
+            match k {
+                Key::Char(c) => out.write_char(*c)?,
+                Key::Named(n) => out.write_str(n.tabby_name())?,
+                Key::F(n) => write!(out, "F{n}")?,
+            }
         }
-        write!(f, "{}", parts.join("-"))
+        Ok(())
+    }
+}
+
+impl fmt::Display for Keystroke {
+    /// Tabby notation (`Ctrl-Alt-Shift-Meta-Key`), round-trips through `parse`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_separated(f, '-')
     }
 }
 
@@ -339,12 +352,29 @@ impl KeySequence {
     pub fn starts_with(&self, prefix: &[Keystroke]) -> bool {
         self.0.starts_with(prefix)
     }
+
+    /// UI hint, e.g. `Ctrl+K Ctrl+-`. Change only the modifier separator,
+    /// not the key itself. Display/serialization retain Tabby's notation.
+    pub fn shortcut_label(&self) -> String {
+        let mut label = String::new();
+        self.write_separated(&mut label, '+').expect("writing to String");
+        label
+    }
+
+    fn write_separated(&self, out: &mut impl fmt::Write, sep: char) -> fmt::Result {
+        for (i, stroke) in self.0.iter().enumerate() {
+            if i != 0 {
+                out.write_char(' ')?;
+            }
+            stroke.write_separated(out, sep)?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for KeySequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let v: Vec<String> = self.0.iter().map(|k| k.to_string()).collect();
-        write!(f, "{}", v.join(" "))
+        self.write_separated(f, '-')
     }
 }
 

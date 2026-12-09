@@ -436,9 +436,40 @@ pub fn kbd(key: impl Into<SharedString>) -> Div {
         .child(key.into())
 }
 
-/// Render a chord like `Ctrl+Shift+T` as keycaps.
+/// A trailing plus can itself be the key (bare `+`, or e.g. `Ctrl++`).
+fn stroke_caps(stroke: &str) -> impl Iterator<Item = &str> {
+    let (head, plus) = if stroke == "+" {
+        ("", Some("+"))
+    } else if let Some(head) = stroke.strip_suffix("++") {
+        (head, Some("+"))
+    } else {
+        (stroke, None)
+    };
+    head.split('+').filter(|s| !s.is_empty()).chain(plus)
+}
+
+/// Render modifier/key caps together; leave extra space between successive strokes.
 pub fn keys(chord: &str) -> Div {
-    div().flex().flex_row().gap(px(3.)).items_center().children(chord.split('+').map(|k| kbd(k.to_string())))
+    let group = |stroke: &str| div().flex().flex_row().gap(px(3.)).items_center()
+        .children(stroke_caps(stroke).map(|k| kbd(k.to_string())));
+    if chord.contains(' ') {
+        div().flex().flex_row().gap(px(7.)).items_center().children(chord.split_whitespace().map(group))
+    } else {
+        group(chord)
+    }
+}
+
+#[cfg(test)]
+mod shortcut_cap_tests {
+    use super::stroke_caps;
+
+    #[test]
+    fn shortcut_label_keycaps_keep_symbol_keys_and_strokes_distinct() {
+        let caps: Vec<Vec<_>> = "Ctrl+K Alt+- Shift++ + -".split_whitespace()
+            .map(|s| stroke_caps(s).collect()).collect();
+        assert_eq!(caps, [vec!["Ctrl", "K"], vec!["Alt", "-"], vec!["Shift", "+"], vec!["+"], vec!["-"]]);
+        assert_eq!(stroke_caps("Ctrl+Click").collect::<Vec<_>>(), ["Ctrl", "Click"]);
+    }
 }
 
 /// A compact data badge.
