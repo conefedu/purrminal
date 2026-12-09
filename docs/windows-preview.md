@@ -46,6 +46,27 @@ The [second native run](https://github.com/conefedu/purrminal/actions/runs/48202
 
 Windows 原生空代理命名管道测试已通过，但默认 shell 的输出标记超时。此记录不代表 ConPTY 输入输出已通过，也不包含尺寸、真实桌面或中文输入法验收。
 
+### First native ConPTY and package pass / 第三次云端构建
+
+The [third native run](https://github.com/conefedu/purrminal/actions/runs/48211733712)
+checked exactly [1fdb655](https://github.com/conefedu/purrminal/commit/1fdb655b40ddfb20b124afb54ef56aea26b85028)
+on the standard x64 Windows runner. Its headless test host forwards
+parser-generated terminal replies, as the view does. The default-shell
+output marker and a fresh child-acknowledged input round trip both passed.
+The locked MSVC release executable then built. A second native child reported
+80×16, 103×27 and 43×9 after real resizes and answered fresh input after each.
+The separate empty local SSH-agent pipe test also passed.
+
+The package was assembled and verified on that runner. ZIP SHA-256:
+`13a94346ae803d854ace9301c7030de741d221679ed8a17982513f7dd76e703e`.
+**Nothing was uploaded or released.** This is not a reusable download or a
+claim of desktop/IME, clean installation, or full Windows acceptance. The
+additional [staged EXE CLI check](https://github.com/conefedu/purrminal/commit/b1166603ec9ede95a516ca6195d1fb82e038bdd3)
+postdates this run and has not been exercised here on a Windows EXE.
+
+本次在指定提交上首次验证了原生 Windows x64 发布模式构建、ConPTY 双向收发和
+子进程实际测得的尺寸变化。ZIP 仅在运行器本地核验；没有发布，也不代替下文的实机输入法测试。
+
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
