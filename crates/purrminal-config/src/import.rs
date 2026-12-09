@@ -10,6 +10,7 @@ use purrminal_keymap::Platform;
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod color_scheme;
 mod legacy;
 mod local;
 mod ssh_auth;
@@ -163,6 +164,10 @@ pub enum TabbySourceError {
     InvalidEncryptionFlag,
     #[error("expand top-level YAML merge keys in a separate copy before importing")]
     RootMerge,
+    #[error("cannot import color scheme at {field}: {reason}; fix a copy of the source YAML")]
+    ColorScheme { field: &'static str, reason: &'static str },
+    #[error("cannot import color scheme at {field} row {row}: {reason}; fix a copy of the source YAML")]
+    ColorSchemeRow { field: &'static str, row: usize, reason: &'static str },
 }
 
 fn require_clear_source(root: &Value) -> Result<(), TabbySourceError> {
@@ -231,17 +236,6 @@ fn u(v: &Value, path: &str) -> Option<u64> {
 fn unsigned_value(v: &Value) -> Option<u64> {
     number_value(v).filter(|x| *x >= 0.0).map(|x| x as u64)
 }
-fn strs(v: &Value, path: &str) -> Vec<String> {
-    get(v, path)
-        .and_then(Value::as_sequence)
-        .map(|s| {
-            s.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 // Never resolve an old reference to a newly generated identity just because
 // the name happens to be available in the converted output.
 fn reserve_profile_ids(root: &Value) -> Result<BTreeSet<String>, ConfigError> {
@@ -445,12 +439,13 @@ impl Importer {
         }
         self.appearance(root, &mut cfg);
         self.terminal(root, &mut cfg);
+        let profile_schemes = color_scheme::import(root, &mut cfg.appearance)?;
         self.hotkeys(root, &mut cfg, Platform::current());
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);
         let selector = get(root, "terminal.profile");
         let source_default = selector.and_then(Value::as_str).filter(|id| !id.trim().is_empty());
-        self.profiles(root, &mut cfg, &mut reserved, source_default)?;
+        self.profiles(root, &mut cfg, &mut reserved, source_default, profile_schemes)?;
 
         // Resolve only a source selection against imported rows, before adding
         // any generated ID. An absent or unresolved selector must never launch
@@ -498,38 +493,6 @@ impl Importer {
         })
     }
 
-    fn scheme(&mut self, cfg: &mut Config, v: &Value, what: &str) -> Option<String> {
-        let v = get(v, what)?;
-        let name = s(v, "name").unwrap_or_else(|| "Imported".into());
-        if purrminal_themes::find_scheme(&name).is_some() {
-            return Some(name);
-        }
-        let custom = CustomColorScheme {
-            name: name.clone(),
-            foreground: s(v, "foreground").unwrap_or_default(),
-            background: s(v, "background").unwrap_or_default(),
-            cursor: s(v, "cursor").unwrap_or_default(),
-            colors: strs(v, "colors"),
-        };
-        match custom.to_scheme() {
-            Ok(_) => {
-                if !cfg
-                    .appearance
-                    .custom_color_schemes
-                    .iter()
-                    .any(|c| c.name == name)
-                {
-                    cfg.appearance.custom_color_schemes.push(custom);
-                }
-                Some(name)
-            }
-            Err(e) => {
-                self.warn(format!("color scheme {name:?} not imported: {e}"));
-                None
-            }
-        }
-    }
-
     fn appearance(&mut self, root: &Value, cfg: &mut Config) {
         let a = &mut cfg.appearance;
         // Original Tabby saves its interface language at the YAML root.
@@ -564,79 +527,59 @@ impl Importer {
         if let Some(x) = b(root, "recoverTabs") {
             cfg.terminal.recover_tabs = x;
         }
-        let t = match get(root, "terminal") {
-            Some(t) => t.clone(),
-            None => return,
-        };
+        let Some(t) = get(root, "terminal") else { return };
         {
             let a = &mut cfg.appearance;
-            if let Some(x) = s(&t, "font") {
+            if let Some(x) = s(t, "font") {
                 a.font = x;
             }
-            a.fallback_font = s(&t, "fallbackFont").or(a.fallback_font.take());
-            if let Some(x) = f(&t, "fontSize") {
+            a.fallback_font = s(t, "fallbackFont").or(a.fallback_font.take());
+            if let Some(x) = f(t, "fontSize") {
                 a.font_size = x as f32;
             }
-            if let Some(x) = u(&t, "fontWeight") {
+            if let Some(x) = u(t, "fontWeight") {
                 a.font_weight = x as u16;
             }
-            if let Some(x) = u(&t, "fontWeightBold") {
+            if let Some(x) = u(t, "fontWeightBold") {
                 a.font_weight_bold = x as u16;
             }
-            if let Some(x) = f(&t, "linePadding") {
+            if let Some(x) = f(t, "linePadding") {
                 a.line_padding = x as f32;
             }
-            if let Some(x) = b(&t, "ligatures") {
+            if let Some(x) = b(t, "ligatures") {
                 a.ligatures = x;
             }
-            if let Some(x) = b(&t, "cursorBlink") {
+            if let Some(x) = b(t, "cursorBlink") {
                 a.cursor_blink = x;
             }
-            if let Some(x) = b(&t, "hideTabIndex") {
+            if let Some(x) = b(t, "hideTabIndex") {
                 a.hide_tab_index = x;
             }
-            if let Some(x) = b(&t, "hideCloseButton") {
+            if let Some(x) = b(t, "hideCloseButton") {
                 a.hide_close_button = x;
             }
         }
-        match s(&t, "cursor").as_deref() {
+        match s(t, "cursor").as_deref() {
             Some("beam") => cfg.appearance.cursor = CursorShape::Beam,
             Some("underline") => cfg.appearance.cursor = CursorShape::Underline,
             _ => {}
         }
-        if let Some(arr) = get(&t, "customColorSchemes").and_then(Value::as_sequence) {
-            for (i, _) in arr.iter().enumerate() {
-                let wrapper = {
-                    let mut m = serde_yaml::Mapping::new();
-                    m.insert("x".into(), arr[i].clone());
-                    Value::Mapping(m)
-                };
-                self.scheme(cfg, &wrapper, "x");
-            }
-        }
-        if let Some(n) = self.scheme(cfg, &t, "colorScheme") {
-            cfg.appearance.color_scheme = n;
-        }
-        if let Some(n) = self.scheme(cfg, &t, "lightColorScheme") {
-            cfg.appearance.light_color_scheme = n;
-        }
-
         let o = &mut cfg.terminal;
-        if let Some(raw) = get(&t, "paneResizeStep") {
+        if let Some(raw) = get(t, "paneResizeStep") {
             match number_value(raw).filter(|n| crate::valid_pane_resize_step(*n)) {
                 Some(step) => o.pane_resize_step = step,
                 None => self.warnings.push("invalid terminal.paneResizeStep; using the default step".into()),
             }
         }
-        if let Some(x) = u(&t, "scrollbackLines") {
+        if let Some(x) = u(t, "scrollbackLines") {
             o.scrollback_lines = x.min(u32::MAX as u64) as u32;
         }
-        o.bell = match s(&t, "bell").as_deref() {
+        o.bell = match s(t, "bell").as_deref() {
             Some("visual") => Bell::Visual,
             Some("audible") => Bell::Audible,
             _ => o.bell,
         };
-        o.right_click = match s(&t, "rightClick").as_deref() {
+        o.right_click = match s(t, "rightClick").as_deref() {
             Some("paste") => RightClick::Paste,
             Some("clipboard") => RightClick::Clipboard,
             Some("off") => RightClick::Off,
@@ -658,14 +601,14 @@ impl Importer {
             ("showBuiltinProfiles", &mut o.show_builtin_profiles),
         ];
         for (k, slot) in bools {
-            if let Some(x) = b(&t, k) {
+            if let Some(x) = b(t, k) {
                 *slot = x;
             }
         }
-        if let Some(x) = s(&t, "wordSeparator") {
+        if let Some(x) = s(t, "wordSeparator") {
             o.word_separator = x;
         }
-        if let Some(x) = f(&t, "minimumContrastRatio") {
+        if let Some(x) = f(t, "minimumContrastRatio") {
             o.minimum_contrast_ratio = x as f32;
         }
     }
@@ -804,6 +747,7 @@ impl Importer {
         cfg: &mut Config,
         reserved: &mut BTreeSet<String>,
         source_default: Option<&str>,
+        mut profile_schemes: BTreeMap<usize, String>,
     ) -> Result<(), ConfigError> {
         let Some(seq) = get(root, "profiles").and_then(Value::as_sequence) else {
             return Ok(());
@@ -924,12 +868,7 @@ impl Importer {
                 _ => SessionEndBehavior::Auto,
             };
             prof.weight = f(p, "weight").map(|x| x as i32).unwrap_or(0);
-            if let Some(name) = s(p, "terminalColorScheme.name") {
-                let wrap = p.clone();
-                prof.color_scheme = self
-                    .scheme(cfg, &wrap, "terminalColorScheme")
-                    .or(Some(name));
-            }
+            prof.color_scheme = profile_schemes.remove(&i);
             cfg.profiles.push(prof);
         }
         ssh_route::check_inherited_jumps(&cfg.profiles, seq, &inherited_jumps)
