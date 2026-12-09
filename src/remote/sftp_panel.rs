@@ -3,6 +3,7 @@
 //! optionally follow the terminal's working directory.
 
 mod listing;
+mod upload_selection;
 #[cfg(test)]
 mod submit_tests;
 use listing::{Listing, Row};
@@ -310,9 +311,15 @@ impl SftpPanel {
 
     pub fn upload(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let Some(s) = self.sftp.clone() else { return };
-        for local in paths {
-            let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-            let remote = purrminal_sftp::join(&self.cwd, &name);
+        let uploads = match upload_selection::plan(&self.cwd, paths) {
+            Ok(uploads) => uploads,
+            Err(err) => {
+                self.notice = Some((err.message(self.translator), true, Instant::now()));
+                cx.notify();
+                return;
+            }
+        };
+        for (local, remote) in uploads {
             let id = self.queue.push(Direction::Upload, local.clone(), remote.clone());
             let cancel = Arc::new(AtomicBool::new(false));
             self.cancels.push((id, cancel.clone()));

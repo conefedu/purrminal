@@ -124,6 +124,8 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("No matches", "无匹配结果"),
     ("No remote profiles yet", "还没有远程配置"),
     ("No such local file or folder", "本地没有该文件或文件夹"),
+    ("No uploads started: item {} has no name. Select a named file or folder.", "未开始本次上传：第 {} 项没有名称。请选择有名称的文件或文件夹。"),
+    ("No uploads started: item {} has a name that isn't valid Unicode. Rename it locally and select it again.", "未开始本次上传：第 {} 项的名称不是有效的 Unicode。请在本地重命名后重新选择。"),
     ("None", "无校验"),
     ("No system file dialog here; type a local file or folder path.", "此处没有系统文件对话框，请输入本地文件或文件夹路径。"),
     ("Nothing is listening on that port. Check the port and that sshd is running.", "该端口没有服务在监听。请检查端口以及 sshd 是否运行。"),
