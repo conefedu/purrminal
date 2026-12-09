@@ -14,12 +14,18 @@ out="$(mktemp -d)/preview"
 python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 ```
 
-构建从指定提交导出源码，使用独立的 Cargo 目标目录。它要求本机架构与 Rust host 相符、锁定依赖的 release 工作区测试通过，并在测试日志中确认本地 PTY 收到了输入。随后构建 release 二进制；如果依赖本机非系统动态库，则不产出 ZIP。预览包只包含以下内容：
+构建从指定提交导出源码，使用独立的 Cargo 目标目录。先验证 release 二进制与本机架构相符，且仅链接系统动态库。随后用真实 PTY 子进程分别验证输入回执、放大缩小后的尺寸和终端光标位置回复，再运行锁定依赖的 release 工作区测试。任一步失败都不会生成 ZIP。预览包只包含以下内容：
 
 - `Purrminal Preview.app`：可执行文件、与项目版本相符的 Info.plist、项目双许可证和仓库已记录的第三方声明等。
 - `build-info.json`：已审核提交、目标架构、工具链、SDK、Cargo.lock 和最终可执行文件的 SHA-256。
 
-只做本机 ad hoc 签名，不访问 Apple 账号。脚本先重读 ZIP，再用系统工具在临时目录解包，验证包内应用签名并运行该副本的 `--help`。这些步骤成功才会写出 ZIP 及配套的 `.sha256`；测试与构建日志保存在输出目录，不随包发布。重复运行要给新目录。通过这些检查仍不能证明 GUI、输入法、升级流程或干净系统均可用。
+只做本机 ad hoc 签名，不访问 Apple 账号。脚本先重读 ZIP，再用系统工具在临时目录解包，验证包内应用签名，并在只有系统工具路径和独立配置的环境中确认该副本能输出帮助，且选择不存在的配置时以状态 2 退出。这些步骤成功才会写出 ZIP 及配套的 `.sha256`；测试与构建日志保存在输出目录，不随包发布。重复运行要给新目录。通过这些检查仍不能证明 GUI、输入法、升级流程或干净系统均可用。
+
+## Apple Silicon 云端验收 / Hosted ARM64 pilot
+
+[该工作流](../.github/workflows/macos-native-pilot.yml)只响应公开仓库 `conefedu/purrminal` 的 `dot/named-split-readiness` 分支上对**此工作流文件本身**的推送。使用[公共仓库免费的标准 GitHub 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories) `macos-15`，不启用较大型号。运行器以匿名 Git 精确取回事件提交，使用镜像上的 Xcode 16.4，不请求令牌权限、不上传产物、不持久化缓存、不更改仓库设置。锁定依赖取回后离线构建，测试状态和预览包均只保存在一次性机器上。
+
+日志分别记录原生 release 构建、三个指定 PTY 测试、工作区测试命令、解包后的签名与 CLI 验证、最终 ZIP 摘要。只把实际出现的成功记录算作对应提交的证据；这不证明每个可选 OpenSSH / 串口用例都实际运行。即使全部通过，也不是 Intel 机器、Finder 启动、图形界面、输入法、正式签名或公证的验收。
 
 ## 离线核验已有 ZIP
 

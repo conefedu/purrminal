@@ -1,0 +1,100 @@
+name: macOS ARM64 native preview pilot
+
+# Ordinary backups, PRs, tags, main and changes to other files alone do not run it.
+on:
+  push:
+    branches: [dot/named-split-readiness]
+    paths: [.github/workflows/macos-native-pilot.yml]
+
+permissions: {}
+
+jobs:
+  native:
+    if: github.repository == 'conefedu/purrminal' && github.event.repository.visibility == 'public' && !github.event.deleted
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_TERM_COLOR: never
+      RUST_TEST_THREADS: '1'
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - name: Fetch the exact public source without credentials
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_REF" == refs/heads/dot/named-split-readiness ]]
+          git init -q
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Apple Silicon pilot on $GITHUB_SHA"
+
+      - name: Check native Apple Silicon, SDK and locked dependencies
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -sm)" = 'Darwin arm64'
+          python3 -c 'import platform, sys; assert sys.version_info >= (3, 11) and platform.machine() == "arm64"'
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          xcodebuild -version
+          xcrun --sdk macosx --find metal
+          xcrun --sdk macosx --find metallib
+          xcrun --sdk macosx --show-sdk-version
+          # Preserve the installed toolchain, not the default user's Cargo state.
+          export CARGO_HOME="$RUNNER_TEMP/purrminal-cargo"
+          mkdir "$CARGO_HOME"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
+          cargo fetch --locked --target aarch64-apple-darwin
+
+      - name: Build release, exercise native PTY, run workspace tests and verify unpacked app
+        id: preview
+        run: |
+          set -euo pipefail
+          umask 077
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export HOME="$RUNNER_TEMP/purrminal-home" CARGO_NET_OFFLINE=true
+          mkdir "$HOME"
+          # Keep temporary Unix socket names short on Darwin.
+          TMPDIR=$(mktemp -d /tmp/purrminal-mac.XXXXXX)
+          export TMPDIR
+          python3 tools/macos-preview.py build --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/purrminal-preview"
+
+      - name: Check exact local ARM64 ZIP, provenance and recorded digest (no upload)
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/purrminal-preview"
+          name="purrminal-preview-${GITHUB_SHA:0:12}-macos-arm64.zip"
+          shopt -s nullglob
+          zips=("$out"/*.zip)
+          [[ ${#zips[@]} == 1 && "${zips[0]}" == "$out/$name" ]]
+          line=$(cd "$out" && shasum -a 256 "$name")
+          digest=${line%% *}
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$(cat "$out/$name.sha256")" == "$digest  $name" ]]
+          python3 tools/macos-preview.py verify "$out/$name" --commit "$GITHUB_SHA" --arch arm64 --sha256 "$digest"
+          echo "Native Apple Silicon preview verified; local ZIP SHA-256 $digest. No upload."
+
+      - name: Summarize a failed build without printing terminal content
+        if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}
+        run: |
+          # Keep the original failure. Publish selected diagnostics, not the
+          # full compiler/fixture output, device state or a binary artifact.
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          out = Path(os.environ["RUNNER_TEMP"]) / "purrminal-preview"
+          pattern = re.compile(r"^(?:error(?:\[E\d+\])?:|ld: |clang: error:|test result: |test [\w:]+ \.\.\. FAILED$|test session::tests::[\w:]+ \.\.\. ok$)")
+          for name in ("build.log", "pty.log", "tests.log"):
+              if (out / name).is_file():
+                  with (out / name).open(errors="replace") as stream:
+                      selected = [line.rstrip()[:320] for line in stream if pattern.match(line)]
+                  for line in selected[-35:]:
+                      print(f"{name}: {line}")
+          PY

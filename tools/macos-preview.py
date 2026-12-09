@@ -31,7 +31,11 @@ NOTICES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "THIRD_PAR
 TEXT = {CONTENTS + "Resources/notices/" + name: name for name in NOTICES}
 TARGETS = {"arm64": ("aarch64-apple-darwin", 0x0100000C),
            "x86_64": ("x86_64-apple-darwin", 0x01000007)}
-PTY = "session::tests::local_pty_input_reaches_the_child"
+PTY_CASES = (
+    "session::tests::local_pty_input_reaches_the_child",
+    "session::tests::local_pty_geometry_reaches_the_child_after_grow_and_shrink",
+    "session::tests::headless_pty_services_cursor_query_before_child_output",
+)
 LOCAL_SIGNATURE = "ad hoc; no Developer ID or notarization"
 
 
@@ -138,12 +142,29 @@ def write_zip(directory, output):
                 shutil.copyfileobj(src, dst)
 
 
-def run(*args, **kwargs):
-    return subprocess.run(args, check=True, **kwargs)
+def run(*args, check=True, **kwargs):
+    return subprocess.run(args, check=check, **kwargs)
 
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
+
+
+def confirm_pty_run(log):
+    """Cargo exiting zero with zero tests, a skipped case or duplicate is not a receipt."""
+    tests, summaries = [], []
+    with log.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if line.startswith("test "):
+                if line.startswith("test result:"):
+                    summaries.append(line.rstrip())
+                else:
+                    tests.append(line.rstrip())
+    require(sorted(tests) == sorted(f"test {name} ... ok" for name in PTY_CASES)
+            and len(summaries) == 1
+            and re.fullmatch(r"test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; "
+                             r"\d+ filtered out; finished in [\d.]+s", summaries[0]),
+            "expected one passing, non-ignored native test each for input, resize and cursor replies")
 
 
 def build(commit, out):
@@ -182,14 +203,6 @@ def build(commit, out):
         env.pop("PURRMINAL_UI_PROBE", None)
         env["CARGO_TARGET_DIR"] = str(work / "target")
         flags = ["--locked", "--release", "--target", target]
-        log = out / "tests.log"
-        print(f"Running locked release workspace tests; log: {log}", flush=True)
-        with log.open("wb") as f:
-            run("cargo", "test", *flags, "--workspace", "--", "--color", "never", cwd=src, env=env,
-                stdout=f, stderr=subprocess.STDOUT)
-        with log.open("rb") as f:
-            require(any(line.strip() == f"test {PTY} ... ok".encode() for line in f),
-                    "workspace tests did not confirm the native PTY input round-trip")
         print(f"Building the native application; log: {out / 'build.log'}", flush=True)
         with (out / "build.log").open("wb") as f:
             run("cargo", "build", *flags, "-p", "purrminal", "--bin", "purrminal", cwd=src, env=env,
@@ -203,6 +216,22 @@ def build(commit, out):
         libs = output("xcrun", "otool", "-L", exe).splitlines()[1:]
         require(libs and all(line.strip().startswith(("/System/Library/", "/usr/lib/")) for line in libs),
                 "non-system linked library found; not a self-contained preview")
+        print(f"macOS receipt: native release executable, {arch}, system libraries only.", flush=True)
+        # Confirm these child-observed gates before the broader suite. A later
+        # failure still prevents packaging and does not invalidate a named test.
+        pty_log = out / "pty.log"
+        with pty_log.open("wb") as f:
+            run("cargo", "test", *flags, "-p", "purrminal", "--bin", "purrminal", "--",
+                "--exact", *PTY_CASES, "--test-threads=1", "--color", "never",
+                cwd=src, env=env, stdout=f, stderr=subprocess.STDOUT)
+        confirm_pty_run(pty_log)
+        print("macOS receipt: child-acknowledged input, grow/shrink and cursor replies, 3/3.", flush=True)
+        log = out / "tests.log"
+        print(f"Running locked release workspace tests; log: {log}", flush=True)
+        with log.open("wb") as f:
+            run("cargo", "test", *flags, "--workspace", "--", "--color", "never", cwd=src, env=env,
+                stdout=f, stderr=subprocess.STDOUT)
+        print("macOS receipt: locked release workspace test command passed.", flush=True)
         (stage / INFO).write_bytes(plistlib.dumps(plist(version)))
         for name, original in TEXT.items():
             p = stage / name
@@ -227,12 +256,22 @@ def build(commit, out):
         unpacked = work / "unpacked"
         run("/usr/bin/ditto", "-x", "-k", candidate, unpacked)
         run("/usr/bin/codesign", "--verify", "--strict", unpacked / APP)
-        result = run(unpacked / BIN, "--help", cwd=unpacked, env=env, capture_output=True, text=True, timeout=30)
-        require(result.stdout.startswith("usage: purrminal "), "packaged binary --help did not return expected usage")
+        # Validate the unpacked bytes with only OS library resolution / private
+        # settings. Do not pass through developer DYLD_*, profiles or vault data.
+        cli_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "HOME": str(state),
+                   "TMPDIR": str(state), "PURRMINAL_CONFIG": str(state / "empty.toml")}
+        cli = dict(cwd=unpacked, env=cli_env, capture_output=True, text=True, timeout=30)
+        result = run(unpacked / BIN, "--help", **cli)
+        require(result.stdout.startswith("usage: purrminal ") and "--import-tabby-layout" in result.stdout,
+                "packaged binary --help did not return expected usage")
+        missing = run(unpacked / BIN, "--profile", "preview:absent", check=False, **cli)
+        require(missing.returncode == 2 and 'Unknown profile "preview:absent".' in missing.stderr.splitlines(),
+                "unpacked binary did not reject the missing profile with exit 2")
         with (work / "digest").open("x", encoding="ascii") as f:
             f.write(f"{archive_hash}  {name}\n")
         os.link(candidate, out / name)
         os.link(work / "digest", out / (name + ".sha256"))
+        print("macOS receipt: unpacked ad hoc seal, CLI help and missing-profile exit 2 verified.", flush=True)
         print(out / name)
 
 

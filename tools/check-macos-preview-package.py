@@ -125,7 +125,11 @@ class MacPreview(unittest.TestCase):
         self.bundle()
         self.check("Info.plist mismatch")
 
-    def fake_build(self, out, *, pty=True, external_lib=False, help_text="usage: purrminal [--help]", signature_ok=True):
+    def fake_build(self, out, *, pty=True, workspace_ok=True, external_lib=False,
+                   help_text="usage: purrminal [--help] [--import-tabby-layout]",
+                   missing_code=2, missing_error='Unknown profile "preview:absent".',
+                   signature_ok=True):
+        operations = []
         def fake_output(*args):
             cmd = tuple(str(a) for a in args)
             if cmd[0] == "/usr/sbin/sysctl":
@@ -153,15 +157,27 @@ class MacPreview(unittest.TestCase):
                 self.assertIn("--release", cmd)
                 self.assertEqual(cmd[cmd.index("--target") + 1], self.target)
                 self.assertTrue((kwargs["cwd"] / "Cargo.toml").is_file())
-                if cmd[1] == "test":
-                    self.assertIn("--workspace", cmd)
-                    if pty:
-                        kwargs["stdout"].write(f"test {preview.PTY} ... ok\n".encode())
+                if cmd[1] == "test" and "--workspace" in cmd:
+                    self.assertEqual(operations, ["build", "pty"])
+                    if not workspace_ok:
+                        raise subprocess.CalledProcessError(101, args)
+                    operations.append("workspace")
+                elif cmd[1] == "test":
+                    self.assertEqual(operations, ["build"])
+                    self.assertEqual(cmd[cmd.index("--") + 1:], ("--exact", *preview.PTY_CASES,
+                                     "--test-threads=1", "--color", "never"))
+                    cases = preview.PTY_CASES if pty else preview.PTY_CASES[:1]
+                    kwargs["stdout"].write("".join(f"test {case} ... ok\n" for case in cases).encode())
+                    kwargs["stdout"].write(self.summary(len(cases)).encode())
+                    operations.append("pty")
                 else:
+                    self.assertEqual(operations, [])
+                    operations.append("build")
                     binary = Path(kwargs["env"]["CARGO_TARGET_DIR"]) / self.target / "release/purrminal"
                     binary.parent.mkdir(parents=True)
                     binary.write_bytes(image(self.cpu))
             elif cmd[:4] == ("/usr/bin/codesign", "--force", "--sign", "-"):
+                self.assertEqual(operations, ["build", "pty", "workspace"])
                 seal = Path(cmd[-1]) / "Contents/_CodeSignature/CodeResources"
                 seal.parent.mkdir()
                 seal.write_bytes(b"fixture, not a signature")
@@ -178,7 +194,14 @@ class MacPreview(unittest.TestCase):
             elif len(cmd) == 2 and cmd[-1] == "--help":
                 self.assertIn("unpacked", Path(cmd[0]).parts)
                 self.assertEqual(Path(cmd[0]).read_bytes(), image(self.cpu))
+                self.assertEqual(kwargs["env"]["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+                self.assertTrue(Path(kwargs["env"]["PURRMINAL_CONFIG"]).is_relative_to(self.root))
+                self.assertFalse(any(k.startswith("DYLD_") for k in kwargs["env"]))
                 return subprocess.CompletedProcess(args, 0, help_text, "")
+            elif cmd[1:] == ("--profile", "preview:absent"):
+                self.assertIn("unpacked", Path(cmd[0]).parts)
+                self.assertFalse(kwargs["check"])
+                return subprocess.CompletedProcess(args, missing_code, "", missing_error)
             else:
                 self.fail(cmd)
 
@@ -200,12 +223,32 @@ class MacPreview(unittest.TestCase):
         self.assertTrue(artifact.is_file())
 
     def test_failed_native_evidence_never_creates_a_zip(self):
-        for changes in (dict(pty=False), dict(external_lib=True), dict(signature_ok=False), dict(help_text="")):
+        for changes in (dict(pty=False), dict(workspace_ok=False), dict(external_lib=True), dict(signature_ok=False),
+                        dict(help_text=""), dict(missing_code=0), dict(missing_error="different error")):
             with self.subTest(changes=changes):
                 out = self.root / next(iter(changes))
                 with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                     self.fake_build(out, **changes)
                 self.assertEqual(list(out.glob("*.zip*")), [])
+
+    @staticmethod
+    def summary(n):
+        return f"test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s\n"
+
+    def test_native_pty_receipts_are_exact_named_and_not_skipped(self):
+        path = self.root / "pty.log"
+        good = [f"test {name} ... ok\n" for name in preview.PTY_CASES]
+        summary = self.summary(3)
+        path.write_text("".join(reversed(good)) + summary)
+        preview.confirm_pty_run(path)
+        for bad in ([], good, good + [self.summary(0)], good + [summary, summary], good[:2] + [summary],
+                    good[:2] + [good[0], summary], good + [good[0], summary],
+                    good[:2] + [good[2].replace(" ... ok", " ... ignored"), summary],
+                    good + [summary.replace("0 failed", "1 failed")]):
+            with self.subTest(bad=bad):
+                path.write_text("".join(bad))
+                with self.assertRaisesRegex(ValueError, "native test each"):
+                    preview.confirm_pty_run(path)
 
     @unittest.skipIf(sys.platform == "darwin", "non-Mac guard")
     def test_non_macos_build_cli_is_refused_without_creating_output(self):
