@@ -25,6 +25,16 @@ impl NameError {
 
 /// Validates a new name inside a directory listing (`siblings`).
 pub fn validate_name(name: &str, siblings: &[&str], current: Option<&str>) -> Result<String, NameError> {
+    validate_name_in(name, siblings.iter().copied(), current).map(str::to_owned)
+}
+
+/// Checks a proposed name without taking ownership of the directory listing.
+/// Local errors don't need a scan; a collision stops at the first exact match.
+pub fn validate_name_in<'n, 's>(
+    name: &'n str,
+    siblings: impl IntoIterator<Item = &'s str>,
+    current: Option<&str>,
+) -> Result<&'n str, NameError> {
     let n = name.trim();
     if n.is_empty() {
         return Err(NameError::Empty);
@@ -38,10 +48,10 @@ pub fn validate_name(name: &str, siblings: &[&str], current: Option<&str>) -> Re
     if current == Some(n) {
         return Err(NameError::Unchanged);
     }
-    if siblings.contains(&n) {
+    if siblings.into_iter().any(|s| s == n) {
         return Err(NameError::Exists);
     }
-    Ok(n.to_string())
+    Ok(n)
 }
 
 /// `rwx` grid for owner / group / other, plus the special bits kept as-is.

@@ -3,6 +3,8 @@
 //! optionally follow the terminal's working directory.
 
 mod listing;
+#[cfg(test)]
+mod submit_tests;
 use listing::{Listing, Row};
 
 use std::path::PathBuf;
@@ -43,6 +45,31 @@ pub enum Sheet {
     Preview { path: String, name: String, size: u64, content: Option<Result<Preview, String>> },
     /// Typed local path, when no system file dialog is available.
     UploadPath { field: TextField, error: Option<String> },
+}
+
+impl Sheet {
+    /// Only rename and mkdir consult sibling names, including hidden entries.
+    /// Keep an invalid edit intact so the user can correct and resubmit it.
+    fn prepare_name<'a>(&mut self, siblings: impl Iterator<Item = &'a str>) -> bool {
+        let (field, current, error) = match self {
+            Self::Rename { field, name, error, .. } => (field, Some(name.as_str()), error),
+            Self::Mkdir { field, error } => (field, None, error),
+            _ => return true,
+        };
+        match fileops::validate_name_in(&field.text, siblings, current) {
+            Ok(trimmed) => {
+                if trimmed.len() != field.text.len() {
+                    field.text = trimmed.to_owned();
+                }
+                *error = None;
+                true
+            }
+            Err(e) => {
+                *error = Some(e.message());
+                false
+            }
+        }
+    }
 }
 
 pub enum SftpEvent {
@@ -320,10 +347,6 @@ impl SftpPanel {
         self.listing.get(self.listing.selected()?).cloned()
     }
 
-    fn siblings(&self) -> Vec<&str> {
-        self.listing.names().collect()
-    }
-
     /// Runs `op` on a worker thread; its message lands in the notice line.
     fn run_op<F, Fut>(&mut self, op: F)
     where
@@ -410,33 +433,25 @@ impl SftpPanel {
 
     fn submit_sheet(&mut self, cx: &mut Context<Self>) {
         let l10n = self.translator;
-        let siblings: Vec<String> = self.siblings().into_iter().map(String::from).collect();
-        let sib: Vec<&str> = siblings.iter().map(String::as_str).collect();
-        let cwd = self.cwd.clone();
-        let Some(sheet) = self.sheet.take() else { return };
+        let Some(mut sheet) = self.sheet.take() else { return };
+        if !sheet.prepare_name(self.listing.names()) {
+            self.sheet = Some(sheet);
+            cx.notify();
+            return;
+        }
         match sheet {
-            Sheet::Rename { path, name, mut field, .. } => match fileops::validate_name(&field.text, &sib, Some(&name)) {
-                Ok(new) => {
-                    let to = purrminal_sftp::join(&purrminal_sftp::parent(&path), &new);
-                    let msg = l10n.tf("Renamed to {}", &[&new]);
-                    self.reselect = Some(new.clone());
-                    self.run_op(move |s| async move { s.rename(&path, &to).await.map(|_| msg).map_err(|e| e.to_string()) });
-                }
-                Err(e) => {
-                    let error = Some(e.message());
-                    field.text = field.text.clone();
-                    self.sheet = Some(Sheet::Rename { path, name, field, error });
-                }
-            },
-            Sheet::Mkdir { field, .. } => match fileops::validate_name(&field.text, &sib, None) {
-                Ok(new) => {
-                    let path = purrminal_sftp::join(&cwd, &new);
-                    let msg = l10n.tf("Created folder {}", &[&new]);
-                    self.reselect = Some(new.clone());
-                    self.run_op(move |s| async move { s.mkdir(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
-                }
-                Err(e) => self.sheet = Some(Sheet::Mkdir { field, error: Some(e.message()) }),
-            },
+            Sheet::Rename { path, field, .. } => {
+                let to = purrminal_sftp::join(&purrminal_sftp::parent(&path), &field.text);
+                let msg = l10n.tf("Renamed to {}", &[&field.text]);
+                self.reselect = Some(field.text);
+                self.run_op(move |s| async move { s.rename(&path, &to).await.map(|_| msg).map_err(|e| e.to_string()) });
+            }
+            Sheet::Mkdir { field, .. } => {
+                let path = purrminal_sftp::join(&self.cwd, &field.text);
+                let msg = l10n.tf("Created folder {}", &[&field.text]);
+                self.reselect = Some(field.text);
+                self.run_op(move |s| async move { s.mkdir(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
+            }
             Sheet::Delete { path, name, .. } => {
                 let msg = l10n.tf("Deleted {}", &[&name]);
                 self.run_op(move |s| async move { s.delete(&path).await.map(|_| msg).map_err(|e| e.to_string()) });
