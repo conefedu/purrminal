@@ -335,3 +335,17 @@ marker. This is evidence for the test driver's reply handling, not Windows
 or GUI acceptance. The separate no-default-features app run passed **379**
 with seven ignored (overlapping coverage). Neither count includes filtered
 child-test receipts.
+
+### Integrated R10 candidate
+
+On a clean archive of [29a33bd](https://github.com/conefedu/purrminal/commit/29a33bd45a344157438212232e91d1f7a60761ec),
+the stock Debian x86-64 workspace recorded **705 passed, 12 failed and 13
+ignored**. The twelve failures have the same names as in R9. There were no
+missing-prerequisite skip messages. The four new local-tab tests passed,
+including a real second shell in the live working directory without rerunning
+the first shell's command. All four staged SFTP tests passed against the
+ephemeral OpenSSH server, including both changed-size rejection cases.
+The separate no-default-features app suite recorded **384 passed, zero
+failed and eight ignored** (overlapping coverage). Neither run opened a
+window. The [Ubuntu pilot](linux-native-pilot.md) exercises its SSH and X11
+targets separately; its results do not change this workspace total.
