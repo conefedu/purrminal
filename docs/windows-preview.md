@@ -113,6 +113,12 @@ The complete workspace **failed** (Cargo exit 101). Of 755 reported passes, 33 w
 
 These locations identify failing checks, not a diagnosis. The passing package tests do not establish a passing workspace, desktop/IME behavior, an installation lifecycle, or release readiness.
 
+### R19 Windows workspace qualification
+
+[Native Windows x64 run 48417408282](https://github.com/conefedu/purrminal/actions/runs/48417408282) passed on [473cdf7](https://github.com/conefedu/purrminal/commit/473cdf71986567ae7f437453c8498e8420c4d4ed), on its first and only attempt. The unfiltered locked workspace accounted for all 46 Cargo targets: **730 exercised passes, zero failures and 21 ignored**. The 33 Unix-only fixture early returns were excluded. Both loopback connection-refusal cases, both Telnet shutdown cases and the named-layout profile edit/removal case passed in their original suites.
+
+The separate MSVC release build, ConPTY input/output and child-observed resize, staged EXE CLI, synthetic SSH-agent pipe and local ZIP verification also passed. The runner reported ZIP SHA-256 `62a31404732b3d04b45c8b73e15fb73c303b1bfc66ac6bb07f17771a0b9697fb`; no artifacts were uploaded. This run did not cover desktop input or IME, signing, or installing, upgrading and rolling back a distribution.
+
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
