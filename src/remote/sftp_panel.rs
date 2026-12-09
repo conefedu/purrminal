@@ -617,8 +617,7 @@ impl Render for SftpPanel {
         let hidden = self.listing.hidden_len();
         let parent = self.has_parent_row();
         let generation = self.listing.generation();
-        let active = self.queue.active();
-        let overall = self.queue.overall();
+        let (active, overall) = self.queue.summary();
         let toolbar = self.render_toolbar(cx).into_any_element();
         let rows = uniform_list(ElementId::NamedInteger("sftp-list".into(), generation), visible + usize::from(parent),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {

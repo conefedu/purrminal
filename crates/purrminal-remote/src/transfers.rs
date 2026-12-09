@@ -178,17 +178,30 @@ impl TransferQueue {
         self.items.iter().filter(|t| !t.state.finished()).count()
     }
 
+    /// Number of unfinished transfers and their byte-weighted fraction, for
+    /// the queue header. Count queued rows even when no size is known yet.
+    pub fn summary(&self) -> (usize, Option<f32>) {
+        // Two individually valid u64 counters need not sum to a u64.
+        let (mut active, mut done, mut total) = (0, 0u128, 0u128);
+        for row in &self.items {
+            if !row.state.finished() {
+                active += 1;
+                done += u128::from(row.transferred);
+                total += u128::from(row.total.max(row.transferred));
+            }
+        }
+        let overall = (active != 0).then(|| if total == 0 { 0.0 } else { done as f32 / total as f32 });
+        (active, overall)
+    }
+
     /// Aggregate fraction across unfinished transfers (for the header meter).
     pub fn overall(&self) -> Option<f32> {
-        let live: Vec<_> = self.items.iter().filter(|t| !t.state.finished()).collect();
-        if live.is_empty() {
-            return None;
-        }
-        let (d, t) = live.iter().fold((0u64, 0u64), |(d, t), x| (d + x.transferred, t + x.total.max(x.transferred)));
-        Some(if t == 0 { 0.0 } else { d as f32 / t as f32 })
+        self.summary().1
     }
 }
 
+#[cfg(test)]
+mod summary_tests;
 
 #[cfg(test)]
 mod tests {
