@@ -1,10 +1,11 @@
 use crate::SshError;
 use russh::client::{Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod local_agent;
 
 #[derive(Clone)]
 pub enum AuthMethod {
@@ -157,16 +158,7 @@ async fn agent<H: russh::client::Handler>(
     user: &str,
     socket: Option<&std::path::Path>,
 ) -> Result<bool, SshError> {
-    let mut client = match socket {
-        Some(p) => AgentClient::connect_uds(p)
-            .await
-            .map_err(|e| SshError::Agent(e.to_string()))?
-            .dynamic(),
-        None => AgentClient::connect_env()
-            .await
-            .map_err(|e| SshError::Agent(e.to_string()))?
-            .dynamic(),
-    };
+    let mut client = local_agent::connect(socket).await?;
     let ids = client
         .request_identities()
         .await
@@ -200,10 +192,7 @@ pub struct AgentKey {
 
 /// Lists the identities in ssh-agent (`socket`, else `$SSH_AUTH_SOCK`).
 pub async fn agent_keys(socket: Option<&std::path::Path>) -> Result<Vec<AgentKey>, SshError> {
-    let mut client = match socket {
-        Some(p) => AgentClient::connect_uds(p).await.map_err(|e| SshError::Agent(e.to_string()))?.dynamic(),
-        None => AgentClient::connect_env().await.map_err(|e| SshError::Agent(e.to_string()))?.dynamic(),
-    };
+    let mut client = local_agent::connect(socket).await?;
     let ids = client.request_identities().await.map_err(|e| SshError::Agent(e.to_string()))?;
     Ok(ids
         .into_iter()

@@ -25,6 +25,7 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - name: Check out the exact public source without credentials
+        id: source
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source commit.' }
@@ -62,3 +63,23 @@ jobs:
           python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest
           if ($LASTEXITCODE) { throw 'Local ZIP verification failed.' }
           Write-Host "Build, input/output and local ZIP verified; SHA-256 $digest. No upload."
+
+      - name: Verify the Windows agent transport using an empty test-only named pipe
+        # Keep a separate receipt even if an unrelated app/preview gate fails.
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $case = 'auth::local_agent::tests::lists_empty_synthetic_windows_agent'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'purrminal-preview/target'
+          $log = Join-Path $env:RUNNER_TEMP 'purrminal-ssh-agent-test.log'
+          cargo test --locked --target x86_64-pc-windows-msvc -p purrminal-ssh --lib $case -- --exact --color never *> $log
+          $exitCode = $LASTEXITCODE
+          $named = '^test ' + [regex]::Escape($case) + ' \.\.\. ok$'
+          if ($exitCode -ne 0 -or !(Select-String -LiteralPath $log -CaseSensitive -Quiet -Pattern $named) -or
+              !(Select-String -LiteralPath $log -CaseSensitive -Quiet -Pattern '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            Select-String -LiteralPath $log -Pattern '(?i)^error|^test result:|^test auth::|panicked at|^\s*-->' |
+              Select-Object -First 30 | ForEach-Object { Write-Host "diagnostic: $($_.Line)" }
+            throw 'Expected exactly one passing, non-ignored Windows agent transport test.'
+          }
+          Write-Host 'Confirmed synthetic Windows SSH-agent pipe: one test passed; no real agent or keys used.'
