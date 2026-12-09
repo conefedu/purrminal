@@ -350,25 +350,29 @@ Host *
 
     #[test]
     fn includes_are_followed() {
-        let mut calls = vec![];
-        let e = parse_with("Include extra\nHost top\n", Some(Path::new("/home/me")), &mut |p| {
-            calls.push(p.to_path_buf());
-            Some("Host inner\n HostName 1.2.3.4\n".into())
-        });
-        assert_eq!(calls, [PathBuf::from("/home/me/.ssh/extra")]);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("fixture home");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("config"), "Include extra\nHost top\n").unwrap();
+        std::fs::write(ssh.join("extra"), "Host inner\n HostName 1.2.3.4\n").unwrap();
+        let e = load_user_config(&home);
         assert_eq!(e.iter().map(|x| x.alias.as_str()).collect::<Vec<_>>(), ["inner", "top"]);
+        assert_eq!(e[0].hostname.as_deref(), Some("1.2.3.4"));
     }
 
     #[test]
     fn profiles_link_jumps_and_skip_existing() {
         let mut cfg = Config::default();
         cfg.profiles.push(Profile::new("ssh:mine", "mine", ProfileKind::Ssh(SshOptions { host: "bastion.example.net".into(), port: 2222, user: "ops".into(), ..Default::default() })));
-        let ps = to_profiles(&parse(SAMPLE), &cfg, Some(Path::new("/home/me")));
+        let home = tempfile::tempdir().unwrap();
+        let ps = to_profiles(&parse(SAMPLE), &cfg, Some(home.path()));
         assert_eq!(ps.len(), 1, "bastion already exists as ssh:mine");
         let ProfileKind::Ssh(o) = &ps[0].kind else { panic!() };
         assert_eq!(ps[0].id, "ssh:cfg-web1");
         assert_eq!(o.jump_host.as_deref(), Some("ssh:mine"), "jump alias links to the profile that covers it");
-        assert_eq!(o.private_keys, ["/home/me/.ssh/id_ed25519"]);
+        let keys: Vec<_> = o.private_keys.iter().map(PathBuf::from).collect();
+        assert_eq!(keys, [home.path().join(".ssh").join("id_ed25519")]);
         assert!(o.agent_forward);
         assert_eq!(ps[0].tags, ["ssh_config"]);
         let all = to_profiles(&parse(SAMPLE), &Config::default(), None);

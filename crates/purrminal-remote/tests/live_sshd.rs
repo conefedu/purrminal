@@ -178,12 +178,24 @@ fn sftp_browse_upload_download_with_progress_rows() {
 /// preview via a bounded read, and recursive delete.
 #[test]
 fn sftp_file_operations_for_the_panel() {
-    use purrminal_remote::fileops::{classify, validate_name, ModeBits, NameError, Preview, PREVIEW_BYTES};
     require_sshd!();
     let s = TestSshd::start();
     let sess = connect_blocking(base(&s, UnknownHostAction::AcceptNew)).expect("connect");
     let ctl = sess.control();
     let sftp = block_on(async move { purrminal_sftp::Sftp::open(&ctl).await }).expect("sftp subsystem");
+    check_panel_file_operations(&s, sftp);
+}
+
+#[test]
+fn sftp_file_operations_without_requesting_a_terminal() {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    check_panel_file_operations(&server, sftp);
+}
+
+fn check_panel_file_operations(s: &TestSshd, sftp: purrminal_sftp::Sftp) {
+    use purrminal_remote::fileops::{classify, validate_name, ModeBits, NameError, Preview, PREVIEW_BYTES};
     let root = s.path("ops");
     std::fs::create_dir_all(&root).unwrap();
     let root = root.display().to_string();
@@ -212,10 +224,12 @@ fn sftp_file_operations_for_the_panel() {
     bits.toggle(1, 1); // and off again: 644
     bits.toggle(2, 0); // others read off: 640
     assert_eq!(bits.octal(), "640");
-    let (p, m) = (format!("{d}/server.log"), bits.0);
-    { let sf = sftp.clone(); block_on(async move { sf.chmod(&p, m).await }).unwrap(); }
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(format!("{d}/server.log")).unwrap().permissions().mode() & 0o777, 0o640);
+    let (sf, p) = (sftp.clone(), format!("{d}/server.log"));
+    let attrs = block_on(async move {
+        sf.chmod(&p, bits.0).await?;
+        sf.stat(&p).await
+    }).expect("read back the server's attributes after chmod");
+    assert_eq!(attrs.mode & 0o777, 0o640);
     // preview: text and binary
     let (sf, p) = (sftp.clone(), format!("{d}/server.log"));
     let head = block_on(async move { sf.read_head(&p, PREVIEW_BYTES).await }).unwrap();
