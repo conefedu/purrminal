@@ -717,7 +717,10 @@ fn imports_ssh_endpoint_defaults_in_tabby_precedence_order() {
         panic!("not a Telnet profile");
     };
     assert_eq!((options.host.as_str(), options.port), ("telnet.invalid", 23));
-    assert!(report.warnings.iter().any(|w| w.contains("not inherited")));
+    // Each of the five SSH rows has an effective inline password. A
+    // specific value-free notice replaces the old generic default warning.
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("inline password dropped")).count(), 5);
+    assert!(!report.warnings.iter().any(|w| w.contains("were not inherited")));
     for secret in ["SYNTHETIC_GLOBAL_MARKER", "SYNTHETIC_GROUP_MARKER"] {
         assert!(!report.config.to_toml_string().unwrap().contains(secret));
         assert!(!report.warnings.iter().any(|w| w.contains(secret)));

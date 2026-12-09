@@ -17,7 +17,7 @@ profiles:
 ssh:
   recentConnections: [{host: SECRET_HISTORY}]
   connections:
-    - {name: Destination, id: discarded, group: Work, color: '#aabbcc', disableDynamicTitle: true, host: dest.invalid, port: '2222', user: dev, auth: publicKey, privateKeys: ['file:///virtual/nonexistent key', '~/other key'], jumpHost: Existing, password: SECRET_DROP}
+    - {name: Destination, id: discarded, group: Work, color: '#aabbcc', disableDynamicTitle: true, host: dest.invalid, port: '2222', user: dev, auth: publicKey, privateKeys: ['file:///virtual/nonexistent key', '/virtual/other key'], jumpHost: Existing, password: SECRET_DROP}
     - {name: Gateway, group: Work, host: gateway.invalid}
 serial: {connections: [{name: Cable, port: 'fixture', baudrate: 9600}]}
 "#;
@@ -43,7 +43,7 @@ serial: {connections: [{name: Cable, port: 'fixture', baudrate: 9600}]}
     let ProfileKind::Ssh(o) = &dst.kind else { panic!() };
     assert_eq!((o.host.as_str(), o.user.as_str(), o.port), ("dest.invalid", "dev", 2222));
     assert_eq!(o.auth, Some(SshAuth::PublicKey));
-    assert_eq!(o.private_keys, ["/virtual/nonexistent key", "~/other key"]);
+    assert_eq!(o.private_keys, ["/virtual/nonexistent key", "/virtual/other key"]);
     assert_eq!(o.jump_host.as_deref(), Some("stable"));
     assert_eq!(cfg.jump_chain(&dst.id).unwrap().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [gateway.id.as_str(), "stable"]);
     assert_eq!(cfg.to_toml_string().unwrap(), import_tabby_yaml(src).unwrap().config.to_toml_string().unwrap());
@@ -77,6 +77,7 @@ fn ambiguous_routes_bad_keys_or_unrepresentable_options_leave_no_partial_files_o
         "{host: ok.invalid, privateKeys: ['vault://SECRET_REFERENCE']}",
         "{host: ok.invalid, privateKeys: ['-----BEGIN SECRET MATERIAL-----']}",
         "{host: ok.invalid, privateKeys: ['/keys/%h']}",
+        "{host: ok.invalid, privateKeys: ['~/SECRET_KEY']}",
         "{host: ok.invalid, privateKey: '/stale in version two'}",
         "{host: ok.invalid, forwardedPorts: [{port: 98765, targetAddress: SECRET_HOST}]}",
         "{host: ok.invalid, port: 65558}",

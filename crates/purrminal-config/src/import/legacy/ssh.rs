@@ -2,7 +2,7 @@
 //! mint fresh identities before resolving name-based jumps on *all* SSH rows.
 //! Unlike Tabby, never silently discard an unresolved route or pick a namesake.
 //! https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/config.service.ts#L302-L356
-use super::super::{allocate_import_id, has_other_ssh_defaults, option_uint, reserve_profile_ids, ConfigError, Importer};
+use super::super::{allocate_import_id, has_other_ssh_defaults, option_uint, reserve_profile_ids, ConfigError, Importer, ssh_auth::literal_key_path};
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,19 +57,6 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer, version: u32,
     resolve_jumps(profiles)
 }
 
-fn plain_key_reference(value: &Value) -> bool {
-    let Some(text) = value.as_str() else { return false };
-    let path = text.strip_prefix("file://").unwrap_or(text);
-    // No opening files, keychain, vault, placeholder substitution or guessing
-    // relative paths in a different program's working directory. No key data.
-    if path.is_empty() || path.chars().any(char::is_control) || path.contains("%h") || path.contains("%r") {
-        return false;
-    }
-    let b = path.as_bytes();
-    (path.starts_with('/') && !path.starts_with("//")) || path.starts_with("~/") || path.starts_with("~\\")
-        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
-}
-
 fn profile(row: Value, version: u32, id: String, importer: &mut Importer) -> Result<Value, Error> {
     let Value::Mapping(mut o) = row else { return Err(Invalid("ssh.connections rows must be mappings")) };
     let mut p = Mapping::new();
@@ -90,7 +77,7 @@ fn profile(row: Value, version: u32, id: String, importer: &mut Importer) -> Res
         }
     }
     if let Some(key) = o.remove("privateKey").filter(|v| !v.is_null() && v.as_str() != Some("")) {
-        if version != 0 || !plain_key_reference(&key) {
+        if version != 0 || literal_key_path(&key).is_none() {
             return Err(Invalid("ssh.connections privateKey must be a pre-v1 literal file path"));
         }
         o.insert("privateKeys".into(), Value::Sequence(vec![key]));
@@ -105,7 +92,7 @@ fn profile(row: Value, version: u32, id: String, importer: &mut Importer) -> Res
             Some("keepaliveInterval" | "keepaliveCountMax" | "readyTimeout") => value.is_null() || option_uint(value).is_some(),
             Some("agentForward" | "x11" | "skipBanner") => value.is_null() || value.is_bool(),
             Some("auth") => value.is_null() || matches!(value.as_str(), Some("password" | "publicKey" | "agent" | "keyboardInteractive")),
-            Some("privateKeys") => value.is_null() || value.as_sequence().is_some_and(|list| list.iter().all(plain_key_reference)),
+            Some("privateKeys") => value.is_null() || value.as_sequence().is_some_and(|list| list.iter().all(|v| literal_key_path(v).is_some())),
             // Forwarding, proxy configuration, login scripts and extension
             // options are not reconstructed by this bounded legacy migration.
             // Do not emit a plausible but different route, even with --force.

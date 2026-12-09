@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod legacy;
 mod local;
+mod ssh_auth;
 mod ssh_route;
 mod split_layout;
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
@@ -269,10 +270,10 @@ const SSH_ENDPOINT_KEYS: [&str; 3] = ["host", "user", "port"];
 // Pre-v3 connections keep their stricter, endpoint-only policy: a
 // name-based jump in a legacy default is not a modern profile ID.
 fn has_other_ssh_defaults(layer: &Value) -> bool {
-    unhandled_ssh_defaults(layer, &[])
+    unhandled_ssh_defaults(layer, |_| false)
 }
 
-fn unhandled_ssh_defaults(layer: &Value, additional_keys: &[&str]) -> bool {
+fn unhandled_ssh_defaults(layer: &Value, handles_additional: impl Fn(&str) -> bool) -> bool {
     let Some(fields) = layer.as_mapping() else {
         return !layer.is_null();
     };
@@ -280,7 +281,7 @@ fn unhandled_ssh_defaults(layer: &Value, additional_keys: &[&str]) -> bool {
         if key.as_str() == Some("options") {
             if let Some(options) = value.as_mapping() {
                 options.keys().any(|key| {
-                    !key.as_str().is_some_and(|s| SSH_ENDPOINT_KEYS.contains(&s) || additional_keys.contains(&s))
+                    !key.as_str().is_some_and(|s| SSH_ENDPOINT_KEYS.contains(&s) || handles_additional(s))
                 })
             } else {
                 !value.is_null()
@@ -890,9 +891,10 @@ impl Importer {
         row: usize,
     ) -> Result<SshOptions, ConfigError> {
         let d = SshOptions::default();
-        if [group_defaults, global_defaults].into_iter().flatten().any(|l| unhandled_ssh_defaults(l, ssh_route::KEYS)) {
+        if [group_defaults, global_defaults].into_iter().flatten().any(|l| unhandled_ssh_defaults(l,
+            |k| ssh_route::KEYS.contains(&k) || ssh_auth::KEYS.contains(&k))) {
             self.warn(format!(
-                "profile {name:?}: SSH defaults beyond the endpoint and supported route settings were not inherited; review settings before connecting"
+                "profile {name:?}: SSH defaults beyond the supported endpoint, authentication and route settings were not inherited; review settings before connecting"
             ));
         }
         let endpoint = ProfileOptionFields {
@@ -900,26 +902,10 @@ impl Importer {
                 .map(|layer| layer.and_then(|l| l.get("options"))),
             provider: "ssh", row,
         };
-        if get(p, "options.password").is_some() {
-            self.warn(format!(
-                "profile {name:?}: inline password dropped (secrets are never imported)"
-            ));
+        let (auth, private_keys) = endpoint.ssh_auth()?;
+        if endpoint.get("password").is_some_and(|v| !v.is_null()) {
+            self.warn(format!("SSH profile at source row {row}: inline password dropped (secrets are never imported)"));
         }
-        let auth = match s(p, "options.auth").as_deref() {
-            Some("password") => Some(SshAuth::Password),
-            Some("publicKey") => Some(SshAuth::PublicKey),
-            Some("agent") => Some(SshAuth::Agent),
-            Some("keyboardInteractive") => Some(SshAuth::KeyboardInteractive),
-            None => None,
-            Some(o) => {
-                self.warn(format!("profile {name:?}: unknown auth {o:?}"));
-                None
-            }
-        };
-        let private_keys = strs(p, "options.privateKeys")
-            .into_iter()
-            .map(|k| k.strip_prefix("file://").map(String::from).unwrap_or(k))
-            .collect();
         let mut options = SshOptions {
             host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
             port: endpoint.tcp_port(self, d.port),

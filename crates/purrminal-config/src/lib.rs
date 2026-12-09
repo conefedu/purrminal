@@ -60,6 +60,13 @@ pub enum ConfigError {
         field: String,
         expected: &'static str,
     },
+    #[error("SSH profile at source row {row}: options.{field} must be {expected}; fix a copy of the source YAML before importing")]
+    InvalidSshAuthOption {
+        row: usize,
+        // Never retain a key reference, unsupported value or other source text.
+        field: &'static str,
+        expected: &'static str,
+    },
     #[error("Tabby configuration YAML must contain a mapping at the top level")]
     TabbyYamlMustBeMapping,
     #[error(transparent)]
