@@ -5,7 +5,9 @@
 //! Async API; from synchronous code wrap calls in [`purrminal_ssh::block_on`]
 //! (`Sftp` is cheap to clone, so move a clone into the future).
 //! Transfers report [`Progress`] through a callback that can cancel them by
-//! returning `false`. Each file is staged in its destination directory before
+//! returning `false`, including while visiting a tree of empty directories.
+//! Cancellation is cooperative: it cannot interrupt an in-flight request.
+//! Each file is staged in its destination directory before
 //! publication. Cancellation or a mismatch with a known regular file size
 //! does not remove or truncate an existing target. A byte count is not a
 //! snapshot: same-length edits are not detected.
@@ -124,10 +126,11 @@ fn staging_name(remote: &str, nonce: u128) -> String {
     format!("{dir}.purrminal-upload-{nonce:032x}.part")
 }
 
-/// Transfer progress for one file.
+/// Transfer progress for one file, or a checkpoint while visiting a directory.
+/// Directories report zero bytes and do not increment `files_done`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Progress {
-    /// Remote path of the file being transferred.
+    /// Remote path of the current file or directory.
     pub path: String,
     pub transferred: u64,
     pub total: u64,
@@ -136,6 +139,14 @@ pub struct Progress {
 }
 
 impl Progress {
+    fn directory(path: &str, files_done: usize) -> Self {
+        Self { path: path.into(), transferred: 0, total: 0, files_done }
+    }
+
+    fn report(&self, progress: &mut (dyn FnMut(&Progress) -> bool + Send)) -> Result<()> {
+        if progress(self) { Ok(()) } else { Err(SftpError::Cancelled) }
+    }
+
     // Reject the first oversized read *before* writing or announcing it.
     // EOF is successful only if all advertised bytes actually arrived.
     fn after_read(&self, n: usize, expected: Option<u64>) -> Result<u64> {
@@ -275,16 +286,25 @@ impl Sftp {
         let lerr = |source| SftpError::Local { path: local.to_path_buf(), source };
         let meta = tokio::fs::metadata(local).await.map_err(lerr)?;
         if meta.is_dir() {
-            if !self.exists(remote).await? {
-                self.mkdir(remote).await?;
-            }
-            let mut total = 0;
+            let visit = Progress::directory(remote, *done);
+            visit.report(progress)?;
             let mut rd = tokio::fs::read_dir(local).await.map_err(lerr)?;
             let mut names = vec![];
             while let Some(e) = rd.next_entry().await.map_err(lerr)? {
                 names.push(e.file_name());
+                // Local enumeration is incremental; a wide directory need
+                // not wait until sorting and recursion to observe Cancel.
+                if names.len() % 256 == 0 {
+                    visit.report(progress)?;
+                }
             }
             names.sort();
+            let exists = self.exists(remote).await?;
+            visit.report(progress)?;
+            if !exists {
+                self.mkdir(remote).await?;
+            }
+            let mut total = 0;
             for n in names {
                 let r = join(remote, &n.to_string_lossy());
                 total += Box::pin(self.upload_inner(&local.join(&n), &r, progress, done)).await?;
@@ -311,9 +331,7 @@ impl Sftp {
         let mut p = Progress { path: remote.into(), transferred: 0, total, files_done: *done };
         let mut buf = vec![0u8; CHUNK];
         let res: Result<()> = async {
-            if !progress(&p) {
-                return Err(SftpError::Cancelled);
-            }
+            p.report(progress)?;
             loop {
                 let n = f.read(&mut buf).await.map_err(lerr)?;
                 let transferred = p.after_read(n, expected)?;
@@ -322,9 +340,7 @@ impl Sftp {
                 }
                 out.write_all(&buf[..n]).await.map_err(|e| SftpError::Other(format!("{remote}: {e}")))?;
                 p.transferred = transferred;
-                if !progress(&p) {
-                    return Err(SftpError::Cancelled);
-                }
+                p.report(progress)?;
             }
             out.flush().await.map_err(|e| SftpError::Other(format!("{remote}: {e}")))?;
             Ok(())
@@ -402,9 +418,15 @@ impl Sftp {
         // browser's display-oriented Entry maps an absent size to zero.
         let attrs = self.attributes(remote).await?;
         if attrs.file_type().is_dir() {
+            let visit = Progress::directory(remote, *done);
+            visit.report(progress)?;
+            // The remote listing is one awaited operation; poll again before
+            // creating anything even if it returned no children.
+            let entries = self.list(remote).await?;
+            visit.report(progress)?;
             tokio::fs::create_dir_all(local).await.map_err(lerr)?;
             let mut total = 0;
-            for e in self.list(remote).await? {
+            for e in entries {
                 total += Box::pin(self.download_inner(&e.path, &local.join(&e.name), progress, done)).await?;
             }
             return Ok(total);
@@ -420,9 +442,7 @@ impl Sftp {
         let mut p = Progress { path: remote.into(), transferred: 0, total: attrs.size.unwrap_or(0), files_done: *done };
         let mut buf = vec![0u8; CHUNK];
         let res: Result<()> = async {
-            if !progress(&p) {
-                return Err(SftpError::Cancelled);
-            }
+            p.report(progress)?;
             loop {
                 let n = inp.read(&mut buf).await.map_err(|e| SftpError::Other(format!("{remote}: {e}")))?;
                 let transferred = p.after_read(n, expected)?;
@@ -431,9 +451,7 @@ impl Sftp {
                 }
                 out.write_all(&buf[..n]).await.map_err(lerr)?;
                 p.transferred = transferred;
-                if !progress(&p) {
-                    return Err(SftpError::Cancelled);
-                }
+                p.report(progress)?;
             }
             out.flush().await.map_err(lerr)?;
             Ok(())

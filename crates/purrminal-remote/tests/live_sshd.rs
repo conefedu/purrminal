@@ -394,3 +394,80 @@ fn staged_sftp_upload_rejects_source_size_changes() {
 fn staged_sftp_download_rejects_source_size_changes() {
     check_changing_sftp_source(Direction::Download);
 }
+
+fn check_recursive_sftp_directory_cancel(direction: Direction) {
+    require_sshd!();
+    let server = TestSshd::start();
+    let (_session, sftp) = file_transfer_session(&server);
+    let local = tempfile::tempdir().unwrap();
+    let remote = server.path("tree");
+    std::fs::create_dir(&remote).unwrap();
+    let (source, destination) = match direction {
+        Direction::Upload => (local.path().join("source"), remote.join("destination")),
+        Direction::Download => (remote.join("source"), local.path().join("destination")),
+    };
+    for name in ["a-first", "b-stop/empty", "c-later"] {
+        std::fs::create_dir_all(source.join(name)).unwrap();
+    }
+    let remote_path = match direction {
+        Direction::Upload => &destination,
+        Direction::Download => &source,
+    };
+    let run = |mut stop: Option<(std::path::PathBuf, usize, usize)>| {
+        let (sf, src, dst) = (sftp.clone(), source.clone(), destination.clone());
+        block_on(async move {
+            let on_progress = |p: &purrminal_sftp::Progress| {
+                if let Some((path, completed, allow)) = &mut stop {
+                    if std::path::Path::new(&p.path) == path.as_path() {
+                        assert_eq!((p.transferred, p.total, p.files_done), (0, 0, *completed));
+                        if *allow == 0 {
+                            return false;
+                        }
+                        *allow -= 1;
+                    }
+                }
+                true
+            };
+            match direction {
+                Direction::Upload => sf.upload(&src, dst.to_str().unwrap(), on_progress).await,
+                Direction::Download => sf.download(src.to_str().unwrap(), &dst, on_progress).await,
+            }
+        })
+    };
+
+    // No regular files at all: previously the callback never ran and the
+    // entire directory tree was created despite the cancellation request.
+    for allow in [0, 1] {
+        // Cancel at entry, or allow listing and cancel at the next checkpoint.
+        let result = run(Some((remote_path.to_path_buf(), 0, allow)));
+        assert!(matches!(result, Err(purrminal_sftp::SftpError::Cancelled)), "{direction:?}: {result:?}");
+        assert!(!destination.exists(), "cancelled root must not be created");
+    }
+
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("unrelated"), b"leave alone").unwrap();
+    std::fs::write(source.join("a-first/payload"), b"first complete").unwrap();
+    let result = run(Some((remote_path.join("b-stop"), 1, 0)));
+    assert!(matches!(result, Err(purrminal_sftp::SftpError::Cancelled)), "{direction:?}: {result:?}");
+    assert_eq!(std::fs::read(destination.join("a-first/payload")).unwrap(), b"first complete");
+    assert_eq!(std::fs::read(destination.join("unrelated")).unwrap(), b"leave alone");
+    assert!(!destination.join("b-stop").exists(), "cancel before creating the current directory");
+    assert!(!destination.join("c-later").exists(), "no later siblings after cancellation");
+
+    // A normal transfer still creates every empty directory, counts only
+    // file bytes and keeps a previously unrelated destination entry intact.
+    assert_eq!(run(None).unwrap(), b"first complete".len() as u64);
+    assert!(destination.join("b-stop/empty").is_dir());
+    assert!(destination.join("c-later").is_dir());
+    assert_eq!(std::fs::read(destination.join("unrelated")).unwrap(), b"leave alone");
+}
+
+#[test]
+fn recursive_sftp_upload_honors_cancel_at_directories() {
+    check_recursive_sftp_directory_cancel(Direction::Upload);
+}
+
+#[test]
+fn recursive_sftp_download_honors_cancel_at_directories() {
+    check_recursive_sftp_directory_cancel(Direction::Download);
+}
