@@ -380,3 +380,19 @@ Both real SFTP loopback checks for a directory upload or download encountering
 an existing file passed. The Telnet hex-input tests verified bytes on the
 wire, not a rendered hex view. The separate [macOS pilot](macos-preview.md#第十二轮原生结果)
 tested the same commit and has its own results.
+
+### Integrated R13 candidate
+
+On a clean archive of [c425e05](https://github.com/conefedu/purrminal/commit/c425e05f22ed9011d06a414b21f7b682bd9e8e35),
+the locked, offline Debian x86-64 workspace recorded **734 passed, 12 failed,
+16 ignored**, excluding a filtered child-test receipt. The failed cases
+are the same twelve OpenSSH PTY and agent fixtures as R12. The separate
+no-default-features application run recorded **391 passed, zero failed,
+ten ignored** (overlapping coverage).
+
+The integrated run included the real local-shell `--cwd` checks, the SFTP
+upload that rejects unrepresentable child names without replacing an existing
+remote file, and both OS-specific copy-default regressions. Both loopback
+connection-refusal controls passed on Linux; they failed in the
+[Apple Silicon run on this commit](macos-preview.md#第十三轮原生结果).
+The Linux runs opened no windows and do not establish macOS or release readiness.
