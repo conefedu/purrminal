@@ -2,6 +2,9 @@
 //! dropping files from the desktop, download with progress rows, and
 //! optionally follow the terminal's working directory.
 
+mod listing;
+use listing::{Listing, Row};
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,7 +26,7 @@ use super::text_field::TextField;
 
 enum Msg {
     Opened(Result<(Sftp, String), String>),
-    Listed(String, Result<Vec<Entry>, String>),
+    Listed(u64, Result<Vec<Entry>, String>),
     Progress(TransferId, String, u64, u64, usize),
     Finished(TransferId, Result<u64, String>),
     /// A file operation finished: notice text (or error).
@@ -56,8 +59,8 @@ pub struct SftpPanel {
     sftp: Option<Sftp>,
     pub home: Option<String>,
     pub cwd: String,
-    pub entries: Vec<Entry>,
-    pub selected: Option<usize>,
+    listing: Listing,
+    list_request: u64,
     /// Name to select when the next listing of this directory arrives.
     reselect: Option<String>,
     pub loading: bool,
@@ -69,9 +72,8 @@ pub struct SftpPanel {
     tx: flume::Sender<Msg>,
     epoch: Instant,
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     _pump: Task<()>,
-    pub show_hidden: bool,
     pub sheet: Option<Sheet>,
     /// Last operation result, `(text, is_error, when)`.
     pub notice: Option<(String, bool, Instant)>,
@@ -108,8 +110,8 @@ impl SftpPanel {
             sftp: None,
             home: None,
             cwd: String::new(),
-            entries: vec![],
-            selected: None,
+            listing: Listing::default(),
+            list_request: 0,
             reselect: None,
             loading: true,
             error: None,
@@ -120,9 +122,8 @@ impl SftpPanel {
             tx,
             epoch: Instant::now(),
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             _pump: pump,
-            show_hidden: false,
             sheet: None,
             notice: None,
             preview_scroll: ScrollHandle::new(),
@@ -155,22 +156,15 @@ impl SftpPanel {
                     self.loading = false;
                     self.error = Some(format!("SFTP unavailable: {e}"));
                 }
-                Msg::Listed(dir, r) => {
-                    if dir != self.cwd {
+                Msg::Listed(request, r) => {
+                    if request != self.list_request {
                         continue;
                     }
                     self.loading = false;
                     match r {
                         Ok(v) => {
-                            let prev = self.selected;
-                            self.entries = v;
                             self.error = None;
-                            let want = self.reselect.take();
-                            let vis: Vec<usize> = self.visible().into_iter().map(|(i, _)| i).collect();
-                            self.selected = want
-                                .and_then(|n| self.entries.iter().position(|e| e.name == n))
-                                .or_else(|| prev.and_then(|p| vis.iter().copied().filter(|&i| i <= p).last()).filter(|_| prev.is_some()))
-                                .or_else(|| vis.first().copied());
+                            self.listing.replace(v, self.reselect.take().as_deref());
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -210,17 +204,21 @@ impl SftpPanel {
     pub fn navigate(&mut self, dir: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sftp.clone() else { return };
         if self.cwd != dir {
-            self.selected = None;
+            // A delayed click must not operate on rows from the old directory.
+            self.listing.replace(Vec::new(), None);
             self.reselect = None;
+            self.scroll = UniformListScrollHandle::new();
+            self.error = None;
         }
+        self.list_request = self.list_request.wrapping_add(1);
+        let request = self.list_request;
         self.cwd = dir.to_string();
         self.loading = true;
         let tx = self.tx.clone();
         let d = dir.to_string();
         std::thread::spawn(move || {
-            let d2 = d.clone();
-            let r = purrminal_ssh::block_on(async move { s.list(&d2).await });
-            let _ = tx.send(Msg::Listed(d, r.map_err(|e| e.to_string())));
+            let r = purrminal_ssh::block_on(async move { s.list(&d).await });
+            let _ = tx.send(Msg::Listed(request, r.map_err(|e| e.to_string())));
         });
         cx.notify();
     }
@@ -250,12 +248,10 @@ impl SftpPanel {
         }
     }
 
-    fn visible(&self) -> Vec<(usize, &Entry)> {
-        self.entries.iter().enumerate().filter(|(_, e)| self.show_hidden || !e.name.starts_with('.')).collect()
-    }
+    fn has_parent_row(&self) -> bool { self.cwd != "/" && !self.cwd.is_empty() }
 
     pub fn open_entry(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(e) = self.entries.get(i).cloned() else { return };
+        let Some(e) = self.listing.get(i).cloned() else { return };
         if e.is_dir() || e.kind == EntryKind::Symlink {
             self.follow = false;
             self.navigate(&e.path, cx);
@@ -265,7 +261,7 @@ impl SftpPanel {
     }
 
     pub fn download(&mut self, i: usize, cx: &mut Context<Self>) {
-        let (Some(s), Some(e)) = (self.sftp.clone(), self.entries.get(i).cloned()) else { return };
+        let (Some(s), Some(e)) = (self.sftp.clone(), self.listing.get(i).cloned()) else { return };
         let dest = super::connect::download_dir().join(&e.name);
         let id = self.queue.push(Direction::Download, dest.clone(), e.path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -321,11 +317,11 @@ impl SftpPanel {
     }
 
     fn selected_entry(&self) -> Option<Entry> {
-        self.selected.and_then(|i| self.entries.get(i)).cloned()
+        self.listing.get(self.listing.selected()?).cloned()
     }
 
     fn siblings(&self) -> Vec<&str> {
-        self.entries.iter().map(|e| e.name.as_str()).collect()
+        self.listing.names().collect()
     }
 
     /// Runs `op` on a worker thread; its message lands in the notice line.
@@ -569,25 +565,20 @@ impl SftpPanel {
     }
 
     fn nav_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let vis: Vec<usize> = self.visible().iter().map(|(i, _)| *i).collect();
-        let pos = self.selected.and_then(|s| vis.iter().position(|v| *v == s));
         let k = ev.keystroke.key.as_str();
         match k {
-            "up" | "down" if !vis.is_empty() => {
-                let n = vis.len() as i32;
-                let p = pos.map(|p| p as i32).unwrap_or(-1);
-                let next = if k == "up" { (p - 1).rem_euclid(n) } else { (p + 1).rem_euclid(n) };
-                self.selected = Some(vis[next as usize]);
-                self.scroll.scroll_to_item(next as usize);
+            "up" | "down" => {
+                let Some(row) = self.listing.step(k == "down", self.has_parent_row()) else { return };
+                self.scroll.scroll_to_item(row, ScrollStrategy::Top);
             }
             "enter" => {
-                if let Some(s) = self.selected {
+                if let Some(s) = self.listing.selected() {
                     self.open_entry(s, cx);
                 }
             }
             "backspace" => self.up(cx),
             "escape" => cx.emit(SftpEvent::Close),
-            "h" if ev.keystroke.modifiers.control => self.show_hidden = !self.show_hidden,
+            "h" if ev.keystroke.modifiers.control => self.listing.toggle_hidden(),
             "r" if ev.keystroke.modifiers.control => self.refresh(cx),
             _ => return,
         }
@@ -607,45 +598,18 @@ impl Render for SftpPanel {
         let l10n = self.translator;
         let tc = tk();
         let crumbs = breadcrumbs(&self.cwd, 4, self.home.as_deref());
-        let vis: Vec<(usize, Entry)> = self.visible().into_iter().map(|(i, e)| (i, e.clone())).collect();
-        let hidden = self.entries.len() - vis.len();
+        let visible = self.listing.visible_len();
+        let hidden = self.listing.hidden_len();
+        let parent = self.has_parent_row();
+        let generation = self.listing.generation();
         let active = self.queue.active();
         let overall = self.queue.overall();
         let toolbar = self.render_toolbar(cx).into_any_element();
-        let rows = vis.iter().map(|(i, e)| {
-            let i = *i;
-            let selected = self.selected == Some(i);
-            let (glyph, color) = match e.kind {
-                EntryKind::Directory => ("▸", tc.accent),
-                EntryKind::Symlink => ("↗", 0x9fa8ff),
-                EntryKind::File => ("·", tc.text_muted),
-                EntryKind::Other => ("◦", tc.text_faint),
-            };
-            let is_dir = e.is_dir();
-            div()
-                .id(("sftp-row", i))
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(26.))
-                .px(px(10.))
-                .when(selected, |d| d.bg(hx(tc.accent_wash)))
-                .when(!selected, |d| d.hover(|d| d.bg(hx(tc.hover))))
-                .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(tc.accent))))
-                .child(div().w(px(10.)).font_family(MONO).text_color(hx(color)).child(glyph))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).text_color(hx(if is_dir { tc.text } else { 0xc4cdd5 })).child(e.name.clone()))
-                .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(humanize::mode(e.mode, is_dir, e.kind == EntryKind::Symlink)))
-                .child(div().w(px(58.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(tc.text_muted)).child(if is_dir { "—".into() } else { humanize::bytes(e.size) }))
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                    this.selected = Some(i);
-                    window.focus(&this.focus);
-                    if ev.click_count() >= 2 {
-                        this.open_entry(i, cx);
-                    }
-                    cx.notify();
-                }))
-        });
+        let rows = uniform_list(ElementId::NamedInteger("sftp-list".into(), generation), visible + usize::from(parent),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                if this.listing.generation() != generation { return Vec::new(); }
+                this.listing.rows(range, parent).map(|row| this.render_directory_row(row, generation, cx)).collect()
+            })).track_scroll(self.scroll.clone()).flex_1().min_h_0().w_full();
         let transfers = self.queue.items.iter().rev().take(6).map(|tr| {
             let id = tr.id;
             let (tone, status) = match &tr.state {
@@ -772,20 +736,12 @@ impl Render for SftpPanel {
             .child(toolbar)
             .child(
                 div()
-                    .id("sftp-list")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .when(self.cwd != "/" && !self.cwd.is_empty(), |d| {
-                        d.child(div().id("sftp-up").flex().items_center().gap(px(8.)).h(px(26.)).px(px(10.)).cursor_pointer().hover(|d| d.bg(hx(tc.hover))).child(div().w(px(10.)).font_family(MONO).text_color(hx(tc.text_faint)).child("‹")).child(div().text_size(px(12.)).text_color(hx(tc.text_muted)).child("..")).on_click(cx.listener(|this, _, _, cx| {
-                            this.follow = false;
-                            this.up(cx);
-                        })))
-                    })
-                    .children(rows)
+                    .overflow_hidden()
+                    .child(rows)
                     .when(self.loading, |d| d.child(div().p(px(10.)).font_family(MONO).text_size(px(11.)).text_color(hx(tc.text_faint)).child(l10n.t("reading…"))))
                     .when_some(self.error.clone(), |d, e| d.child(div().m(px(10.)).p(px(8.)).border_l_2().border_color(hx(tc.danger)).bg(hxa(tc.danger, 0.08)).text_size(px(12.)).text_color(hx(tc.danger)).child(e))),
             )
@@ -801,7 +757,7 @@ impl Render for SftpPanel {
                     .font_family(MONO)
                     .text_size(px(10.))
                     .text_color(hx(tc.text_faint))
-                    .child(dc::status_segment(l10n.t("Items"), format!("{:02}", vis.len()), None))
+                    .child(dc::status_segment(l10n.t("Items"), format!("{visible:02}"), None))
                     .when(hidden > 0, |d| d.child(dc::status_segment(l10n.t("Hidden"), format!("{hidden:02}"), None)))
                     .when(self.follow, |d| d.child(dc::status_segment(l10n.t("Follow"), "cwd", Some(Tone::Accent))))
                     .child(div().flex_1())
@@ -841,11 +797,61 @@ impl Render for SftpPanel {
 }
 
 impl SftpPanel {
+    fn render_directory_row(&self, row: Row, generation: u64, cx: &Context<Self>) -> AnyElement {
+        let tc = tk();
+        let Row::File(i) = row else {
+            return div().id("sftp-up").w_full().flex().items_center().gap(px(8.)).h(px(26.)).px(px(10.))
+                .cursor_pointer().hover(|d| d.bg(hx(tc.hover)))
+                .child(div().w(px(10.)).font_family(MONO).text_color(hx(tc.text_faint)).child("‹"))
+                .child(div().text_size(px(12.)).text_color(hx(tc.text_muted)).child(".."))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.listing.generation() != generation { return; }
+                    this.follow = false;
+                    this.up(cx);
+                })).into_any_element();
+        };
+        let e = self.listing.get(i).expect("file index from current listing");
+        let selected = self.listing.selected() == Some(i);
+        let (glyph, color) = match e.kind {
+            EntryKind::Directory => ("▸", tc.accent),
+            EntryKind::Symlink => ("↗", 0x9fa8ff),
+            EntryKind::File => ("·", tc.text_muted),
+            EntryKind::Other => ("◦", tc.text_faint),
+        };
+        let is_dir = e.is_dir();
+        let (mode, size) = listing::labels(e);
+        div()
+            .id(("sftp-row", i))
+            .w_full().min_w_0()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(26.))
+            .px(px(10.))
+            .when(selected, |d| d.bg(hx(tc.accent_wash)))
+            .when(!selected, |d| d.hover(|d| d.bg(hx(tc.hover))))
+            .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(hx(tc.accent))))
+            .child(div().w(px(10.)).font_family(MONO).text_color(hx(color)).child(glyph))
+            .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(12.5)).text_color(hx(if is_dir { tc.text } else { 0xc4cdd5 })).child(e.name.clone()))
+            .child(div().font_family(MONO).text_size(px(10.)).text_color(hx(tc.text_faint)).child(mode))
+            .child(div().w(px(58.)).flex().justify_end().font_family(MONO).text_size(px(10.5)).text_color(hx(tc.text_muted)).child(size))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if !this.listing.select(generation, i) { return; }
+                window.focus(&this.focus);
+                if ev.click_count() >= 2 {
+                    this.open_entry(i, cx);
+                }
+                cx.notify();
+            })).into_any_element()
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let l10n = self.translator;
         let tc = tk();
-        let has_sel = self.selected_entry().is_some();
-        let is_file = self.selected_entry().is_some_and(|e| !e.is_dir());
+        let selected = self.listing.selected().and_then(|i| self.listing.get(i));
+        let has_sel = selected.is_some();
+        let is_file = selected.is_some_and(|e| !e.is_dir());
         let tool = |id: &'static str, glyph: &'static str, label: &str, enabled: bool| {
             dc::button(id, label.to_string(), ButtonKind::Ghost).size(dc::ButtonSize::Small).leading(glyph).disabled(!enabled).on(tc.surface).build()
         };
