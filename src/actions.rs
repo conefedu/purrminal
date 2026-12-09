@@ -215,36 +215,50 @@ pub const EXTENSION_ACTIONS: &[(&str, &str)] = &[
 ];
 
 /// Tabby's platform defaults + user overrides, plus the Purrminal extras
-/// (`Shift-PageUp/PageDown`, SFTP, palette, connections) unless the user
+/// (page-scroll aliases on Linux/Windows, SFTP, palette, connections) unless the user
 /// rebinds those actions. This is what the app listens to, and so what the
 /// keybinding editor checks conflicts against.
-pub fn effective_keymap(config: &purrminal_config::Config) -> purrminal_keymap::Keymap {
-    let mut km = editor_keymap(config);
+pub fn effective_keymap(config: &purrminal_config::Config, platform: purrminal_keymap::Platform) -> purrminal_keymap::Keymap {
+    let mut km = editor_keymap_for(config, platform);
     // Imported bindings stay in Config, but an action we cannot run must
     // not reserve a chord prefix or win a duplicate match over a live one.
-    km.bindings.retain(|id, _| {
-        Action::from_id(id).is_some_and(|action|
-            (action != Action::Settings || cfg!(feature = "settings-ui"))
-            && (action != Action::DuplicateTab || cfg!(target_os = "linux")))
-    });
+    km.bindings.retain(|id, _| can_dispatch(id, platform));
     km
+}
+
+fn can_dispatch(id: &str, platform: purrminal_keymap::Platform) -> bool {
+    Action::from_id(id).is_some_and(|action| {
+        (action != Action::Settings || cfg!(feature = "settings-ui"))
+            && (action != Action::DuplicateTab
+                || (cfg!(target_os = "linux") && platform == purrminal_keymap::Platform::Linux))
+    })
 }
 
 /// [`effective_keymap`] before dropping actions this build cannot run: what
 /// the keybinding editor lists, so every action in the table shows its keys.
 pub fn editor_keymap(config: &purrminal_config::Config) -> purrminal_keymap::Keymap {
-    use purrminal_keymap::{KeySequence, Platform};
-    let mut km = config.keymap(Platform::current());
-    for (action, key) in [
-        ("scroll-page-up", "Shift-PageUp"),
-        ("scroll-page-down", "Shift-PageDown"),
-        ("open-sftp", "Ctrl-Shift-B"),
-    ] {
-        if !config.hotkeys.contains_key(action) {
-            if let Ok(seq) = KeySequence::parse(key) {
-                km.bind(action, seq);
-            }
+    editor_keymap_for(config, purrminal_keymap::Platform::current())
+}
+
+fn editor_keymap_for(config: &purrminal_config::Config, platform: purrminal_keymap::Platform) -> purrminal_keymap::Keymap {
+    use purrminal_keymap::KeySequence;
+    let mut km = config.keymap(platform);
+    // Tabby v1.0.238, tabby-terminal/src/config.ts: macOS reserves Shift+Page
+    // for the ends of scrollback. Even if unbound, do not fill that gap.
+    if platform != purrminal_keymap::Platform::MacOS {
+        for (action, key) in [("scroll-page-up", "Shift-PageUp"), ("scroll-page-down", "Shift-PageDown")] {
+            if config.hotkeys.contains_key(action) { continue; }
+            let alias = KeySequence::parse(key).expect("built-in scroll alias");
+            // A convenience alias must not steal a runnable binding (or
+            // leave a misleading conflict with the prefix of a user chord).
+            let occupied = km.bindings.iter().any(|(id, seqs)| {
+                seqs.iter().any(|s| s.starts_with(&alias.0)) && can_dispatch(id, platform)
+            });
+            if !occupied { km.bind(action, alias); }
         }
+    }
+    if !config.hotkeys.contains_key("open-sftp") {
+        km.bind("open-sftp", KeySequence::parse("Ctrl-Shift-B").expect("built-in SFTP shortcut"));
     }
     for (action, keys) in EXTENSION_DEFAULTS {
         if !config.hotkeys.contains_key(*action) {

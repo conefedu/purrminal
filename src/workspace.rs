@@ -381,7 +381,7 @@ impl Workspace {
 
     /// What the app really listens to; see [`crate::actions::effective_keymap`].
     fn keymap_for(config: &Config) -> purrminal_keymap::Keymap {
-        crate::actions::effective_keymap(config)
+        crate::actions::effective_keymap(config, purrminal_keymap::Platform::current())
     }
 
     pub fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
@@ -3375,6 +3375,66 @@ mod keymap_tests {
     }
 
     #[test]
+    fn shift_page_bindings_respect_platform_defaults_and_user_overrides() {
+        use crate::actions::effective_keymap;
+        use purrminal_keymap::{KeySequence, Platform};
+        for platform in [Platform::MacOS, Platform::Windows, Platform::Linux] {
+            let mut config = Config::default();
+            let mac = platform == Platform::MacOS;
+            let mut matcher = Matcher::new(effective_keymap(&config, platform));
+            let mut check = |key: &str, owner: &str| {
+                // Test both the exact binding and dispatch: tie-breaking must not
+                // mask a duplicate shown by the Settings keybinding editor.
+                assert_eq!(matcher.keymap().actions_for(&KeySequence::parse(key).unwrap()), [owner], "{platform:?} {key}");
+                assert_eq!(press(&mut matcher, key), MatchResult::Action(owner.into()), "{platform:?} {key}");
+            };
+            for (suffix, edge, page) in [("PageUp", "scroll-to-top", "scroll-page-up"), ("PageDown", "scroll-to-bottom", "scroll-page-down")] {
+                check(&format!("Shift-{suffix}"), if mac { edge } else { page });
+                check(&format!("Alt-{suffix}"), page);
+                if !mac { check(&format!("Ctrl-{suffix}"), edge); }
+            }
+
+            // Unbinding or replacing the page action must never unbind the
+            // separate beginning/end actions on macOS.
+            config.hotkeys.insert("scroll-page-up".into(), vec![]);
+            config.hotkeys.insert("scroll-page-down".into(), chord(&["F6"]));
+            matcher.set_keymap(effective_keymap(&config, platform));
+            for (key, edge) in [("Shift-PageUp", "scroll-to-top"), ("Shift-PageDown", "scroll-to-bottom")] {
+                assert_eq!(press(&mut matcher, key), if mac { MatchResult::Action(edge.into()) } else { MatchResult::NoMatch });
+            }
+            assert_eq!(press(&mut matcher, "Alt-PageUp"), MatchResult::NoMatch);
+            assert_eq!(press(&mut matcher, "Alt-PageDown"), MatchResult::NoMatch);
+            assert_eq!(press(&mut matcher, "F6"), MatchResult::Action("scroll-page-down".into()));
+
+            // Clearing the native edge keys must not silently assign a page
+            // alias on Mac. On Windows/Linux, a real custom single key or
+            // chord must win over our optional page aliases.
+            let mut config = Config::default();
+            for id in ["scroll-to-top", "scroll-to-bottom"] { config.hotkeys.insert(id.into(), vec![]); }
+            matcher.set_keymap(effective_keymap(&config, platform));
+            assert_eq!(press(&mut matcher, "Shift-PageUp"), if mac { MatchResult::NoMatch } else { MatchResult::Action("scroll-page-up".into()) });
+            assert_eq!(press(&mut matcher, "Shift-PageDown"), if mac { MatchResult::NoMatch } else { MatchResult::Action("scroll-page-down".into()) });
+            // Unsupported imported actions are retained for editing, not dispatch.
+            config.hotkeys.insert("restart-ssh-session".into(), chord(&["Shift-PageDown", "F8"]));
+            matcher.set_keymap(effective_keymap(&config, platform));
+            assert_eq!(press(&mut matcher, "Shift-PageDown"), if mac { MatchResult::NoMatch } else { MatchResult::Action("scroll-page-down".into()) });
+            config.hotkeys.insert("zoom-in".into(), chord(&["Shift-PageUp"]));
+            config.hotkeys.insert("zoom-out".into(), chord(&["Shift-PageDown", "F9"]));
+            matcher.set_keymap(effective_keymap(&config, platform));
+            assert_eq!(press(&mut matcher, "Shift-PageUp"), MatchResult::Action("zoom-in".into()));
+            assert!(matcher.keymap().actions_for(&KeySequence::parse("Shift-PageDown").unwrap()).is_empty());
+            assert_eq!(press(&mut matcher, "Shift-PageDown"), MatchResult::Pending);
+            assert_eq!(press(&mut matcher, "F9"), MatchResult::Action("zoom-out".into()));
+
+            // Do not discard *explicit* conflicting choices. Settings can
+            // still show the conflict and let the user resolve it.
+            config.hotkeys.insert("scroll-page-up".into(), chord(&["Shift-PageUp"]));
+            matcher.set_keymap(effective_keymap(&config, platform));
+            assert_eq!(matcher.keymap().actions_for(&KeySequence::parse("Shift-PageUp").unwrap()), ["scroll-page-up", "zoom-in"]);
+        }
+    }
+
+    #[test]
     fn unimplemented_shortcuts_leave_input_and_supported_shortcuts_alone() {
         let mut config = Config::default();
         config.hotkeys.insert("restart-ssh-session".into(), chord(&["a", "b"]));
@@ -3396,8 +3456,9 @@ mod keymap_tests {
         assert_eq!(press(&mut matcher, "F10"), MatchResult::Action("split-right".into()));
         assert_eq!(press(&mut matcher, "F11"), MatchResult::Pending);
         assert_eq!(press(&mut matcher, "F12"), MatchResult::Action("tab-20".into()));
-        assert_eq!(press(&mut matcher, "Shift-PageUp"), MatchResult::NoMatch);
-        assert_eq!(press(&mut matcher, "Shift-PageDown"), MatchResult::Action("scroll-page-down".into()));
+        let mac = purrminal_keymap::Platform::current() == purrminal_keymap::Platform::MacOS;
+        assert_eq!(press(&mut matcher, "Shift-PageUp"), if mac { MatchResult::Action("scroll-to-top".into()) } else { MatchResult::NoMatch });
+        assert_eq!(press(&mut matcher, "Shift-PageDown"), MatchResult::Action(if mac { "scroll-to-bottom" } else { "scroll-page-down" }.into()));
 
         if cfg!(feature = "settings-ui") {
             assert_eq!(press(&mut matcher, "F6"), MatchResult::Pending);
