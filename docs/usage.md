@@ -124,7 +124,18 @@ the characters you type. For example, `41 0x4243 ff` sends the four bytes
 `41 42 43 FF`; Enter adds no newline. To include a newline, enter its
 bytes and check the profile’s transmit newline rule: it applies **after**
 decoding. Incomplete pairs or non-hex characters discard the whole line
-without sending any part. Incoming bytes display as usual, not as a hex dump.
+without sending any part. This option changes sending only.
+
+To view received bytes as hex, set `output_mode = "hex"` under the Telnet
+profile's `[profiles.options]` in TOML, or import Tabby's `outputMode: hex`.
+There is no output-mode selector in the editor yet; editing the profile keeps
+its saved setting. The preview indicates when hex display is enabled. Each
+decoded application chunk is shown immediately in rows of up to 16 bytes,
+with a chunk-local offset and a printable ASCII column. The receive newline
+rule is applied first; use `input_newlines = "keep"` in TOML (or explicitly
+`outputNewlines: null` in Tabby YAML) to inspect unchanged application bytes.
+Telnet negotiation is omitted, escaped IAC becomes one `ff`, and local echo
+is not formatted as received data. The default display remains unchanged.
 
 For a one-off session, type `telnet://host:port` in **Quick connect**, then
 choose **Connect · Send on Enter** or press Shift+Enter. The ordinary
@@ -137,7 +148,15 @@ IPv6 with a port, keep the address in brackets, as in `telnet://[::1]:2323`.
 在本地显示输入；**回车发送**会先在本地编辑整行。**十六进制发送**按字节而非文本发送：
 例如 `41 0x4243 ff` 对应 `41 42 43 FF` 四个字节。按回车不会追加换行；
 要发送换行请写出对应字节，发送方向的换行规则在解码后生效。
-半个字节或非法字符会取消整行，不会发送前缀。接收方向仍是普通终端显示，不是十六进制查看器。
+半个字节或非法字符会取消整行，不会发送前缀。此选项只影响发送。
+
+要以十六进制查看接收数据，请在 Telnet 配置的 TOML `[profiles.options]` 下设置
+`output_mode = "hex"`，或导入 Tabby 的 `outputMode: hex`。目前编辑器没有接收模式
+选择器，但编辑配置时会保留已保存的设置，预览也会标明十六进制显示。每个应用数据块
+会立即显示块内偏移、每行最多 16 个字节和可打印 ASCII 字符。接收换行规则先于显示生效；
+要保留原始应用字节，请在 TOML 设 `input_newlines = "keep"`，或在 Tabby YAML
+显式设 `outputNewlines: null`。协商字节不会显示，转义的 IAC 只显示一个 `ff`，
+本地回显不参与转换。不启用此模式时仍按原方式显示。
 
 临时连接时，在**快速连接**输入 `telnet://host:port`，选择**连接 · 回车发送**
 或按 Shift+Enter。普通的**连接**按钮和 Enter 仍保持逐键发送；临时连接不会

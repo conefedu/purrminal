@@ -581,6 +581,7 @@ impl Locale {
             "Local serial port · device not checked" => "本地串口 · 未检查设备",
             "Direct" => "直连",
             "Not encrypted" => "未加密",
+            "Show received data as hex" => "以十六进制显示接收数据",
             "Edit locally · Enter sends the line" => "本地编辑 · 按回车发送整行",
             "Hex pairs · Enter sends bytes, no added newline" => "十六进制字节 · 按回车发送，不追加换行",
             "Proxy command (hidden) · runs only on connection" => "代理命令（已隐藏）· 仅连接时运行",

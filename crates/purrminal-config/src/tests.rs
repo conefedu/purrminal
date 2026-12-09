@@ -1337,3 +1337,36 @@ fn tags_and_favorite_roundtrip_and_stay_optional() {
     let plain = Config::default().to_toml_string().unwrap();
     assert!(!plain.contains("tags") && !plain.contains("favorite"));
 }
+
+#[test]
+fn telnet_receive_display_inherits_masks_and_round_trips_without_changing_input() {
+    use TelnetOutputMode::{Hex, Normal};
+    let report = import::import_tabby_yaml(r#"
+version: 8
+profileDefaults:
+  telnet:
+    options: {outputMode: hex}
+groups:
+  - {id: rig, name: Lab, defaults: {telnet: {options: {outputMode: null}}}}
+profiles:
+  - {type: telnet, id: global}
+  - {type: telnet, id: masked, group: rig}
+  - {type: telnet, id: own, group: rig, options: {outputMode: hex, inputMode: readline-hex}}
+  - {type: telnet, id: override, options: {outputMode: null, inputMode: readline-hex}}
+"#).unwrap();
+    assert!(report.warnings.is_empty());
+    let saved = report.config.to_toml_string().unwrap();
+    let loaded = Config::from_toml_str(&saved).unwrap();
+    assert_eq!(loaded, report.config);
+    for (id, input, output) in [
+        ("global", TelnetInputMode::LocalEcho, Hex),
+        ("masked", TelnetInputMode::LocalEcho, Normal),
+        ("own", TelnetInputMode::ReadlineHex, Hex),
+        ("override", TelnetInputMode::ReadlineHex, Normal),
+    ] {
+        let ProfileKind::Telnet(o) = &loaded.profile(id).unwrap().kind else { panic!() };
+        assert_eq!((o.input_mode, o.output_mode), (input, output));
+    }
+    let legacy: TelnetOptions = toml::from_str("host = 'fixture.invalid'").unwrap();
+    assert_eq!(legacy.output_mode, Normal);
+}

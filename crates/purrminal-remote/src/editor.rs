@@ -572,6 +572,7 @@ mod tests {
         for mode in modes {
             let mut profile = Profile::new("telnet:fixture", "Fixture", ProfileKind::Telnet(TelnetOptions {
                 host: "localhost".into(), port: 2323, input_mode: mode,
+                output_mode: purrminal_config::TelnetOutputMode::Hex,
                 input_newlines: Newlines::Lf, output_newlines: Newlines::Cr,
             }));
             profile.favorite = true;

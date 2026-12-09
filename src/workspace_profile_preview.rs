@@ -378,13 +378,16 @@ fn render_plan(plan: &ConnectionPlan, placement: PlacementView, locale: crate::i
             target.push(format!("{device} · {}", locale.picker_baud(*baudrate)));
             route.push(locale.text("Local serial port · device not checked").into());
         }
-        PlanDetails::Telnet { endpoint, input_mode } => {
+        PlanDetails::Telnet { endpoint, input_mode, output_mode } => {
             target.push(endpoint.clone());
             route.push(locale.text("Direct").into());
             match input_mode {
                 purrminal_config::TelnetInputMode::Readline => route.push(locale.text("Edit locally · Enter sends the line").into()),
                 purrminal_config::TelnetInputMode::ReadlineHex => route.push(locale.text("Hex pairs · Enter sends bytes, no added newline").into()),
                 _ => {}
+            }
+            if *output_mode == purrminal_config::TelnetOutputMode::Hex {
+                route.push(locale.text("Show received data as hex").into());
             }
             safety.push(locale.text("Not encrypted").into());
         }

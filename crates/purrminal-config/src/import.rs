@@ -1083,13 +1083,18 @@ impl Importer {
                 Newlines::Keep
             }),
         };
-        if src.get("outputMode").is_some_and(|v| !v.is_null()) {
-            src.warn(self, "outputMode", "is not supported; this stream mode was not imported");
-        }
+        let output_mode = match src.get("outputMode") {
+            None | Some(Value::Null) => TelnetOutputMode::Normal,
+            Some(v) if v.as_str() == Some("hex") => TelnetOutputMode::Hex,
+            Some(_) => {
+                src.warn(self, "outputMode", "is not supported; received data will use normal terminal display");
+                TelnetOutputMode::Normal
+            }
+        };
         if src.get("scripts").is_some_and(|v| !v.is_null() && v.as_sequence().is_none_or(|s| !s.is_empty())) {
             src.warn(self, "scripts", "is not supported; login scripts were not imported");
         }
-        TelnetOptions { host, port, input_mode, input_newlines, output_newlines }
+        TelnetOptions { host, port, input_mode, output_mode, input_newlines, output_newlines }
     }
 }
 

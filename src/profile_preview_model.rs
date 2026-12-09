@@ -2,7 +2,7 @@
 //! filesystem access, logging, or launch arguments belong in this module.
 use std::net::Ipv6Addr;
 
-use purrminal_config::{Config, Parity, Profile, ProfileKind, SshOptions, TelnetInputMode, stop_bits::StopBits};
+use purrminal_config::{Config, Parity, Profile, ProfileKind, SshOptions, TelnetInputMode, TelnetOutputMode, stop_bits::StopBits};
 
 const LABEL_LIMIT: usize = 48;
 
@@ -152,6 +152,7 @@ pub(crate) enum PlanDetails {
     Telnet {
         endpoint: String,
         input_mode: TelnetInputMode,
+        output_mode: TelnetOutputMode,
     },
     Serial {
         device: SerialDevice,
@@ -213,6 +214,7 @@ pub(crate) fn project(
         ProfileKind::Telnet(o) => PlanDetails::Telnet {
             endpoint: endpoint_label(&o.host, o.port).ok_or(PreviewError::InvalidTarget)?,
             input_mode: o.input_mode,
+            output_mode: o.output_mode,
         },
         ProfileKind::Serial(o) => {
             if o.port.trim().is_empty() || o.baudrate == 0 {
@@ -538,14 +540,15 @@ mod tests {
         c.profiles[1] = serial.clone();
         assert_eq!(project(&c, &serial), Err(PreviewError::InvalidSerialDevice));
         assert_eq!(project(&c, &telnet).unwrap().details, PlanDetails::Telnet {
-            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::LocalEcho,
+            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::LocalEcho, output_mode: TelnetOutputMode::Normal,
         });
         let mut telnet_line = telnet.clone();
         let ProfileKind::Telnet(options) = &mut telnet_line.kind else { unreachable!() };
         options.input_mode = TelnetInputMode::ReadlineHex;
+        options.output_mode = TelnetOutputMode::Hex;
         c.profiles[2] = telnet_line.clone();
         assert_eq!(project(&c, &telnet_line).unwrap().details, PlanDetails::Telnet {
-            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::ReadlineHex,
+            endpoint: "lab.invalid:23".into(), input_mode: TelnetInputMode::ReadlineHex, output_mode: TelnetOutputMode::Hex,
         });
         assert_eq!(serial_device("COM32"), SerialDevice::StandardName("COM32".into()));
         assert_eq!(serial_device("/dev/ttyUSB0"), SerialDevice::StandardName("ttyUSB0".into()));

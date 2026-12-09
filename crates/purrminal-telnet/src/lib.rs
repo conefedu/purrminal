@@ -9,6 +9,7 @@
 
 mod protocol;
 mod readline;
+mod receive_hex;
 
 pub use protocol::{Event, Parser};
 
@@ -34,6 +35,8 @@ pub struct TelnetConfig {
     pub readline: bool,
     /// Select line-buffered hex input (even when `readline` is false).
     pub readline_hex: bool,
+    /// Display mode for decoded and newline-translated peer data only.
+    pub output_mode: purrminal_config::TelnetOutputMode,
     pub input_newlines: NewlineMode,
     pub output_newlines: NewlineMode,
     /// Total time budget for TCP connection attempts after hostname resolution.
@@ -51,6 +54,7 @@ impl TelnetConfig {
             local_echo: true,
             readline: false,
             readline_hex: false,
+            output_mode: purrminal_config::TelnetOutputMode::Normal,
             input_newlines: NewlineMode::Keep,
             output_newlines: NewlineMode::CrLf,
             connect_timeout: Duration::from_secs(15),
@@ -63,6 +67,7 @@ impl TelnetConfig {
         c.local_echo = o.input_mode != TelnetInputMode::Normal;
         c.readline = o.input_mode.is_line_buffered();
         c.readline_hex = o.input_mode == TelnetInputMode::ReadlineHex;
+        c.output_mode = o.output_mode;
         let newline_mode = |rule| match rule {
             Newlines::Cr => NewlineMode::Cr,
             Newlines::Lf => NewlineMode::Lf,
@@ -265,7 +270,7 @@ impl TelnetSession {
         let term = cfg.term.clone();
         std::thread::Builder::new()
             .name("telnet-read".into())
-            .spawn(move || read_loop(read_sock, t_shared, tx, term, cfg.input_newlines))?;
+            .spawn(move || read_loop(read_sock, t_shared, tx, term, cfg.input_newlines, cfg.output_mode))?;
         let shared = Arc::new(ClientHandles(shared));
         Ok(Self {
             reader: Some(reader),
@@ -366,6 +371,7 @@ fn read_loop(
     tx: mpsc::Sender<Vec<u8>>,
     term: String,
     input_newlines: NewlineMode,
+    output_mode: purrminal_config::TelnetOutputMode,
 ) {
     let mut parser = Parser::default();
     let mut options = Options::default();
@@ -392,7 +398,11 @@ fn read_loop(
                         None => d,
                     };
                     if !d.is_empty() {
-                        let _ = tx.send(d);
+                        let display = match output_mode {
+                            purrminal_config::TelnetOutputMode::Normal => d,
+                            purrminal_config::TelnetOutputMode::Hex => receive_hex::render(&d),
+                        };
+                        let _ = tx.send(display);
                     }
                     Ok(())
                 }

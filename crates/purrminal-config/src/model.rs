@@ -688,12 +688,28 @@ impl TelnetInputMode {
     }
 }
 
+/// Whether decoded peer data is sent to the terminal as-is or as a hex dump.
+/// Independent from local echo, send-on-Enter and Telnet option negotiation.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TelnetOutputMode {
+    #[default]
+    Normal,
+    Hex,
+}
+
+impl TelnetOutputMode {
+    fn is_normal(&self) -> bool { *self == Self::Normal }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelnetOptions {
     pub host: String,
     pub port: u16,
     pub input_mode: TelnetInputMode,
+    #[serde(skip_serializing_if = "TelnetOutputMode::is_normal")]
+    pub output_mode: TelnetOutputMode,
     /// Decoded data from the peer → terminal. Keep preserves legacy native profiles.
     pub input_newlines: Newlines,
     /// Keyboard input from the terminal → peer.
@@ -706,6 +722,7 @@ impl Default for TelnetOptions {
             host: String::new(),
             port: 23,
             input_mode: TelnetInputMode::LocalEcho,
+            output_mode: TelnetOutputMode::Normal,
             input_newlines: Newlines::Keep,
             output_newlines: Newlines::Crlf,
         }

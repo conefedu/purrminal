@@ -151,3 +151,81 @@ fn receive_rule_does_not_transform_local_echo() {
     peer.shutdown(Shutdown::Both).unwrap();
     assert!(client.control().wait_closed(WAIT));
 }
+
+/// Read the byte column, irrespective of where the OS split socket reads.
+fn decode_dump(view: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(view).expect("dump contains only displayable text and CR/LF");
+    let mut bytes = Vec::new();
+    for line in text.lines().map(str::trim_end).filter(|line| !line.is_empty()) {
+        let (offset, row) = line.split_once(": ").expect("offset column");
+        assert!(usize::from_str_radix(offset.trim(), 16).is_ok());
+        let (hex, _) = row.split_once(" ｜ ").expect("ASCII gutter");
+        assert_eq!(hex.len(), 47, "16 fixed-width byte slots");
+        for pair in hex.split_ascii_whitespace() {
+            assert_eq!(pair.len(), 2);
+            bytes.push(u8::from_str_radix(pair, 16).unwrap());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn imported_hex_display_preserves_all_application_octets_and_excludes_commands() {
+    let r = import_tabby_yaml("profiles: [{type: telnet, id: t, options: {outputMode: hex, outputNewlines: null, inputMode: local-echo}}]").unwrap();
+    let ProfileKind::Telnet(p) = &r.config.profile("t").unwrap().kind else { panic!() };
+    let (mut session, mut peer) = open(p);
+    let mut view = session.take_reader().unwrap();
+    // Receive display selection is not a send mode; locally echoed text is not dumped.
+    session.writer().write_all(b"typed").unwrap();
+    reader_bytes(&mut view, b"typed");
+    let mut keys = [0; 5];
+    peer.read_exact(&mut keys).unwrap();
+    assert_eq!(&keys, b"typed");
+
+    let expected = (0..=255).collect::<Vec<u8>>();
+    let mut wire = Vec::new();
+    for &b in &expected {
+        if b == 32 { wire.extend([255, 251, 13]); } // WILL 13 must only produce DONT 13.
+        wire.push(b);
+        if b == 255 { wire.push(b); }
+    }
+    peer.write_all(&wire).unwrap();
+    let mut ack = [0; 3];
+    peer.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [255, 254, 13]);
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert!(session.control().wait_closed(WAIT));
+    let mut out = vec![];
+    view.read_to_end(&mut out).unwrap();
+    assert!(!out.contains(&0x1b), "raw peer escapes must never reach the emulator");
+    assert_eq!(decode_dump(&out), expected);
+    assert!(r.warnings.is_empty());
+}
+
+#[test]
+fn imported_hex_display_follows_receive_newlines_but_not_the_input_mode() {
+    let r = import_tabby_yaml("profiles: [{type: telnet, id: t, options: {inputMode: readline-hex, inputNewlines: null, outputMode: hex, outputNewlines: lf}}]").unwrap();
+    let ProfileKind::Telnet(p) = &r.config.profile("t").unwrap().kind else { panic!() };
+    let (mut session, mut peer) = open(p);
+    let mut view = session.take_reader().unwrap();
+    peer.write_all(&[255, 251, 1]).unwrap(); // WILL ECHO: no local editor echo.
+    let mut ack = [0; 3];
+    peer.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [255, 253, 1]);
+    session.writer().write_all(b"00 FF 0d\r").unwrap();
+    let mut keys = [0; 4];
+    peer.read_exact(&mut keys).unwrap();
+    assert_eq!(keys, [0, 255, 255, 13]);
+
+    peer.write_all(b"A\r").unwrap();
+    peer.write_all(&[255, 251, 13]).unwrap();
+    peer.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [255, 254, 13]);
+    peer.write_all(b"\nB\rC").unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert!(session.control().wait_closed(WAIT));
+    let mut out = vec![];
+    view.read_to_end(&mut out).unwrap();
+    assert_eq!(decode_dump(&out), b"A\nB\nC");
+    assert!(r.warnings.is_empty());
+}
