@@ -22,15 +22,20 @@ fn ssh<'a>(cfg: &'a Config, id: &str) -> &'a SshOptions {
 }
 
 fn reject(yaml: &str, field: &str) {
+    reject_with(yaml, &[field]);
+}
+
+fn reject_with(yaml: &str, required: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     fs::write(p.join("source.yaml"), yaml).unwrap();
     fs::write(p.join("out.toml"), b"keep\n").unwrap();
     for dst in ["-", "new/out.toml", "out.toml"] {
         let out = run(p, dst);
-        assert!(!out.status.success(), "unexpectedly accepted fixture for {field}");
+        assert!(!out.status.success(), "unexpectedly accepted fixture for {required:?}");
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(out.stdout.is_empty() && err.contains(field) && !err.contains("PRIVATE"), "{err}");
+        assert!(out.stdout.is_empty() && required.iter().all(|s| err.contains(s))
+            && !err.contains("PRIVATE"), "{err}");
     }
     assert_eq!(fs::read(p.join("out.toml")).unwrap(), b"keep\n");
     assert_eq!(fs::read_to_string(p.join("source.yaml")).unwrap(), yaml);
@@ -97,11 +102,14 @@ fn inherited_jumps_must_terminate_via_explicit_source_ssh_ids() {
     for broken in [
         "",
         "  - {type: local, id: first}\n",
-        "  - {type: ssh, id: first, options: {proxyCommand: PRIVATE_COMMAND}}\n",
+        "  - {type: ssh, id: first, options: {socksProxyHost: PRIVATE_SOCKS, httpProxyHost: PRIVATE_HTTP}}\n",
         "  - {type: ssh, id: first, options: {jumpHost: target}}\n",
         "  - {type: ssh, id: first, options: {jumpHost: PRIVATE_MISSING}}\n",
         "  - {type: ssh, id: first, options: {jumpHost: first}}\n",
     ] { reject(&format!("{header}{broken}"), "jumpHost") }
+    // Refuse a command on the hop itself, not just on the profile using it.
+    reject_with(&format!("{header}  - {{type: ssh, id: first, options: {{proxyCommand: PRIVATE_COMMAND}}}}"),
+        &["source row 2", "options.proxyCommand"]);
     let generated = header.replace("jumpHost: first", "jumpHost: 'ssh:imported:1'");
     reject(&format!("{generated}  - {{type: ssh, options: {{host: unrelated.invalid}}}}\n"), "jumpHost");
     // Inherited old name references cannot be treated as modern literal IDs.
@@ -110,6 +118,63 @@ fn inherited_jumps_must_terminate_via_explicit_source_ssh_ids() {
 
 fn with_defaults(options: &str, own: &str) -> String {
     format!("version: 8\nprofileDefaults: {{ssh: {{options: {{{options}}}}}}}\nprofiles: [{{type: ssh, id: p, options: {{host: target.invalid{own}}}}}]\n")
+}
+
+#[test]
+fn active_tabby_proxy_commands_never_become_native_shell_commands() {
+    let explicit = with_defaults("", ", proxyCommand: 'PRIVATE_HELPER fixture'");
+    let competing = with_defaults("httpProxyHost: proxy.invalid", ", proxyCommand: PRIVATE_HELPER");
+    let grouped = "version: 8\ngroups: [{id: g, defaults: {ssh: {options: {proxyCommand: PRIVATE_HELPER}}}}]\nprofiles: [{type: ssh, group: g}]";
+    let global = with_defaults("proxyCommand: PRIVATE_HELPER", "");
+    for yaml in [explicit.as_str(), competing.as_str(), grouped, global.as_str()] {
+        reject_with(yaml, &["source row 1", "options.proxyCommand", "shell", "manually"]);
+    }
+    // Malformed or whitespace-only options are not permission to connect directly.
+    for cmd in ["'   '", "false", "[PRIVATE_HELPER]", "{program: PRIVATE_HELPER}"] {
+        reject(&with_defaults("", &format!(", proxyCommand: {cmd}")), "options.proxyCommand");
+    }
+}
+
+#[test]
+fn only_the_effective_command_is_checked_and_other_routes_are_preserved() {
+    let cfg = import(r#"version: 8
+profileDefaults: {ssh: {options: {proxyCommand: PRIVATE_GLOBAL, socksProxyHost: global.invalid}}}
+groups:
+  - {id: cleared, defaults: {ssh: {options: {proxyCommand: null}}}}
+  - {id: overridden, defaults: {ssh: {options: {proxyCommand: PRIVATE_GROUP, socksProxyHost: null, httpProxyHost: group.invalid}}}}
+profiles:
+  - {id: group-reset, type: ssh, group: cleared}
+  - {id: profile-reset, type: ssh, group: overridden, options: {proxyCommand: ''}}
+  - {id: null-reset, type: ssh, group: overridden, options: {proxyCommand: null}}
+"#);
+    for id in ["group-reset", "profile-reset", "null-reset"] {
+        let route = ssh(&cfg, id);
+        assert!(route.proxy_command.is_none());
+        if id == "group-reset" {
+            assert_eq!(route.socks_proxy_host.as_deref(), Some("global.invalid"));
+            assert!(route.http_proxy_host.is_none());
+        } else {
+            assert!(route.socks_proxy_host.is_none());
+            assert_eq!(route.http_proxy_host.as_deref(), Some("group.invalid"));
+        }
+    }
+    assert!(!cfg.to_toml_string().unwrap().contains("PRIVATE"));
+}
+
+#[test]
+fn a_manually_configured_native_toml_proxy_command_still_round_trips() {
+    let config = Config::from_toml_str(r#"
+version = 1
+[[profiles]]
+id = "fixture"
+name = "Fixture"
+type = "ssh"
+[profiles.options]
+host = "target.invalid"
+proxy_command = "fixture-helper %h %p"
+"#).unwrap();
+    let reread = Config::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+    assert_eq!(ssh(&reread, "fixture").proxy_command.as_deref(), Some("fixture-helper %h %p"));
 }
 
 #[test]

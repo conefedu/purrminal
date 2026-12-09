@@ -54,15 +54,19 @@ impl ProfileOptionFields<'_> {
         o.jump_host = self.route_text("jumpHost")?;
         o.socks_proxy_host = self.route_text("socksProxyHost")?;
         o.http_proxy_host = self.route_text("httpProxyHost")?;
-        o.proxy_command = self.route_text("proxyCommand")?;
-        if o.proxy_command.is_some() && self.inherited("proxyCommand") {
-            // Tabby spawns an argv vector, but native ProxyCommand is evaluated
-            // by the caller's shell. Never turn a default into a runnable
-            // shell command (and never fall back to a direct connection).
-            return Err(error(self.row, "proxyCommand", "reviewed and configured manually for the native proxy-command transport"));
+        // Tabby passes a program and arguments directly, while native
+        // proxy_command expands placeholders and uses /bin/sh or cmd.exe.
+        // Neither an explicit profile value nor an inherited one is an opt-in
+        // to the native shell. Refuse rather than dropping or copying it.
+        // https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/session/ssh.ts#L387-L397
+        match self.get("proxyCommand") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(command)) if command.is_empty() => {}
+            Some(_) => return Err(error(self.row, "proxyCommand",
+                "migrated manually: Tabby passes arguments directly but native proxy_command runs in a shell; recreate this SSH profile with a reviewed route before connecting")),
         }
         let active = [("jumpHost", o.jump_host.is_some()), ("socksProxyHost", o.socks_proxy_host.is_some()),
-            ("httpProxyHost", o.http_proxy_host.is_some()), ("proxyCommand", o.proxy_command.is_some())];
+            ("httpProxyHost", o.http_proxy_host.is_some())];
         if active.iter().filter(|(_, enabled)| *enabled).count() > 1 &&
             active.iter().any(|(key, enabled)| *enabled && self.inherited(key)) {
             return Err(error(self.row, "transport", "one unambiguous active route after applying SSH defaults"));
