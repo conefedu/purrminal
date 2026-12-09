@@ -6,7 +6,10 @@
 //! (`Sftp` is cheap to clone, so move a clone into the future).
 //! Transfers report [`Progress`] through a callback that can cancel them by
 //! returning `false`, including while visiting a tree of empty directories.
-//! Cancellation is cooperative: it cannot interrupt an in-flight request.
+//! File progress is reported again with unchanged counters immediately before
+//! publication so cancellation during finalization can still preserve the target.
+//! Cancellation is cooperative: in-flight requests, including a rename already
+//! submitted to the server, cannot be interrupted.
 //! Each file is staged in its destination directory before
 //! publication. Cancellation or a mismatch with a known regular file size
 //! does not remove or truncate an existing target. A byte count is not a
@@ -371,7 +374,7 @@ impl Sftp {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = self.chmod(&stage, meta.permissions().mode()).await;
                 }
-                self.publish_upload(&stage, remote).await
+                self.publish_upload(&stage, remote, || p.report(progress)).await
             }
         };
         if let Err(e) = result {
@@ -387,7 +390,12 @@ impl Sftp {
     // Standard SFTP v3 RENAME does not replace an existing file. Use the
     // negotiated atomic replacement extension when available. Never emulate
     // replacement by deleting the old destination before the rename.
-    async fn publish_upload(&self, stage: &str, remote: &str) -> Result<()> {
+    async fn publish_upload(
+        &self,
+        stage: &str,
+        remote: &str,
+        before_rename: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<()> {
         let (s, from, to) = (self.s.clone(), stage.to_owned(), remote.to_owned());
         let existing = {
             let (s, to) = (s.clone(), to.clone());
@@ -401,6 +409,9 @@ impl Sftp {
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
+        // CLOSE, mode copying and the destination lookup can all take time.
+        // Leave the stage owned by the caller on cancellation, as on errors.
+        before_rename()?;
         run(async move {
             if !s.posix_rename(from.clone(), to.clone()).await? {
                 s.rename(from, to).await?;
@@ -479,6 +490,9 @@ impl Sftp {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o7777));
         }
+        // Flush (even for an empty file) can outlast the last byte callback.
+        // At this point a cancellation drops only our unique staging file.
+        p.report(progress)?;
         tmp.persist(local).map_err(|e| lerr(e.error))?;
         *done += 1;
         Ok(p.transferred)

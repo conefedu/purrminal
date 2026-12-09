@@ -262,11 +262,55 @@ fn file_transfer_session(s: &TestSshd) -> (purrminal_ssh::SshSession, purrminal_
     (session, sftp)
 }
 
+// Simulate a cancellation requested after the final data callback has already
+// returned, while the copy is finishing. The final publication checkpoint must
+// still be able to veto the rename, including for empty files.
+fn check_cancel_before_publication(sftp: &purrminal_sftp::Sftp, server: &TestSshd, direction: Direction) {
+    let local = tempfile::tempdir().unwrap();
+    let remote = server.path("late-cancel");
+    std::fs::create_dir(&remote).unwrap();
+    let (src, dst) = match direction {
+        Direction::Upload => (local.path().join("src"), remote.join("dst")),
+        Direction::Download => (remote.join("src"), local.path().join("dst")),
+    };
+    for payload in [b"new contents".as_slice(), b"".as_slice()] {
+        std::fs::write(&src, payload).unwrap();
+        for prior_file in [true, false] {
+            if prior_file {
+                std::fs::write(&dst, b"original").unwrap();
+            }
+            let (sf, src, to) = (sftp.clone(), src.clone(), dst.clone());
+            let result = block_on(async move {
+                let mut reached_total = false;
+                let on_progress = |p: &purrminal_sftp::Progress| {
+                    let keep_going = !reached_total;
+                    reached_total = p.transferred == payload.len() as u64;
+                    keep_going
+                };
+                match direction {
+                    Direction::Upload => sf.upload(&src, to.to_str().unwrap(), on_progress).await,
+                    Direction::Download => sf.download(src.to_str().unwrap(), &to, on_progress).await,
+                }
+            });
+            if prior_file {
+                assert_eq!(std::fs::read(&dst).unwrap(), b"original",
+                    "{direction:?} replaced the previous file despite cancellation: {result:?}");
+                std::fs::remove_file(&dst).unwrap();
+            }
+            assert!(matches!(result, Err(purrminal_sftp::SftpError::Cancelled)),
+                "{direction:?} did not report cancellation after the final data callback: {result:?}");
+            assert_eq!(std::fs::read_dir(dst.parent().unwrap()).unwrap().count(), 0,
+                "{direction:?} left a destination or staging file");
+        }
+    }
+}
+
 #[test]
 fn staged_sftp_upload_keeps_the_old_file_until_completion() {
     require_sshd!();
     let server = TestSshd::start();
     let (_session, sftp) = file_transfer_session(&server);
+    check_cancel_before_publication(&sftp, &server, Direction::Upload);
     let source = server.path("source");
     let payload = vec![0xa7; 104_397];
     std::fs::write(&source, &payload).unwrap();
@@ -312,6 +356,7 @@ fn staged_sftp_download_does_not_use_someone_elses_partial_file() {
     require_sshd!();
     let server = TestSshd::start();
     let (_session, sftp) = file_transfer_session(&server);
+    check_cancel_before_publication(&sftp, &server, Direction::Download);
     let src = server.path("source");
     let payload = vec![0x5a; 106_019];
     std::fs::write(&src, &payload).unwrap();
