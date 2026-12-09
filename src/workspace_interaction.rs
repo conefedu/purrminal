@@ -453,7 +453,7 @@ impl Workspace {
         // Numbered targets have no default chord. Offer only positions present
         // in this split, numbered in the same order as the hotkeys.
         if let Some(tab) = self.tabs.active() {
-            let count = tab.panes.leaves().len().min(9);
+            let count = tab.panes.leaf_count().min(9);
             if count > 1 {
                 for i in 0..count {
                     let action = Action::SelectPane(i);
@@ -994,7 +994,7 @@ impl Workspace {
         v.push((MenuCmd::SplitDown, "Split down", sc(Action::SplitBottom), true));
         let broadcasting = self.tabs.active().is_some_and(|t| self.ix.broadcast.contains(&t.id));
         v.push((MenuCmd::Broadcast, if broadcasting { "Stop broadcasting" } else { "Broadcast to all panes" }, sc(Action::PaneFocusAll), true));
-        let multi = self.tabs.active().is_some_and(|t| t.panes.leaves().len() > 1);
+        let multi = self.tabs.active().is_some_and(|t| t.panes.is_split());
         v.push((MenuCmd::ZoomPane, "Zoom pane", sc(Action::PaneMaximize), multi));
         v.push((MenuCmd::Clear, "Clear scrollback", None, true));
         v.push((MenuCmd::ClosePane, "Close pane", None, true));
@@ -1338,17 +1338,13 @@ impl Workspace {
 
     /// Clear activity markers for the panes of the active tab.
     pub(super) fn clear_active_activity(&mut self) {
+        if self.ix.activity.is_empty() && self.ix.bells.is_empty() { return; }
         if let Some(t) = self.tabs.active() {
-            for id in t.panes.leaves() {
+            t.panes.for_each_leaf(&mut |id| {
                 self.ix.activity.remove(&id);
                 self.ix.bells.remove(&id);
-            }
+            });
         }
-    }
-
-    pub(super) fn tab_marks(&self, tab: &Tab) -> (bool, bool) {
-        let leaves = tab.panes.leaves();
-        (leaves.iter().any(|id| self.ix.activity.contains(id)), leaves.iter().any(|id| self.ix.bells.contains(id)))
     }
 
     pub(super) fn render_tab_drag_source(&self, tab: Stateful<Div>, i: usize, tab_id: u64, title: &str, side: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1397,7 +1393,7 @@ impl Workspace {
     pub(super) fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.active() else { return };
         let id = tab.id;
-        let n = tab.panes.leaves().len();
+        let n = tab.panes.leaf_count();
         let on = !self.ix.broadcast.remove(&id);
         if on {
             self.ix.broadcast.insert(id);
@@ -1417,10 +1413,8 @@ impl Workspace {
         self.ix.broadcast.retain(|id| self.tabs.iter().any(|t| t.id == *id));
         let mut wanted: Vec<(u64, bool)> = Vec::new();
         for t in self.tabs.iter() {
-            let on = self.ix.broadcast.contains(&t.id) && t.panes.leaves().len() > 1;
-            for id in t.panes.leaves() {
-                wanted.push((id, on));
-            }
+            let on = self.ix.broadcast.contains(&t.id) && t.panes.is_split();
+            t.panes.for_each_leaf(&mut |id| wanted.push((id, on)));
         }
         for (id, on) in wanted {
             if let Some(v) = self.terminals.get(&id) && v.read(cx).broadcast != on {
@@ -1460,7 +1454,8 @@ impl Workspace {
 
     pub(super) fn render_pane_badges(&self, window: &mut Window) -> Option<AnyElement> {
         let tab = self.tabs.active()?;
-        let broadcasting = self.ix.broadcast.contains(&tab.id) && tab.panes.leaves().len() > 1;
+        let split = tab.panes.is_split();
+        let broadcasting = self.ix.broadcast.contains(&tab.id) && split;
         let now = Instant::now();
         // The zoom badge is a transient cue (the status bar keeps "MAXIMIZED"):
         // it drops in, holds, then fades away so it never covers output for long.
@@ -1477,28 +1472,28 @@ impl Workspace {
             } else { 1. };
             Some(enter.min(exit))
         });
-        let zoomed = tab.maximized && tab.panes.leaves().len() > 1 && zoom_v.is_some();
+        let zoomed = tab.maximized && split && zoom_v.is_some();
         if !broadcasting && !zoomed {
             return None;
         }
+        let zoom_pos = zoomed.then(|| tab_indicators::pane_positions(&tab.panes, tab.focused, None));
         let mut row = div().absolute().top(px(6.)).right(px(10.)).flex().flex_col().items_end().gap(px(6.));
         if broadcasting {
             row = row.child(div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
                 .bg(hsla_a(0x2a1d08, 0.92)).border_1().border_color(rgb(ix::WARNING()))
                 .text_size(px(11.)).text_color(rgb(ix::WARNING()))
                 .child(div().w(px(6.)).h(px(6.)).bg(rgb(ix::WARNING())))
-                .child(format!("{} · {} {}", self.tr("BROADCAST"), tab.panes.leaves().len(), self.tr("panes")))
+                .child(format!("{} · {} {}", self.tr("BROADCAST"),
+                    zoom_pos.as_ref().map_or_else(|| tab.panes.leaf_count(), |p| p.count), self.tr("panes")))
                 .child(div().text_color(rgb(ix::TEXT_MUTED())).child(self.shortcut_label("pane-focus-all").unwrap_or_default())));
         }
-        if zoomed {
+        if let Some(pos) = zoom_pos {
             let v = zoom_v.unwrap_or(1.);
             row = row.child(div().opacity(v).relative().top(px(lerp(-6., 0., v)))
                 .flex().items_center().gap(px(8.)).px(px(10.)).py(px(3.))
                 .bg(hsla_a(ix::RAISED(), 0.92)).border_1().border_color(rgb(ix::ACCENT()))
                 .text_size(px(11.)).text_color(rgb(ix::ACCENT()))
-                .child(format!("{} · {}/{}", self.tr("ZOOM"),
-                    tab.panes.leaves().iter().position(|p| *p == tab.focused).map_or(1, |i| i + 1),
-                    tab.panes.leaves().len()))
+                .child(format!("{} · {}/{}", self.tr("ZOOM"), pos.focused.map_or(1, |i| i + 1), pos.count))
                 .child(div().text_color(rgb(ix::TEXT_MUTED())).child(self.shortcut_label("pane-maximize").unwrap_or_default())));
         }
         Some(row.into_any_element())

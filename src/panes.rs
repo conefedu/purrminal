@@ -50,15 +50,29 @@ pub enum Direction {
 impl PaneTree {
     pub fn leaves(&self) -> Vec<u64> {
         let mut v = Vec::new();
-        self.collect(&mut v);
+        self.for_each_leaf(&mut |id| v.push(id));
         v
     }
-    fn collect(&self, v: &mut Vec<u64>) {
+
+    /// A split always has two nonempty subtrees.
+    pub(crate) fn is_split(&self) -> bool {
+        matches!(self, Self::Split { .. })
+    }
+
+    pub(crate) fn leaf_count(&self) -> usize {
         match self {
-            PaneTree::Leaf(id) => v.push(*id),
-            PaneTree::Split { first, second, .. } => {
-                first.collect(v);
-                second.collect(v);
+            Self::Leaf(_) => 1,
+            Self::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    /// Visit live pane IDs in display order. Divider IDs aren't panes.
+    pub(crate) fn for_each_leaf(&self, visit: &mut impl FnMut(u64)) {
+        match self {
+            Self::Leaf(id) => visit(*id),
+            Self::Split { first, second, .. } => {
+                first.for_each_leaf(visit);
+                second.for_each_leaf(visit);
             }
         }
     }

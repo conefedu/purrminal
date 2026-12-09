@@ -42,6 +42,8 @@ use workspace_profile_preview::{PickerInlinePlan, PickerPreview};
 mod workspace_side_tabs;
 #[path = "workspace_interaction.rs"]
 mod workspace_interaction;
+#[path = "tab_indicators.rs"]
+mod tab_indicators;
 #[path = "workspace_duplicate.rs"]
 mod workspace_duplicate;
 #[path = "workspace_named_layout.rs"]
@@ -1995,8 +1997,8 @@ impl Workspace {
                 let title = &self.terminals.get(&tab.focused)?.read(cx).title;
                 (!title.trim().is_empty()).then(|| title.clone())
             }).unwrap_or_else(|| self.tr("Untitled terminal").to_owned());
-            let panes = tab.panes.leaves().len();
-            let (activity, bell) = if is_active { (false, false) } else { self.tab_marks(tab) };
+            let tab_indicators::TabIndicators { count: panes, activity, bell } =
+                tab_indicators::tab_indicators(&tab.panes, is_active, &self.ix.activity, &self.ix.bells);
             let broadcasting = self.ix.broadcast.contains(&tab_id) && panes > 1;
             let compact_pin = pinned && !side && !renaming;
             let title_el = if renaming {
@@ -2210,13 +2212,13 @@ impl Workspace {
 
     fn render_workbench_status(&self, width: Pixels, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let (location, layout, bell, warning) = if let Some(tab) = self.tabs.active() {
-            let ids = tab.panes.leaves();
-            let bell = self.bell_cue.and_then(|(pane, until)| {
+            let bell_pane = self.bell_cue.and_then(|(pane, until)| {
                 (Instant::now() < until && self.is_terminal_pointer_target(pane))
-                    .then(|| ids.iter().position(|&id| id == pane))
-                    .flatten().map(|i| format!("{} · {} {:02}", self.tr("BELL"), self.tr("PANE"), i + 1))
+                    .then_some(pane)
             });
-            let focused = ids.iter().position(|&id| id == tab.focused).map_or(0, |i| i + 1);
+            let pos = tab_indicators::pane_positions(&tab.panes, tab.focused, bell_pane);
+            let bell = pos.bell.map(|i| format!("{} · {} {:02}", self.tr("BELL"), self.tr("PANE"), i + 1));
+            let focused = pos.focused.map_or(0, |i| i + 1);
             let active = self.tabs.active_index().map_or(0, |i| i + 1);
             let warning = self.is_terminal_pointer_target(tab.focused)
                 .then(|| self.terminals.get(&tab.focused)?.read(cx).compact_input_notice())
@@ -2225,9 +2227,9 @@ impl Workspace {
             (
                 format!("{} {active:02} / {:02}", self.tr("TAB"), self.tabs.len()),
                 if tab.maximized {
-                    format!("{} {focused:02} / {:02} · {}", self.tr("PANE"), ids.len(), self.tr("MAXIMIZED"))
+                    format!("{} {focused:02} / {:02} · {}", self.tr("PANE"), pos.count, self.tr("MAXIMIZED"))
                 } else {
-                    format!("{} {focused:02} / {:02}", self.tr("PANE"), ids.len())
+                    format!("{} {focused:02} / {:02}", self.tr("PANE"), pos.count)
                 },
                 bell,
                 warning,
@@ -3159,7 +3161,7 @@ impl Render for Workspace {
         } else {
             match self.tabs.active() {
                 Some(t) if t.maximized => self.render_panes(&PaneTree::Leaf(t.focused), t.focused, false, window, cx),
-                Some(t) => self.render_panes(&t.panes, t.focused, t.panes.leaves().len() > 1, window, cx),
+                Some(t) => self.render_panes(&t.panes, t.focused, t.panes.is_split(), window, cx),
                 None => div().into_any_element(),
             }
         };

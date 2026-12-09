@@ -16,6 +16,8 @@ mod panes;
 mod smooth_scroll;
 #[path = "../src/tabs.rs"]
 mod tabs;
+#[path = "../src/tab_indicators.rs"]
+mod tab_indicators;
 #[path = "../src/tearoff.rs"]
 mod tearoff;
 #[path = "../src/terminal_ime.rs"]
