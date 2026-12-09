@@ -301,22 +301,27 @@ fn close_from_client_side() {
 
 #[test]
 fn connection_refused_and_async_api() {
-    let (_reservation, port) = reserved_refused_port();
-    let mut cfg = SshConfig::new("127.0.0.1", port, "nobody");
+    fn assert_refused(result: Result<SshSession, SshError>) {
+        match result {
+            Err(SshError::Connect { source, .. }) => assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "raw OS error: {:?}",
+                source.raw_os_error()
+            ),
+            _ => panic!("expected a TCP connection refusal"),
+        }
+    }
+    let endpoint = reserved_refused_port();
+    let mut cfg = SshConfig::new("127.0.0.1", endpoint.port, "nobody");
     cfg.host_key_policy = HostKeyPolicy::AcceptAny;
-    assert!(matches!(
-        connect_blocking(cfg.clone()),
-        Err(SshError::Connect { .. })
-    ));
+    assert_refused(connect_blocking(cfg.clone()));
     // The async entry point works from a foreign runtime too.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    assert!(matches!(
-        rt.block_on(connect(cfg)),
-        Err(SshError::Connect { .. })
-    ));
+    assert_refused(rt.block_on(connect(cfg)));
 }
 
 /// What the status bar reads: negotiated algorithms, SSH ping RTT and
