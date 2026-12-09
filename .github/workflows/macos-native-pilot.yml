@@ -24,6 +24,7 @@ jobs:
       CARGO_BUILD_JOBS: '3'
       CARGO_TERM_COLOR: never
       RUST_TEST_THREADS: '1'
+      BASELINE_SHA: dabed682f3de5e481a255fe8ec23398247dc1ee9
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - name: Fetch the exact public source without credentials
@@ -34,7 +35,11 @@ jobs:
           git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "Apple Silicon pilot on $GITHUB_SHA"
+          test "$GITHUB_SHA" != "$BASELINE_SHA"
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git "$BASELINE_SHA"
+          git worktree add --quiet --detach "$RUNNER_TEMP/purrminal-old-source" "$BASELINE_SHA"
+          test "$(git -C "$RUNNER_TEMP/purrminal-old-source" rev-parse HEAD)" = "$BASELINE_SHA"
+          echo "Apple Silicon pilot on $GITHUB_SHA with prior local build $BASELINE_SHA"
 
       - name: Check native Apple Silicon, SDK and locked dependencies
         run: |
@@ -53,6 +58,7 @@ jobs:
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
           cargo fetch --locked --target aarch64-apple-darwin
+          (cd "$RUNNER_TEMP/purrminal-old-source" && cargo fetch --locked --target aarch64-apple-darwin)
 
       - name: Build release, exercise native PTY, run all workspace targets and verify unpacked app
         id: preview
@@ -70,12 +76,15 @@ jobs:
             MacPreview.test_all_target_failures_block_packaging_and_early_failures_survive_later_successes \
             > "$RUNNER_TEMP/purrminal-workspace-gate-fixtures.log" 2>&1
           echo 'Workspace evidence parser and no-package-on-failure fixtures passed.'
+          python3 -B tools/check-macos-preview-lifecycle.py -v > "$RUNNER_TEMP/purrminal-lifecycle-fixtures.log" 2>&1
+          echo 'Offline lifecycle fixtures passed (not a native install receipt).'
           # Keep temporary Unix socket names short on Darwin.
           TMPDIR=$(mktemp -d /tmp/purrminal-mac.XXXXXX)
           export TMPDIR
           python3 tools/macos-preview.py build --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/purrminal-preview"
 
       - name: Check exact local ARM64 ZIP, provenance and recorded digest (no upload)
+        id: candidate_zip
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/purrminal-preview"
@@ -87,7 +96,51 @@ jobs:
           digest=${line%% *}
           [[ "$digest" =~ ^[0-9a-f]{64}$ && "$(cat "$out/$name.sha256")" == "$digest  $name" ]]
           python3 tools/macos-preview.py verify "$out/$name" --commit "$GITHUB_SHA" --arch arm64 --sha256 "$digest"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           echo "Native Apple Silicon preview verified; local ZIP SHA-256 $digest. No upload."
+
+      # Sequential clean native builds, not two parallel runners/target trees.
+      # No old artifact was published; produce both ZIPs on this disposable machine.
+      - name: Rebuild and verify the pinned prior ARM64 preview independently
+        id: baseline_zip
+        run: |
+          set -euo pipefail
+          umask 077
+          unset SSH_AUTH_SOCK SSH_AGENT_PID
+          export HOME="$RUNNER_TEMP/purrminal-old-home" CARGO_NET_OFFLINE=true
+          mkdir "$HOME"
+          TMPDIR=$(mktemp -d /tmp/pm-old.XXXXXX)
+          export TMPDIR
+          out="$RUNNER_TEMP/purrminal-old-preview"
+          (cd "$RUNNER_TEMP/purrminal-old-source" && python3 tools/macos-preview.py build --commit "$BASELINE_SHA" --output "$out")
+          name="purrminal-preview-${BASELINE_SHA:0:12}-macos-arm64.zip"
+          shopt -s nullglob
+          zips=("$out"/*.zip)
+          [[ ${#zips[@]} == 1 && "${zips[0]}" == "$out/$name" ]]
+          line=$(cd "$out" && shasum -a 256 "$name")
+          digest=${line%% *}
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$(cat "$out/$name.sha256")" == "$digest  $name" ]]
+          python3 tools/macos-preview.py verify "$out/$name" --commit "$BASELINE_SHA" --arch arm64 --sha256 "$digest"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          echo "Rebuilt prior preview verified; local ZIP SHA-256 $digest. No upload."
+
+      - name: Install, replace, roll back and remove previews in a disposable private home
+        env:
+          OLD_DIGEST: ${{ steps.baseline_zip.outputs.sha256 }}
+          NEW_DIGEST: ${{ steps.candidate_zip.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # Only exact ZIPs checked in this same run. No user-selected install root.
+          python3 -B tools/macos-preview-lifecycle.py \
+            --baseline "$BASELINE_SHA" "$RUNNER_TEMP/purrminal-old-preview/purrminal-preview-${BASELINE_SHA:0:12}-macos-arm64.zip" "$OLD_DIGEST" \
+            --candidate "$GITHUB_SHA" "$RUNNER_TEMP/purrminal-preview/purrminal-preview-${GITHUB_SHA:0:12}-macos-arm64.zip" "$NEW_DIGEST"
+
+      - name: Report safe prior-build failure locations (no upload)
+        if: ${{ !cancelled() && steps.baseline_zip.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          python3 tools/macos-preview.py diagnose "$RUNNER_TEMP/purrminal-old-preview"
 
       - name: Report safe failure locations and native keymap, config and refusal results (no upload)
         if: ${{ !cancelled() && steps.preview.outcome == 'failure' }}

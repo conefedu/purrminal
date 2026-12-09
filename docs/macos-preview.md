@@ -1,6 +1,6 @@
 # macOS 本地预览包 / Local macOS preview
 
-此流程只制作供本机验收的单架构 `.app` ZIP，不上传、不安装，也不使用发行证书。Apple Silicon 和 Intel 须分别用对应的原生机器运行。Linux 的合成包测试不代表在任何一台 Mac 上执行过。
+构建命令只制作供本机验收的单架构 `.app` ZIP，不上传、不安装，也不使用发行证书。云端另在一次性测试主目录内检验安装和回滚，不触碰系统或日常应用目录。Apple Silicon 和 Intel 须分别用对应的原生机器运行。Linux 的合成包测试不代表在任何一台 Mac 上执行过。
 
 ## 在原生 Mac 构建
 
@@ -59,6 +59,14 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 两个连接拒绝用例均在原生 Mac 上运行并通过；它们不依赖可选的 sshd 工具。这解除上一轮的打包阻塞，但不证明其余每项可选外部工具用例都实际运行。
 
 构建机生成本地预览 ZIP，以系统工具解包，验证应用的 ad hoc 签名，再在隔离配置中运行包内可执行文件：帮助输出正确，不存在的配置返回 2。工作流最后按提交与架构独立复核 ZIP；本次 SHA-256 为 `09ca6967cbada2c82fa0e7f0421bd3cbf06b70349e33565bc306c2e3cd6a3ace`。没有上传任何文件，摘要不是下载地址。此结果不覆盖 Intel、Finder 启动、GUI/IME、干净系统升降级，也没有使用 Developer ID、申请公证或发布 V1.0.0。
+
+### 两个提交的本地安装、升级与回滚验收
+
+CI 在同一台标准 Apple Silicon 运行器上顺序构建事件提交和已通过第十四轮验收的基线 `dabed682f3de5e481a255fe8ec23398247dc1ee9`。两者均须通过各自的原生构建、PTY、完整工作区、临时签名和 ZIP 核验。每次构建的目标目录用完即清理，Cargo 依赖只在该次运行内共享。没有从历史运行下载产物；重建的 ZIP 不要求与上次运行的 ZIP 逐字节相同。这里比较的是不同提交和不同签名后可执行文件的摘要，不是按版本号进行自动升级。
+
+`tools/macos-preview-lifecycle.py` 先核对两个 ZIP 的指定提交、ARM64 架构及可信摘要。它只会新建临时主目录，没有接受安装目标路径的选项。在其中的 `Applications/Purrminal Preview.app` 依次安装基线、整体替换为候选版、恢复先前保存的已安装基线，最后只删除该临时安装。每次激活都逐文件比对包内内容、验证签名、运行已安装路径中的 `--help`，再确认同一份临时用户配置中的重名配置能被识别并以状态 2 拒绝。整个过程中还检查会话文件、命名布局及无关文件原样保留；这不等于验证了 GUI 中重开会话或回放布局。维护者可用 `python3 -B tools/check-macos-preview-lifecycle.py -v` 运行跨平台合成回归，不运行真实的 Mac 程序。
+
+原生日志应有四条顺序记录：`installed baseline`、`upgraded to candidate`、`rolled back to baseline`、`removed private installation`。只有实际通过的步骤可计入对应提交的验收；一次性机器上的结果不代表 Finder 拖放、Gatekeeper 隔离、公证、Intel、系统范围安装、用户数据迁移或自动更新器已经验证。这不是向用户提供的安装/卸载工具，不要以刚下载的 ZIP 自报的摘要作为可信输入。
 
 ## 离线核验已有 ZIP
 
