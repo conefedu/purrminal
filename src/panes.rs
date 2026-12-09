@@ -64,7 +64,10 @@ impl PaneTree {
     }
 
     pub fn contains(&self, id: u64) -> bool {
-        self.leaves().contains(&id)
+        match self {
+            Self::Leaf(pane) => *pane == id,
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
     }
 
     /// Exchange two live leaf IDs without changing divider identity or geometry.
@@ -279,10 +282,33 @@ impl PaneTree {
 
     /// Next/previous leaf in tree order, wrapping.
     pub fn cycle(&self, from: u64, forward: bool) -> Option<u64> {
-        let l = self.leaves();
-        let i = l.iter().position(|x| *x == from)?;
-        let n = l.len();
-        Some(l[if forward { (i + 1) % n } else { (i + n - 1) % n }])
+        fn edge(mut tree: &PaneTree, first_edge: bool) -> u64 {
+            loop {
+                match tree {
+                    PaneTree::Leaf(id) => return *id,
+                    PaneTree::Split { first, second, .. } => tree = if first_edge { first } else { second },
+                }
+            }
+        }
+        // Carry the subtree beyond the current branch in navigation order.
+        // The root supplies the wraparound edge when no sibling is ahead.
+        fn seek(tree: &PaneTree, from: u64, forward: bool, beyond: &PaneTree) -> Option<u64> {
+            match tree {
+                PaneTree::Leaf(id) => (*id == from).then(|| edge(beyond, forward)),
+                PaneTree::Split { first, second, .. } => {
+                    // Always search first before second, even backwards: a
+                    // duplicate must resolve from its first occurrence.
+                    let (after_first, after_second) = if forward {
+                        (second.as_ref(), beyond)
+                    } else {
+                        (beyond, first.as_ref())
+                    };
+                    seek(first, from, forward, after_first)
+                        .or_else(|| seek(second, from, forward, after_second))
+                }
+            }
+        }
+        seek(self, from, forward, self)
     }
 }
 
@@ -301,6 +327,101 @@ fn divider_min_ratio(available: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collected_cycle(tree: &PaneTree, from: u64, forward: bool) -> Option<u64> {
+        let leaves = tree.leaves();
+        let i = leaves.iter().position(|id| *id == from)?;
+        let n = leaves.len();
+        Some(leaves[if forward { (i + 1) % n } else { (i + n - 1) % n }])
+    }
+
+    #[test]
+    fn membership_and_cycle_match_leaf_order_for_all_small_layouts() {
+        // Every ordered binary shape up to five leaves and every assignment
+        // of three IDs, including adjacent and non-adjacent duplicates.
+        fn shapes(ids: &[u64]) -> Vec<PaneTree> {
+            if ids.len() == 1 { return vec![PaneTree::Leaf(ids[0])]; }
+            let mut layouts = Vec::new();
+            for cut in 1..ids.len() {
+                let right = shapes(&ids[cut..]);
+                for left in shapes(&ids[..cut]) {
+                    for right in &right {
+                        layouts.push(PaneTree::Split {
+                            id: 99, axis: Axis::Horizontal, ratio: 0.5,
+                            first: Box::new(left.clone()), second: Box::new(right.clone()),
+                        });
+                    }
+                }
+            }
+            layouts
+        }
+        for size in 1..=5 {
+            for mut assignment in 0..3_u64.pow(size) {
+                let ids: Vec<_> = (0..size).map(|_| {
+                    let digit = assignment % 3;
+                    assignment /= 3;
+                    digit
+                }).collect();
+                for tree in shapes(&ids) {
+                    for id in [0, 1, 2, 99] { // 99 occurs on dividers only.
+                        assert_eq!(tree.contains(id), ids.contains(&id));
+                        for forward in [true, false] {
+                            assert_eq!(tree.cycle(id, forward), collected_cycle(&tree, id, forward));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU benchmark: run optimized with --ignored --nocapture"]
+    fn compare_pane_tab_lookup_and_cycle() {
+        use std::{hint::black_box, time::Instant};
+        let mut tabs = Vec::new();
+        let mut queries = Vec::new();
+        for (tab, count) in [1, 1, 1, 2, 2, 4, 8, 16].into_iter().enumerate() {
+            let start = 100 * tab as u64;
+            let mut tree = PaneTree::Leaf(start);
+            for i in 1..count {
+                assert!(tree.split(start + i / 2, if i % 2 == 0 { Axis::Vertical } else { Axis::Horizontal }, start + i));
+            }
+            queries.extend((0..count).map(|i| (tab, start + i)));
+            queries.push((tab, u64::MAX)); // Removed pane.
+            tabs.push(tree);
+        }
+        for navigation in [false, true] {
+            let sample = |direct: bool| {
+                let start = Instant::now();
+                let mut sum = 0;
+                for pass in 0..1000 {
+                    for &(tab, id) in &queries {
+                        let trees = black_box(&tabs);
+                        let id = black_box(id);
+                        sum += if navigation {
+                            let forward = pass % 2 == 0;
+                            if direct { trees[tab].cycle(id, forward) } else { collected_cycle(&trees[tab], id, forward) }
+                        } else {
+                            trees.iter().position(|t| if direct { t.contains(id) } else { t.leaves().contains(&id) }).map(|i| i as u64)
+                        }.unwrap_or(1000);
+                    }
+                }
+                (start.elapsed().as_secs_f64() * 1e9 / (1000 * queries.len()) as f64, black_box(sum))
+            };
+            let checksum = sample(false).1;
+            let mut ns = [Vec::new(), Vec::new()];
+            for n in 0..9 {
+                for direct in [n % 2 == 0, n % 2 != 0] {
+                    let (elapsed, sum) = sample(direct);
+                    assert_eq!(sum, checksum);
+                    ns[usize::from(direct)].push(elapsed);
+                }
+            }
+            for samples in &mut ns { samples.sort_by(f64::total_cmp); }
+            eprintln!("{}: 8 tabs, 35 panes, 8 misses; collected {:.2} ns / direct {:.2} ns per lookup",
+                if navigation { "cycle" } else { "find owning tab" }, ns[0][4], ns[1][4]);
+        }
+    }
 
     #[test]
     fn split_and_remove() {
