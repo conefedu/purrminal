@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod legacy;
 mod local;
+mod ssh_route;
 mod split_layout;
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
 
@@ -265,7 +266,13 @@ fn allocate_import_id(reserved: &mut BTreeSet<String>, base: String) -> String {
 
 const SSH_ENDPOINT_KEYS: [&str; 3] = ["host", "user", "port"];
 
+// Pre-v3 connections keep their stricter, endpoint-only policy: a
+// name-based jump in a legacy default is not a modern profile ID.
 fn has_other_ssh_defaults(layer: &Value) -> bool {
+    unhandled_ssh_defaults(layer, &[])
+}
+
+fn unhandled_ssh_defaults(layer: &Value, additional_keys: &[&str]) -> bool {
     let Some(fields) = layer.as_mapping() else {
         return !layer.is_null();
     };
@@ -273,7 +280,7 @@ fn has_other_ssh_defaults(layer: &Value) -> bool {
         if key.as_str() == Some("options") {
             if let Some(options) = value.as_mapping() {
                 options.keys().any(|key| {
-                    !key.as_str().is_some_and(|s| SSH_ENDPOINT_KEYS.contains(&s))
+                    !key.as_str().is_some_and(|s| SSH_ENDPOINT_KEYS.contains(&s) || additional_keys.contains(&s))
                 })
             } else {
                 !value.is_null()
@@ -756,10 +763,13 @@ impl Importer {
         // Defaults use raw source group IDs, not resolved legacy display names
         // or ancestry. Like Tabby's find(), the first matching declaration wins.
         let mut source_groups = BTreeMap::new();
+        let mut merge_hidden_group_id = false;
         if let Some(groups) = root.get("groups").and_then(Value::as_sequence) {
             for group in groups {
                 if let Some(id) = group.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     source_groups.entry(id).or_insert(group);
+                } else if group.get("id").is_none() && group.get("<<").is_some() {
+                    merge_hidden_group_id = true;
                 }
             }
         }
@@ -768,6 +778,7 @@ impl Importer {
             group.get(provider)
         };
         let global = root.get("profileDefaults");
+        let mut inherited_jumps = Vec::new();
         for (i, p) in seq.iter().enumerate() {
             let ty = s(p, "type").unwrap_or_default();
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
@@ -782,9 +793,23 @@ impl Importer {
                     }.local(self)?)
                 }
                 "ssh" => {
-                    let group = defaults("ssh", s(p, "group").as_deref()).filter(|v| !v.is_null());
-                    let global = global.and_then(|g| get(g, "ssh"));
-                    ProfileKind::Ssh(self.ssh(p, &name, group, global, i + 1)?)
+                    let group_id = p.get("group").and_then(Value::as_str);
+                    if merge_hidden_group_id && group_id.is_some_and(|id| !id.is_empty()) {
+                        return Err(ssh_route::error(i + 1, "transport", "specified with explicit group IDs, not YAML merge keys"));
+                    }
+                    let group = group_id.and_then(|id| source_groups.get(id).copied());
+                    ssh_route::check_sources(i + 1, p, group, global)?;
+                    let options = self.ssh(p, &name, group.and_then(|g| get(g, "defaults.ssh")),
+                        global.and_then(|g| get(g, "ssh")), i + 1)?;
+                    if options.jump_host.is_some() && p.get("options").and_then(|o| o.get("jumpHost")).is_none() {
+                        // Do not guess whether an old by-name default denotes
+                        // a modern ID even if an unrelated row happens to match.
+                        if root.get("version").is_some_and(|v| !v.is_null() && option_uint(v).is_none_or(|n| n < 3)) {
+                            return Err(ssh_route::error(i + 1, "jumpHost", "a modern profile ID; upgrade the legacy default in Tabby first"));
+                        }
+                        inherited_jumps.push((cfg.profiles.len(), i + 1));
+                    }
+                    ProfileKind::Ssh(options)
                 }
                 "serial" => {
                     let group = defaults("serial", p.get("group").and_then(Value::as_str));
@@ -853,7 +878,7 @@ impl Importer {
             }
             cfg.profiles.push(prof);
         }
-        Ok(())
+        ssh_route::check_inherited_jumps(&cfg.profiles, seq, &inherited_jumps)
     }
 
     fn ssh(
@@ -865,9 +890,9 @@ impl Importer {
         row: usize,
     ) -> Result<SshOptions, ConfigError> {
         let d = SshOptions::default();
-        if [group_defaults, global_defaults].into_iter().flatten().any(has_other_ssh_defaults) {
+        if [group_defaults, global_defaults].into_iter().flatten().any(|l| unhandled_ssh_defaults(l, ssh_route::KEYS)) {
             self.warn(format!(
-                "profile {name:?}: SSH defaults beyond host, user and port were not inherited; review settings before connecting"
+                "profile {name:?}: SSH defaults beyond the endpoint and supported route settings were not inherited; review settings before connecting"
             ));
         }
         let endpoint = ProfileOptionFields {
@@ -895,53 +920,7 @@ impl Importer {
             .into_iter()
             .map(|k| k.strip_prefix("file://").map(String::from).unwrap_or(k))
             .collect();
-        // A present but malformed proxy port must not become None: None
-        // selects the transport's default (1080/8080). Null is a real reset.
-        let proxy_port = |key: &'static str| {
-            p.get("options").and_then(|o| o.get(key)).filter(|v| !v.is_null())
-                .map(|v| ssh_route_port(Some(v), false, row, || key.to_owned()))
-                .transpose()
-        };
-        let mut forwarded_ports = vec![];
-        if let Some(forwards) = get(p, "options.forwardedPorts") {
-            let seq = forwards.as_sequence().ok_or_else(|| ConfigError::InvalidSshRouteOption {
-                row, field: "forwardedPorts".into(), expected: "a list of forwarding rules",
-            })?;
-            for (index, fp) in seq.iter().enumerate() {
-                let kind = match s(fp, "type").as_deref() {
-                    Some("Local") => PortForwardType::Local,
-                    Some("Remote") => PortForwardType::Remote,
-                    Some("Dynamic") => PortForwardType::Dynamic,
-                    _ => return Err(ConfigError::InvalidSshRouteOption {
-                        row,
-                        field: format!("forwardedPorts[{index}].type"),
-                        expected: "Local, Remote or Dynamic",
-                    }),
-                };
-                let port = |key: &'static str, allow_zero| {
-                    ssh_route_port(fp.get(key), allow_zero, row, || format!("forwardedPorts[{index}].{key}"))
-                };
-                // A *literal* zero listen port requests ephemeral binding;
-                // absence or an invalid value may never request it by accident.
-                // A dynamic rule has no fixed target. Preserve a valid stale
-                // targetPort if present; missing, null and zero are all inert.
-                let dynamic = kind == PortForwardType::Dynamic;
-                let target_port = if dynamic && get(fp, "targetPort").is_none() {
-                    0
-                } else {
-                    port("targetPort", dynamic)?
-                };
-                forwarded_ports.push(ForwardedPort {
-                    kind,
-                    host: s(fp, "host").unwrap_or_else(|| "127.0.0.1".into()),
-                    port: port("port", true)?,
-                    target_address: s(fp, "targetAddress").unwrap_or_default(),
-                    target_port,
-                    description: s(fp, "description").unwrap_or_default(),
-                });
-            }
-        }
-        Ok(SshOptions {
+        let mut options = SshOptions {
             host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
             port: endpoint.tcp_port(self, d.port),
             user: endpoint.get("user").and_then(string_value).unwrap_or(d.user),
@@ -956,17 +935,13 @@ impl Importer {
             ready_timeout: u(p, "options.readyTimeout").map(|x| x as u32),
             agent_forward: b(p, "options.agentForward").unwrap_or(false),
             x11: b(p, "options.x11").unwrap_or(false),
-            jump_host: s(p, "options.jumpHost").filter(|j| !j.is_empty()),
-            proxy_command: s(p, "options.proxyCommand").filter(|j| !j.is_empty()),
-            socks_proxy_host: s(p, "options.socksProxyHost").filter(|h| !h.is_empty()),
-            socks_proxy_port: proxy_port("socksProxyPort")?,
-            http_proxy_host: s(p, "options.httpProxyHost").filter(|h| !h.is_empty()),
-            http_proxy_port: proxy_port("httpProxyPort")?,
-            forwarded_ports,
             term: s(p, "options.term").unwrap_or(d.term),
             cwd: s(p, "options.cwd").filter(|c| !c.is_empty()),
             skip_banner: b(p, "options.skipBanner").unwrap_or(false),
-        })
+            ..Default::default()
+        };
+        endpoint.set_ssh_routes(&mut options)?;
+        Ok(options)
     }
 
     fn serial(&mut self, src: ProfileOptionFields<'_>) -> (SerialOptions, Option<SerialImportReview>) {

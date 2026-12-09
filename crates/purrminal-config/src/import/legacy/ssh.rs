@@ -23,9 +23,8 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer, version: u32,
     } else {
         Vec::new()
     };
-    // The modern importer only inherits SSH endpoint defaults. In a mixed
-    // document, do not quietly lose a legacy connection's required route or
-    // authentication policy during that next stage.
+    // Legacy name-based hops cannot use modern default IDs by assumption.
+    // Preserve the strict endpoint-only policy for old connection tables.
     if has_rows {
         let used: BTreeSet<_> = connections.iter()
             .filter_map(|c| c.get("group").and_then(Value::as_str))
