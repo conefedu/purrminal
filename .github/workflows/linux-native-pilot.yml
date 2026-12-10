@@ -114,16 +114,77 @@ jobs:
             -- --test-threads=1 --show-output --color never > "$log" 2>&1 || status=$?
           python3 tools/linux-workspace-pilot.py "$status" "$meta" "$log"
 
+      - name: Authenticate the exact GPUI base archive for source verification and the preview
+        id: gpui_archive
+        if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
+        run: |
+          umask 077
+          archive="$RUNNER_TEMP/purrminal-gpui-0.2.2.crate"
+          [[ ! -e "$archive" && ! -L "$archive" ]]
+          curl --disable --fail --silent --show-error --proto '=https' --retry 2 \
+            --output "$archive" https://static.crates.io/crates/gpui/gpui-0.2.2.crate
+          printf '%s  %s\n' 979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707 "$archive" | sha256sum --strict --check -
+
+      - name: Install the ordinary locked default binary into a fresh private prefix (dev profile)
+        id: installed
+        if: ${{ !cancelled() && steps.gpui_archive.outcome == 'success' }}
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          python3 -IB tools/check-gpui-source.py --archive "$RUNNER_TEMP/purrminal-gpui-0.2.2.crate"
+          target=x86_64-unknown-linux-gnu
+          prefix="$RUNNER_TEMP/purrminal-installed"
+          mkdir -m 700 "$prefix"
+          meta="$RUNNER_TEMP/installed-cargo-metadata.json"
+          cargo metadata --format-version 1 --locked --offline --filter-platform "$target" > "$meta"
+          # Normal source and default features; a private dev-profile install, not a release artifact.
+          cargo install --path . --locked --offline --debug --root "$prefix" --target "$target" --bin purrminal
+          python3 -IB - "$meta" "$prefix" "$target" <<'PY'
+          import json, sys
+          from pathlib import Path
+          m = json.loads(Path(sys.argv[1]).read_text())
+          root = Path.cwd().resolve()
+          app, = (p for p in m['packages'] if Path(p['manifest_path']) == root / 'Cargo.toml')
+          assert app['name'] == 'purrminal' and m['resolve']['root'] == app['id']
+          node, = (n for n in m['resolve']['nodes'] if n['id'] == app['id'])
+          assert 'default' in node['features'] and set(app['features']['default']) <= set(node['features'])
+          edge, = (e for e in node['deps'] if e['name'] == 'gpui')
+          gpui, = (p for p in m['packages'] if p['id'] == edge['pkg'])
+          assert (gpui['name'], gpui['version'], gpui['source']) == ('gpui', '0.2.2', None)
+          assert Path(gpui['manifest_path']).resolve(strict=True) == root / 'patches/gpui-0.2.2/Cargo.toml'
+          installs = json.loads((Path(sys.argv[2]) / '.crates2.json').read_text())['installs']
+          identity = f"purrminal {app['version']} (path+{root.as_uri()})"
+          assert set(installs) == {identity}
+          i = installs[identity]
+          assert i['bins'] == ['purrminal'] and i['features'] == []
+          assert i['all_features'] is False and i['no_default_features'] is False
+          assert i['profile'] == 'debug' and i['target'] == sys.argv[3]
+          PY
+          binary="$prefix/bin/purrminal"
+          [[ -f "$binary" && -x "$binary" && ! -L "$binary" && "$(realpath "$binary")" == "$binary" ]]
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum "$binary" > "$RUNNER_TEMP/purrminal-installed.sha256"
+          read -r digest _ < "$RUNNER_TEMP/purrminal-installed.sha256"
+          echo "X11_PINYIN_SOURCE stock commit=$GITHUB_SHA sha256=$digest method=cargo-install profile=dev features=default gpui=vendored-focus"
+
+      - name: Require both Fcitx5 Pinyin focus resets in the installed default binary
+        if: ${{ !cancelled() && steps.installed.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          (cd "$RUNNER_TEMP" && sha256sum --strict --check purrminal-installed.sha256)
+          python3 -IB tools/pinyin-pane-receipt.py --self-test
+          python3 -IB tools/check-linux-pinyin-pilot.py
+          bash tools/linux-pinyin-pilot.sh stock
+
       - name: Build the pinned X11 preview with both reviewed GPUI patches
         id: preview
-        # Independent X11 evidence even if a stock workspace/SSH test failed.
-        if: ${{ !cancelled() && steps.locked.outcome == 'success' }}
+        # Independent preview evidence even if an ordinary workspace/SSH/installed test failed.
+        if: ${{ !cancelled() && steps.gpui_archive.outcome == 'success' }}
         run: |
           export PURRMINAL_EXPECTED_COMMIT="$GITHUB_SHA"
           export PURRMINAL_PREVIEW_JOBS=3 PURRMINAL_PREVIEW_TARGET_DIR="$CARGO_TARGET_DIR"
-          files=("$CARGO_HOME"/registry/cache/*/gpui-0.2.2.crate)
-          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
-          export GPUI_CRATE_ARCHIVE="${files[0]}" CARGO_NET_OFFLINE=true
+          export GPUI_CRATE_ARCHIVE="$RUNNER_TEMP/purrminal-gpui-0.2.2.crate" CARGO_NET_OFFLINE=true
           tools/build-linux-focus-preview.sh "$RUNNER_TEMP/purrminal-preview"
           (cd "$RUNNER_TEMP/purrminal-preview" && sha256sum --strict --check SHA256SUMS)
 
@@ -165,52 +226,9 @@ jobs:
           done
           exit "$status"
 
-      - name: Measure stock and focus-patched Fcitx5 Pinyin on two private X11 panes
+      - name: Require both Fcitx5 Pinyin focus resets in the staged two-patch preview
         if: ${{ !cancelled() && steps.preview.outcome == 'success' }}
         timeout-minutes: 15
         run: |
-          umask 077
-          unset DISPLAY XAUTHORITY WAYLAND_DISPLAY SSH_AUTH_SOCK SSH_AGENT_PID
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git diff --exit-code -- Cargo.lock
-          python3 -IB tools/pinyin-pane-receipt.py --self-test
-          target=x86_64-unknown-linux-gnu
-          cargo build --locked --offline --target "$target" -p purrminal --bin purrminal
-          stock="$CARGO_TARGET_DIR/$target/debug/purrminal"
-          patched="$RUNNER_TEMP/purrminal-preview/purrminal"
           (cd "$RUNNER_TEMP/purrminal-preview" && sha256sum --strict --check SHA256SUMS)
-          read -r stock_sha _ < <(sha256sum "$stock")
-          read -r patched_sha _ < <(sha256sum "$patched")
-          [[ "$stock_sha" =~ ^[0-9a-f]{64}$ && "$patched_sha" =~ ^[0-9a-f]{64}$ && "$stock_sha" != "$patched_sha" ]]
-          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          [[ ${#icds[@]} == 1 && -f "${icds[0]}" ]]
-          export VK_ICD_FILENAMES="${icds[0]}"
-
-          # Collect both native results even if the ordinary build leaks its candidate.
-          failed=0
-          for mode in stock patched; do
-            case "$mode" in
-              stock) binary="$stock"; sha="$stock_sha"; strict=0 ;;
-              patched) binary="$patched"; sha="$patched_sha"; strict=1 ;;
-            esac
-            out="$RUNNER_TEMP/purrminal-xim-$mode"
-            log="$RUNNER_TEMP/purrminal-xim-$mode.log"
-            status=0
-            BIN="$binary" PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET="$strict" \
-              timeout -k 5s 150s tools/check-linux-pinyin.sh "$out" > "$log" 2>&1 || status=$?
-            cat "$log"
-            key="X11_PINYIN $mode sha256=$sha phases=16"
-            if [[ $(grep -c '^X11_PINYIN ' "$log") != 1 || $(grep -c "^PTY_BYTES $mode " "$log") != 16 ]]; then
-              echo "::error::$mode: missing or ambiguous native child-byte receipt (exit $status)"
-              failed=1
-            elif [[ $status == 0 && $(grep -Fxc "$key mouse=reset keyboard=reset result=pass" "$log") == 1 ]]; then
-              echo "PASS $mode: both native focus transfers reset Pinyin on $GITHUB_SHA"
-            elif [[ $status == 3 && $(grep -Ec "^$key mouse=(cross-pane-commit keyboard=(reset|cross-pane-commit)|reset keyboard=cross-pane-commit) result=focus-failure$" "$log") == 1 ]]; then
-              echo "::error::$mode: a held Pinyin candidate committed into another PTY"
-              failed=1
-            else
-              echo "::error::$mode: incomplete native evidence (exit $status), not a known-focus receipt"
-              failed=1
-            fi
-          done
-          exit "$failed"
+          bash tools/linux-pinyin-pilot.sh patched
