@@ -25,6 +25,7 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_NET_OFFLINE: 'true'
       PYTHONDONTWRITEBYTECODE: '1'
+      BASELINE_SHA: faee5cada6962fddd8b6d090ee2226c6682398a5
     steps:
       - name: Check out the exact public source without credentials
         id: source
@@ -83,6 +84,7 @@ jobs:
           python tools/verify-windows-preview.py $zip[0].FullName --commit $env:GITHUB_SHA --sha256 $digest --require-receipt staged-cli
           if ($LASTEXITCODE) { throw 'Local ZIP verification failed.' }
           Write-Host "Build, input/output, child geometry, staged release CLI and local ZIP verified; SHA-256 $digest. No upload."
+          "sha256=$digest" >> $env:GITHUB_OUTPUT
 
       - name: Check child-observed geometry independently if packaging stopped early
         # Do not retry a failed resize or let a separate pass clear a failed gate.
@@ -150,6 +152,53 @@ jobs:
           python -B tools/windows-workspace-pilot.py
           if ($LASTEXITCODE) { throw 'Unfiltered Windows workspace did not pass.' }
 
+      # Prior ZIPs are deliberately never uploaded. Build the exact older source on
+      # this same disposable x64 runner only after the entire candidate passes.
+      - name: Prepare the pinned older source and check portable lifecycle fixtures
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -ceq $env:BASELINE_SHA) { throw 'Lifecycle needs two distinct commits.' }
+          $old = Join-Path $env:RUNNER_TEMP 'purrminal-old-source'
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 https://github.com/conefedu/purrminal.git $env:BASELINE_SHA
+          if ($LASTEXITCODE) { throw 'Public prior source was not fetched.' }
+          git worktree add --quiet --detach $old $env:BASELINE_SHA
+          if ($LASTEXITCODE -or (git -C $old rev-parse HEAD) -cne $env:BASELINE_SHA) { throw 'Prior checkout mismatch.' }
+          python -B tools/check-windows-preview-lifecycle.py
+          if ($LASTEXITCODE) { throw 'Offline portable lifecycle fixtures failed.' }
+          cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path (Join-Path $old 'Cargo.toml')
+          if ($LASTEXITCODE) { throw 'Prior locked dependency fetch failed.' }
+
+      - name: Build and independently check the prior staged-CLI ZIP on x64 Windows
+        id: old_zip
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'purrminal-old-source'
+          $out = Join-Path $env:RUNNER_TEMP 'purrminal-old-preview'
+          # Candidate no longer needs these build products. Retain its ZIP, logs
+          # and digest; avoid keeping two large debug/release target trees on disk.
+          cargo clean --target-dir (Join-Path $env:RUNNER_TEMP 'purrminal-preview/target')
+          if ($LASTEXITCODE) { throw 'Could not free the candidate build products.' }
+          & (Join-Path $old 'tools/build-windows-preview.ps1') -ExpectedCommit $env:BASELINE_SHA -OutputDir $out
+          $zip = @(Get-ChildItem -LiteralPath $out -File -Filter '*.zip')
+          $name = "purrminal-preview-$($env:BASELINE_SHA.Substring(0,12))-windows-x64.zip"
+          if ($zip.Count -ne 1 -or $zip[0].Name -cne $name) { throw 'Unexpected prior ZIP set.' }
+          $digest = (Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash
+          python -B tools/verify-windows-preview.py $zip[0].FullName --commit $env:BASELINE_SHA --sha256 $digest --require-receipt staged-cli
+          if ($LASTEXITCODE) { throw 'Prior ZIP verification failed.' }
+          "sha256=$digest" >> $env:GITHUB_OUTPUT
+          Write-Host "Prior public source $env:BASELINE_SHA rebuilt; local verified ZIP SHA-256 $digest."
+
+      - name: Install, replace, roll back and remove both local portable ZIPs
+        env:
+          OLD_DIGEST: ${{ steps.old_zip.outputs.sha256 }}
+          NEW_DIGEST: ${{ steps.preview.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B tools/windows-preview-lifecycle.py --baseline-sha256 $env:OLD_DIGEST --candidate-sha256 $env:NEW_DIGEST
+          if ($LASTEXITCODE) { throw 'Native portable ZIP lifecycle failed.' }
+
       - name: Confirm all independent Windows gates passed on this SHA
         run: |
-          Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace including all five prior Windows regression cases, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI and local ZIP verification. No upload or release."
+          Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace including all five prior Windows regression cases, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI, local ZIP verification and disposable portable install/update/rollback/removal. No system installer, interactive desktop, upload or release."
