@@ -1,0 +1,303 @@
+//! Review-only saved references; no sessions, credential lookup or networking.
+use super::{Config, LocalOptions, Node, Profile, ProfileKind, Record, saved};
+use purrminal_config::{SshAuth, SshOptions};
+use sha2::{Digest, Sha256};
+
+pub(super) const UNSUPPORTED: &str = "A mixed recipe needs plain local shells and direct saved SSH profiles without custom keys, routes, forwards or startup options.";
+pub(super) const CHANGED: &str = "A mixed recipe profile is missing, duplicated, or changed. Nothing was opened.";
+pub(super) const REVIEW: &str = "Review mixed split recipe (no launch)";
+pub(super) const REVIEWED: &str = "Mixed recipe reviewed. No panes opened.";
+
+fn framed(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn profile_ref(id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"purrminal:mixed-ssh-id:v1\0");
+    framed(&mut h, id);
+    format!("{:x}", h.finalize())
+}
+
+pub(super) fn plain_local(o: &LocalOptions) -> bool {
+    // Mixed records never inspect argument or environment values.
+    o.args.is_empty() && o.env.is_empty()
+}
+
+/// Keep the v1 executable witness for plain shells but never clone, serialize
+/// or fingerprint environment, argument, start-directory or display metadata.
+pub(super) fn local_witness(o: &LocalOptions) -> Option<String> {
+    if !plain_local(o) { return None; }
+    let program = if o.command.trim().is_empty() { crate::local_shell::default_shell() } else { o.command.clone() };
+    // This bounded mixed design supports literal path selectors only. A
+    // pasted shell line or URI is never fed to the digest as an executable.
+    if program.len() > 4096 || !std::path::Path::new(&program).is_absolute()
+        || !program.chars().all(|c| c.is_alphanumeric() || "/\\:._-+".contains(c))
+    { return None; }
+    Some(saved::fingerprint(&LocalOptions { command: program, pause_after_exit: o.pause_after_exit, ..Default::default() }))
+}
+
+pub(super) fn verify_local(config: &Config, id: Option<&str>, expected: Option<&str>) -> Result<(), &'static str> {
+    let digest = match id {
+        Some(id) => {
+            let p = config.profile(id).ok_or(CHANGED)?;
+            let ProfileKind::Local(o) = &p.kind else { return Err(CHANGED) };
+            local_witness(o)
+        }
+        None => local_witness(&LocalOptions::default()),
+    }.ok_or(CHANGED)?;
+    if expected != Some(digest.as_str()) { return Err(CHANGED); }
+    Ok(())
+}
+
+/// Only destination selectors and simple terminal options can enter this
+/// digest. Never serialize a whole profile or examine the contents of keys,
+/// proxy commands, startup strings or forwarded port entries.
+fn ssh_witness(o: &SshOptions) -> Option<String> {
+    let SshOptions { host, port, user, auth, private_keys, keepalive_interval, keepalive_count_max,
+        ready_timeout, agent_forward, x11, jump_host, proxy_command, socks_proxy_host,
+        socks_proxy_port, http_proxy_host, http_proxy_port, forwarded_ports, term, cwd, skip_banner } = o;
+    if !private_keys.is_empty() || *agent_forward || *x11 || jump_host.is_some()
+        || proxy_command.is_some() || socks_proxy_host.is_some() || socks_proxy_port.is_some()
+        || http_proxy_host.is_some() || http_proxy_port.is_some() || !forwarded_ports.is_empty()
+        || cwd.is_some()
+    { return None; }
+    fn simple(s: &str, max: usize) -> bool {
+        !s.is_empty() && s.len() <= max
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+    // Refuse URI/user-info syntax or shell text. A direct IPv6 literal is
+    // also allowed. These are config selectors, not credentials or key IDs.
+    if *port == 0 || !(simple(host, 253) || host.parse::<std::net::Ipv6Addr>().is_ok())
+        || !simple(user, 128) || !simple(term, 128)
+    { return None; }
+    let mut h = Sha256::new();
+    h.update(b"purrminal:mixed-direct-ssh:v1\0");
+    framed(&mut h, host);
+    h.update(port.to_le_bytes());
+    framed(&mut h, user);
+    h.update([match auth { None => 0, Some(SshAuth::Agent) => 1, Some(SshAuth::Password) => 2,
+        Some(SshAuth::PublicKey) => 3, Some(SshAuth::KeyboardInteractive) => 4 }]);
+    framed(&mut h, term);
+    h.update(keepalive_interval.to_le_bytes());
+    h.update(keepalive_count_max.to_le_bytes());
+    h.update([u8::from(ready_timeout.is_some())]);
+    if let Some(ms) = ready_timeout { h.update(ms.to_le_bytes()); }
+    h.update([u8::from(*skip_banner)]);
+    Some(format!("{:x}", h.finalize()))
+}
+
+pub(super) fn capture_ssh(config: &Config, captured: &Profile) -> Result<Node, &'static str> {
+    let ProfileKind::Ssh(current) = &captured.kind else { return Err(UNSUPPORTED) };
+    let witness = ssh_witness(current).ok_or(UNSUPPORTED)?;
+    if captured.id.trim().is_empty() || captured.id.len() > 1024 || captured.id.chars().any(char::is_control) {
+        return Err(UNSUPPORTED);
+    }
+    let saved = config.profile(&captured.id).ok_or(CHANGED)?;
+    let ProfileKind::Ssh(opts) = &saved.kind else { return Err(CHANGED) };
+    if ssh_witness(opts).as_ref() != Some(&witness) { return Err(CHANGED); }
+    Ok(Node::SshRef { profile_ref: profile_ref(&captured.id), fingerprint: witness })
+}
+
+pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result<(), &'static str> {
+    use std::collections::BTreeMap;
+    // Gather only requested references. Repeated panes do not trigger extra
+    // scans or hashes of the settings catalog.
+    fn collect<'a>(config: &Config, node: &'a Node, wanted: &mut BTreeMap<&'a str, &'a str>) -> Result<(), &'static str> {
+        match node {
+            Node::Leaf { profile, fingerprint, .. } => verify_local(config, profile.as_deref(), fingerprint.as_deref()),
+            Node::SshRef { profile_ref, fingerprint } => {
+                if wanted.insert(profile_ref, fingerprint).is_some_and(|prior| prior != fingerprint) { return Err(CHANGED); }
+                Ok(())
+            }
+            Node::Split { first, second, .. } => { collect(config, first, wanted)?; collect(config, second, wanted) }
+        }
+    }
+    record.validate().map_err(|_| CHANGED)?;
+    if !declared || !record.is_mixed_recipe() { return Err(CHANGED); }
+    let mut wanted = BTreeMap::new();
+    collect(config, &record.root, &mut wanted)?;
+    for p in &config.profiles {
+        let ProfileKind::Ssh(o) = &p.kind else { continue };
+        if p.id.len() > 1024 { continue; }
+        let key = profile_ref(&p.id);
+        if let Some(witness) = wanted.remove(key.as_str()) {
+            // The typed model's unique lookup also catches a local/SSH ID collision.
+            if config.profile(&p.id).is_none() || ssh_witness(o).as_deref() != Some(witness) { return Err(CHANGED); }
+            if wanted.is_empty() { return Ok(()); }
+        }
+    }
+    Err(CHANGED)
+}
+
+/// A read-only snapshot of the pane tree. Labels contain only pane kind,
+/// split direction/ratio and focus; never user-provided connection details.
+pub(super) fn outline(record: &Record, local: &str) -> String {
+    fn walk(node: &Node, local: &str, at: &mut usize, focus: usize) -> String {
+        match node {
+            Node::Split { vertical, ratio, first, second } => {
+                let left = walk(first, local, at, focus);
+                let right = walk(second, local, at, focus);
+                format!("({left} {}{:.0}% {right})", if *vertical { "↕" } else { "↔" }, ratio * 100.0)
+            }
+            node => {
+                let active = *at == focus;
+                *at += 1;
+                format!("{}{}", if active { "★" } else { "" },
+                    if matches!(node, Node::SshRef { .. }) { "SSH" } else { local })
+            }
+        }
+    }
+    walk(&record.root, local, &mut 0, record.focus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fixture(cwd: &Path) -> (Config, Record) {
+        let mut local = LocalOptions { command: std::env::current_exe().unwrap().to_str().unwrap().into(), ..Default::default() };
+        if local_witness(&local).is_none() {
+            // A developer's test-target path may include a space.
+            local.command = if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/bin/sh" }.into();
+        }
+        let ssh = Profile::new("ssh:saved-review", "Profile display label", ProfileKind::Ssh(SshOptions {
+            host: "fixture.example".into(), user: "fixture-user".into(), auth: Some(SshAuth::Agent), ..Default::default()
+        }));
+        let cfg = Config { profiles: vec![Profile::new("local:review", "Shell", ProfileKind::Local(local.clone())), ssh.clone()], ..Default::default() };
+        let record = Record { name: "Team layout".into(), focus: 1, root: Node::Split {
+            vertical: true, ratio: 0.6,
+            first: Box::new(Node::Leaf { profile: Some("local:review".into()), fingerprint: local_witness(&local), cwd: cwd.to_str().unwrap().into() }),
+            second: Box::new(capture_ssh(&cfg, &ssh).unwrap()),
+        } };
+        (cfg, record)
+    }
+
+    #[test]
+    fn mixed_review_identity_is_not_a_name_or_an_available_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, rec) = fixture(tmp.path());
+        assert_eq!(review(&cfg, true, &rec), Ok(()));
+        assert_eq!(review(&cfg, false, &rec), Err(CHANGED));
+        let mut repeated = rec.clone();
+        let Node::Split { second, .. } = &mut repeated.root else { unreachable!() };
+        *second = Box::new(Node::Split { vertical: false, ratio: 0.5, first: second.clone(), second: second.clone() });
+        assert_eq!(review(&cfg, true, &repeated), Ok(()));
+        assert_eq!(outline(&repeated, "Local"), "(Local ↕60% (★SSH ↔50% SSH))");
+        let Node::Split { second, .. } = &mut repeated.root else { unreachable!() };
+        let Node::Split { second, .. } = second.as_mut() else { unreachable!() };
+        let Node::SshRef { fingerprint, .. } = second.as_mut() else { unreachable!() };
+        *fingerprint = "1".repeat(64);
+        assert_eq!(review(&cfg, true, &repeated), Err(CHANGED));
+        let mut altered = cfg.clone();
+        altered.profiles[1].name = "Harmless display rename".into();
+        altered.profiles[1].favorite = true;
+        assert_eq!(review(&altered, true, &rec), Ok(()));
+        let before = &cfg.profiles[1];
+        // Same ID, different destination, auth kind, or session selector.
+        for change in [
+            (|o: &mut SshOptions| o.host = "other.example".into()) as fn(&mut SshOptions),
+            |o| o.port = 2222,
+            |o| o.user = "other-user".into(),
+            |o| o.auth = Some(SshAuth::Password),
+            |o| o.auth = None,
+            |o| o.term = "other-term".into(),
+            |o| o.ready_timeout = Some(0),
+            |o| o.keepalive_interval += 1,
+        ] {
+            let mut altered = cfg.clone();
+            let ProfileKind::Ssh(o) = &mut altered.profiles[1].kind else { unreachable!() };
+            change(o);
+            assert_eq!(capture_ssh(&altered, before), Err(CHANGED));
+            assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        }
+        let mut altered = cfg.clone();
+        altered.profiles[1].id = "same display not same profile".into();
+        assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        altered.profiles[1].id = before.id.clone();
+        altered.profiles.push(Profile::new(&before.id, "Local alias", ProfileKind::Local(Default::default())));
+        assert_eq!(capture_ssh(&altered, before), Err(CHANGED));
+        assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        altered.profiles.remove(1);
+        assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        altered.profiles.pop();
+        assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+    }
+
+    #[test]
+    fn mixed_refuses_unsupported_routes_and_command_state_instead_of_fingerprinting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, rec) = fixture(tmp.path());
+        for change in [
+            (|o: &mut SshOptions| o.proxy_command = Some(String::new())) as fn(&mut SshOptions),
+            |o| o.private_keys.push(String::new()),
+            |o| o.cwd = Some(String::new()),
+            |o| o.socks_proxy_host = Some(String::new()),
+            |o| o.http_proxy_port = Some(8080),
+            |o| o.jump_host = Some(String::new()),
+            |o| o.agent_forward = true,
+            |o| o.x11 = true,
+            |o| o.host = "ssh://user:password@example".into(),
+            |o| o.term = "quoted; command".into(),
+            |o| o.port = 0,
+        ] {
+            let mut altered = cfg.clone();
+            let ProfileKind::Ssh(o) = &mut altered.profiles[1].kind else { unreachable!() };
+            change(o);
+            assert_eq!(capture_ssh(&altered, &altered.profiles[1]), Err(UNSUPPORTED));
+            assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        }
+        for change in [
+            (|o: &mut LocalOptions| o.command = "/other/program".into()) as fn(&mut LocalOptions),
+            |o| o.command = "/bin/sh -c fixture".into(),
+            |o| o.args.push(String::new()),
+            |o| { o.env.insert("FIXTURE".into(), String::new()); },
+            |o| o.pause_after_exit = true,
+        ] {
+            let mut altered = cfg.clone();
+            let ProfileKind::Local(o) = &mut altered.profiles[0].kind else { unreachable!() };
+            change(o);
+            assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_disk_and_pane_outline_verify_without_a_launch_or_connection() {
+        use super::super::{StageError, stage_local, verify_disk, verify_record};
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.toml");
+        let (cfg, rec) = fixture(tmp.path());
+        cfg.save(&path).unwrap();
+        saved::save_new(&path, &rec).unwrap();
+        assert_eq!(saved::load(&path).unwrap(), [rec.clone()]);
+        assert!(verify_record(&path, &rec).is_ok());
+        assert_eq!(verify_disk(&path, &rec), Ok(()));
+        assert_eq!(outline(&rec, "Local"), "(Local ↕60% ★SSH)");
+        // Refuse at the actual PTY staging entry, even for a valid local first pane.
+        assert!(matches!(stage_local(path.clone(), rec.clone(), &cfg, &AtomicBool::new(false)),
+            Err(StageError::Other(REVIEW))));
+        let sidecar = std::fs::read_dir(tmp.path().join("fixture.toml.named-layouts")).unwrap().flatten()
+            .map(|e| e.path()).find(|p| p.extension().is_some_and(|s| s == "mixed")).unwrap();
+        let text = std::fs::read_to_string(&sidecar).unwrap();
+        for field in ["fixture.example", "fixture-user", "ssh:saved-review", "Profile display label",
+            std::env::current_exe().unwrap().to_str().unwrap(), "auth ="] {
+            assert!(!text.contains(field));
+        }
+        let mut changed_focus = rec.clone();
+        changed_focus.focus = 0;
+        assert!(matches!(verify_record(&path, &changed_focus), Err(StageError::Other(_))));
+        let mut changed = cfg;
+        let ProfileKind::Ssh(o) = &mut changed.profiles[1].kind else { unreachable!() };
+        o.host = "other.example".into();
+        changed.save(&path).unwrap();
+        assert_eq!(verify_disk(&path, &rec), Err(CHANGED));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(verify_disk(&path, &rec), Err(CHANGED));
+        std::fs::remove_file(sidecar).unwrap();
+        assert!(matches!(verify_record(&path, &rec), Err(StageError::Other(_))));
+    }
+}

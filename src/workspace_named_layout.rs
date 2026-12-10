@@ -1,5 +1,7 @@
-//! Explicit local named layouts, separate from startup recovery. A template
-//! stores the pane tree and directories, but not executable options or secrets.
+//! Explicit local named layouts and review-only mixed recipes, separate from startup recovery.
+#[path = "workspace_named_layout/mixed.rs"]
+mod mixed;
+pub(super) const REVIEW_MIXED: &str = mixed::REVIEW;
 use super::*;
 use crate::named_layout::{self as saved, Node, Record};
 use purrminal_config::{LocalOptions, ProfileKind};
@@ -107,17 +109,18 @@ fn verified_profile(config: &Config, id: Option<&str>, witness: Option<&str>) ->
     Ok(profile)
 }
 
-fn leaves(node: &Node, mut visit: impl FnMut(Option<&str>, Option<&str>, &str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+fn local_leaves(node: &Node, mut visit: impl FnMut(Option<&str>, Option<&str>, &str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     fn walk(node: &Node, visit: &mut impl FnMut(Option<&str>, Option<&str>, &str) -> Result<(), &'static str>) -> Result<(), &'static str> {
         match node {
             Node::Leaf { profile, fingerprint, cwd } => visit(profile.as_deref(), fingerprint.as_deref(), cwd),
+            Node::SshRef { .. } => Ok(()),
             Node::Split { first, second, .. } => { walk(first, visit)?; walk(second, visit) }
         }
     }
     walk(node, &mut visit)
 }
 
-fn read_disk_config(path: &Path) -> Result<(Config, bool), &'static str> {
+fn read_disk_config(path: &Path, check_declared: bool) -> Result<(Config, bool), &'static str> {
     use std::io::Read;
     const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
     let mut options = std::fs::OpenOptions::new();
@@ -134,8 +137,12 @@ fn read_disk_config(path: &Path) -> Result<(Config, bool), &'static str> {
             let mut text = String::new();
             file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text).map_err(|_| STORE_UNAVAILABLE)?;
             if text.len() as u64 > MAX_CONFIG_BYTES { return Err(STORE_UNAVAILABLE); }
-            let table: toml::Table = text.parse().map_err(|_| STORE_UNAVAILABLE)?;
-            (Config::from_toml_str(&text).map_err(|_| STORE_UNAVAILABLE)?, table.contains_key("profiles"))
+            // Only local-v1 needs to distinguish an implicit default from an
+            // explicitly declared one. Mixed review requires an actual saved SSH
+            // in the typed config; an implicit first-run config cannot satisfy it.
+            let declared = !check_declared || text.parse::<toml::Table>()
+                .map_err(|_| STORE_UNAVAILABLE)?.contains_key("profiles");
+            (Config::from_toml_str(&text).map_err(|_| STORE_UNAVAILABLE)?, declared)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), false),
         Err(_) => return Err(STORE_UNAVAILABLE),
@@ -144,8 +151,10 @@ fn read_disk_config(path: &Path) -> Result<(Config, bool), &'static str> {
 }
 
 fn verify_disk(path: &Path, record: &Record) -> Result<(), &'static str> {
-    let (config, declared_profiles) = read_disk_config(path)?;
-    leaves(&record.root, |id, witness, _| {
+    let mixed = record.is_mixed_recipe();
+    let (config, declared_profiles) = read_disk_config(path, !mixed)?;
+    if mixed { return mixed::review(&config, declared_profiles, record); }
+    local_leaves(&record.root, |id, witness, _| {
         if id.is_some() && !declared_profiles { return Err(PROFILE_CHANGED); }
         verified_profile(&config, id, witness).map(drop)
     })
@@ -162,11 +171,11 @@ fn normalize_implicit_default(path: &Path, record: &mut Record) -> Result<(), &'
                 *profile = None;
                 Ok(())
             }
-            Node::Leaf { .. } => Ok(()),
+            Node::Leaf { .. } | Node::SshRef { .. } => Ok(()),
             Node::Split { first, second, .. } => { visit(first, config)?; visit(second, config) }
         }
     }
-    let (config, declared_profiles) = read_disk_config(path)?;
+    let (config, declared_profiles) = read_disk_config(path, true)?;
     if !declared_profiles {
         visit(&mut record.root, &config)?;
     }
@@ -232,22 +241,33 @@ impl Workspace {
         }).detach();
     }
 
-    pub(super) fn named_layout_rows(&self) -> Vec<String> {
-        self.named_layout_catalog.visible.iter().map(|record| record.name.clone()).collect()
+    pub(super) fn named_layout_rows(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.named_layout_catalog.visible.iter().map(|r| (r.name.clone(), r.is_mixed_recipe()))
+    }
+
+    pub(super) fn named_tab_contains_ssh(&self) -> bool {
+        self.tabs.active().is_some_and(|tab| tab.panes.leaves().iter().any(|id|
+            self.ix.pane_profiles.get(id).is_some_and(|p| matches!(p.kind, ProfileKind::Ssh(_)))))
     }
 
     pub(super) fn can_save_named_layout(&self) -> bool {
         self.named_layouts_available()
             && !self.named_layout_catalog_unavailable()
             && self.tabs.active().is_some_and(|tab| {
+                let mixed_tab = self.named_tab_contains_ssh();
+                let panes = tab.panes.leaves();
                 tab.name.is_some() && matches!(tab.panes, PaneTree::Split { .. })
-                    && tab.panes.leaves().iter().all(|id| {
-                        self.ix.pane_profiles.get(id).is_some_and(|p| matches!(p.kind, ProfileKind::Local(_)))
-                    })
+                    && panes.iter().any(|id| self.ix.pane_profiles.get(id)
+                        .is_some_and(|p| matches!(p.kind, ProfileKind::Local(_))))
+                    && panes.iter().all(|id| self.ix.pane_profiles.get(id).is_some_and(|p| match &p.kind {
+                        ProfileKind::Local(o) => !mixed_tab || mixed::plain_local(o),
+                        ProfileKind::Ssh(_) => mixed::capture_ssh(&self.config, p).is_ok(),
+                        _ => false,
+                    }))
             })
     }
 
-    fn capture_named_node(&self, tree: &PaneTree, depth: usize, count: &mut usize, cx: &App) -> Result<Node, &'static str> {
+    fn capture_named_node(&self, tree: &PaneTree, mixed_tab: bool, depth: usize, count: &mut usize, cx: &App) -> Result<Node, &'static str> {
         if depth > 8 || *count >= 16 {
             return Err(NEEDS_TAB);
         }
@@ -255,13 +275,20 @@ impl Workspace {
             PaneTree::Leaf(id) => {
                 *count += 1;
                 let profile = self.ix.pane_profiles.get(id).ok_or(NEEDS_TAB)?;
-                if !matches!(profile.kind, ProfileKind::Local(_)) {
-                    return Err(NEEDS_TAB);
+                if mixed_tab && matches!(profile.kind, ProfileKind::Ssh(_)) {
+                    return mixed::capture_ssh(&self.config, profile);
                 }
-                let options = effective_options(profile)?;
-                let witness = saved::fingerprint(&options);
-                let profile = (!profile.is_builtin_local()).then_some(profile.id.as_str());
-                verified_profile(&self.config, profile, Some(&witness))?;
+                let ProfileKind::Local(local) = &profile.kind else { return Err(NEEDS_TAB) };
+                let profile_id = (!profile.is_builtin_local()).then_some(profile.id.as_str());
+                let witness = if mixed_tab {
+                    let fingerprint = mixed::local_witness(local).ok_or(mixed::UNSUPPORTED)?;
+                    mixed::verify_local(&self.config, profile_id, Some(&fingerprint))?;
+                    fingerprint
+                } else {
+                    let fingerprint = saved::fingerprint(&effective_options(profile)?);
+                    verified_profile(&self.config, profile_id, Some(&fingerprint))?;
+                    fingerprint
+                };
                 // Never substitute the profile's configured starting directory
                 // or HOME for the current directory of a missing/exited pane.
                 let view = self.terminals.get(id).ok_or(CWD_MISSING)?.read(cx);
@@ -269,13 +296,13 @@ impl Workspace {
                 if !Path::new(&cwd).is_absolute() {
                     return Err(CWD_MISSING);
                 }
-                Ok(Node::Leaf { profile: profile.map(str::to_owned), fingerprint: Some(witness), cwd })
+                Ok(Node::Leaf { profile: profile_id.map(str::to_owned), fingerprint: Some(witness), cwd })
             }
             PaneTree::Split { axis, ratio, first, second, .. } => Ok(Node::Split {
                 vertical: *axis == Axis::Vertical,
                 ratio: *ratio,
-                first: Box::new(self.capture_named_node(first, depth + 1, count, cx)?),
-                second: Box::new(self.capture_named_node(second, depth + 1, count, cx)?),
+                first: Box::new(self.capture_named_node(first, mixed_tab, depth + 1, count, cx)?),
+                second: Box::new(self.capture_named_node(second, mixed_tab, depth + 1, count, cx)?),
             }),
         }
     }
@@ -298,7 +325,7 @@ impl Workspace {
             let tab = self.tabs.active().filter(|tab| {
                 tab.name.as_deref() == Some(name) && matches!(tab.panes, PaneTree::Split { .. })
             }).ok_or(NEEDS_TAB)?;
-            let root = self.capture_named_node(&tab.panes, 0, &mut 0, cx)?;
+            let root = self.capture_named_node(&tab.panes, self.named_tab_contains_ssh(), 0, &mut 0, cx)?;
             let focus = tab.panes.leaves().iter().position(|id| *id == tab.focused).ok_or(NEEDS_TAB)?;
             let record = Record { name: name.to_owned(), root, focus };
             record.validate().map_err(|_| "Give the split layout a valid name and keep it within 16 panes and 8 levels.")?;
@@ -308,7 +335,11 @@ impl Workspace {
             Ok(record) => record,
             Err(error) => { self.named_warning(error, cx); return; }
         };
+        let mixed_recipe = record.is_mixed_recipe();
         let loaded_config_text = match &self.config_file {
+            // A mixed recipe must have a declared, unique SSH profile. It
+            // cannot need implicit-default normalization or a config copy.
+            ConfigFile::Writable { .. } if mixed_recipe => None,
             ConfigFile::Writable { snapshot, .. } => snapshot.borrow().as_ref().map(|s| s.as_str().to_owned()),
             _ => return,
         };
@@ -317,11 +348,11 @@ impl Workspace {
             let loaded_implicit_default = loaded_config_text.as_deref().is_none_or(|text| {
                 text.parse::<toml::Table>().is_ok_and(|table| !table.contains_key("profiles"))
             });
-            if loaded_implicit_default {
+            if !mixed_recipe && loaded_implicit_default {
                 normalize_implicit_default(&path, &mut record)?;
             }
             verify_disk(&path, &record)?;
-            leaves(&record.root, |_, _, cwd| {
+            local_leaves(&record.root, |_, _, cwd| {
                 Path::new(cwd).is_dir().then_some(()).ok_or(CWD_MISSING)
             })?;
             saved::save_new(&path, &record).map_err(saved::Error::save_message)
@@ -331,7 +362,7 @@ impl Workspace {
             let _ = this.update_in(cx, |ws, _window, cx| {
                 ws.named_layout_busy = false;
                 match result {
-                    Ok(()) => ws.toast(ws.tr("Split layout saved").to_string(), None, ToastTone::Accent, cx),
+                    Ok(()) => ws.toast(ws.tr(if mixed_recipe { "Mixed split recipe saved for review only" } else { "Split layout saved" }).to_string(), None, ToastTone::Accent, cx),
                     Err(error) => ws.named_warning(error, cx),
                 }
             });
@@ -356,6 +387,10 @@ impl Workspace {
                 self.named_warning(LAYOUT_CHANGED, cx);
                 return;
             };
+            if record.is_mixed_recipe() {
+                self.review_mixed_layout(path, record, window, cx);
+                return;
+            }
             let Some(tab) = self.tabs.active() else { return; };
             let source = (tab.id, tab.focused, self.config_generation);
             let config = self.config.clone();
@@ -404,6 +439,39 @@ impl Workspace {
     }
 
     #[cfg(target_os = "linux")]
+    fn review_mixed_layout(&mut self, path: PathBuf, record: Record, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = mixed::review(&self.config, true, &record) { self.named_warning(e, cx); return; }
+        let Some(source) = self.tabs.active().map(|t| (t.id, t.focused)) else { return; };
+        let generation = self.config_generation;
+        let invalidations = self.named_layout_catalog.invalidations;
+        self.named_layout_busy = true;
+        let check = cx.background_executor().spawn(async move {
+            verify_record(&path, &record)?;
+            verify_disk(&path, &record)?;
+            local_leaves(&record.root, |_, _, cwd| Path::new(cwd).is_dir().then_some(()).ok_or(CWD_MISSING))?;
+            Ok::<_, StageError>(record)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = check.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.named_layout_busy = false;
+                if let Err(StageError::Catalog(e)) = &result { ws.apply_named_layout_read(Err(*e), cx); }
+                if !window.is_window_active() || ws.config_generation != generation
+                    || ws.tabs.active().map(|t| (t.id, t.focused)) != Some(source) { return; }
+                match result {
+                    Ok(r) if ws.named_layout_catalog.invalidations == invalidations => {
+                        let outline = mixed::outline(&r, ws.tr("Local"));
+                        // A nested pane outline needs more reading time than an ordinary status.
+                        ws.toast_for(ws.tr(mixed::REVIEWED).to_owned(), Some(outline), ToastTone::Accent, 10_000, cx)
+                    }
+                    Err(StageError::Other(reason)) => ws.named_warning(reason, cx),
+                    _ => ws.named_warning(STORE_UNAVAILABLE, cx),
+                }
+            });
+        }).detach();
+    }
+
+    #[cfg(target_os = "linux")]
     fn named_launch_still_current(&self, (tab, pane, generation): (u64, u64, u64), window: &Window) -> bool {
         window.is_window_active()
             && self.config_generation == generation
@@ -445,6 +513,7 @@ impl Workspace {
 #[cfg(target_os = "linux")]
 fn materialize(node: &Node, ids: &mut impl Iterator<Item = u64>) -> Option<(PaneTree, u64)> {
     match node {
+        Node::SshRef { .. } => None,
         Node::Leaf { .. } => ids.next().map(|id| (PaneTree::Leaf(id), id)),
         Node::Split { vertical, ratio, first, second } => {
             let (first, left) = materialize(first, ids)?;
@@ -467,15 +536,17 @@ impl From<&'static str> for StageError {
 }
 
 #[cfg(target_os = "linux")]
+fn verify_record(path: &Path, record: &Record) -> Result<(), StageError> {
+    let stored = saved::load(path).map_err(StageError::Catalog)?;
+    if stored.iter().any(|candidate| candidate == record) { Ok(()) } else { Err(LAYOUT_CHANGED.into()) }
+}
+
+#[cfg(target_os = "linux")]
 fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &AtomicBool)
     -> Result<(Record, Vec<(Profile, crate::session::Session)>), StageError>
 {
     use crate::session::{GridSize, LaunchSpec, Session, StrictCwd};
-    fn verify_record(path: &Path, record: &Record) -> Result<(), StageError> {
-        let stored = saved::load(path).map_err(StageError::Catalog)?;
-        if stored.iter().any(|candidate| candidate == record) { Ok(()) } else { Err(LAYOUT_CHANGED.into()) }
-    }
-
+    if record.is_mixed_recipe() { return Err(mixed::REVIEW.into()); }
     record.validate().map_err(|_| LAYOUT_CHANGED)?;
     if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED.into()); }
     verify_record(&path, &record)?;
@@ -483,7 +554,7 @@ fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &Atomi
     let mut planned = Vec::new();
     // Validate every option and acquire every CWD descriptor before any
     // launch. Neither a missing profile nor an invalid CWD can open a pane.
-    leaves(&record.root, |id, witness, cwd| {
+    local_leaves(&record.root, |id, witness, cwd| {
         let profile = verified_profile(config, id, witness)?;
         let options = effective_options(&profile)?;
         if !Path::new(&options.command).is_file() {
@@ -618,7 +689,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(verify_disk(&path, &record), Err(PROFILE_CHANGED));
         normalize_implicit_default(&path, &mut record).unwrap();
-        leaves(&record.root, |id, _, _| { assert!(id.is_none()); Ok(()) }).unwrap();
+        local_leaves(&record.root, |id, _, _| { assert!(id.is_none()); Ok(()) }).unwrap();
         assert_eq!(verify_disk(&path, &record), Ok(()));
         assert!(!path.exists());
     }

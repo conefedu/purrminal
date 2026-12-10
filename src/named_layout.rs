@@ -1,4 +1,4 @@
-//! Explicit, local-only named layouts. The independent sidecar never stores
+//! Explicit named layouts and review-only mixed recipes. The sidecar never stores
 //! a command, arguments, environment, terminal contents or an imported token.
 use std::{
     fs::{self, File, OpenOptions},
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const VERSION: u32 = 1;
+const MIXED_VERSION: u32 = 2;
 const MAX_RECORDS: usize = 32;
 const MAX_CATALOG_ENTRIES: usize = 4 * MAX_RECORDS;
 const MAX_PANES: usize = 16;
@@ -28,6 +29,9 @@ pub(crate) struct Record {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Node {
     Leaf { profile: Option<String>, fingerprint: Option<String>, cwd: String },
+    // A direct saved SSH reference only. Both fields are domain-separated
+    // digests, not a destination, credential, live session or authorization.
+    SshRef { profile_ref: String, fingerprint: String },
     Split { vertical: bool, ratio: f32, first: Box<Node>, second: Box<Node> },
 }
 
@@ -101,10 +105,22 @@ fn hex_digest(value: &str) -> bool {
 }
 
 impl Record {
+    pub(crate) fn is_mixed_recipe(&self) -> bool {
+        fn ssh(n: &Node) -> bool {
+            match n {
+                Node::SshRef { .. } => true,
+                Node::Leaf { .. } => false,
+                Node::Split { first, second, .. } => ssh(first) || ssh(second),
+            }
+        }
+        ssh(&self.root)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         name_key(&self.name)?;
         let mut leaves = 0;
-        fn visit(node: &Node, depth: usize, leaves: &mut usize) -> Result<(), Error> {
+        let mut locals = 0;
+        fn visit(node: &Node, depth: usize, leaves: &mut usize, locals: &mut usize) -> Result<(), Error> {
             if depth > MAX_DEPTH { return Err(Error::Invalid); }
             match node {
                 Node::Leaf { profile, fingerprint, cwd } => {
@@ -117,19 +133,25 @@ impl Record {
                             && !id.contains('\0') && hex_digest(hash) => {}
                         _ => return Err(Error::Invalid),
                     }
+                    *locals += 1;
+                    *leaves += 1;
+                    if *leaves > MAX_PANES { return Err(Error::Invalid); }
+                }
+                Node::SshRef { profile_ref, fingerprint } => {
+                    if !hex_digest(profile_ref) || !hex_digest(fingerprint) { return Err(Error::Invalid); }
                     *leaves += 1;
                     if *leaves > MAX_PANES { return Err(Error::Invalid); }
                 }
                 Node::Split { ratio, first, second, .. } => {
                     if !(0.05..=0.95).contains(ratio) { return Err(Error::Invalid); }
-                    visit(first, depth + 1, leaves)?;
-                    visit(second, depth + 1, leaves)?;
+                    visit(first, depth + 1, leaves, locals)?;
+                    visit(second, depth + 1, leaves, locals)?;
                 }
             }
             Ok(())
         }
-        visit(&self.root, 0, &mut leaves)?;
-        if leaves < 2 || self.focus >= leaves { return Err(Error::Invalid); }
+        visit(&self.root, 0, &mut leaves, &mut locals)?;
+        if locals == 0 || leaves < 2 || self.focus >= leaves { return Err(Error::Invalid); }
         Ok(())
     }
 }
@@ -148,6 +170,7 @@ struct DiskRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum DiskNode {
+    Ssh { profile_ref: String, fingerprint: String },
     Leaf { profile: Option<String>, fingerprint: Option<String>, cwd: String },
     Split { vertical: bool, ratio: f32 },
 }
@@ -159,6 +182,9 @@ fn encode(record: &Record) -> Result<String, Error> {
             Node::Leaf { profile, fingerprint, cwd } => nodes.push(DiskNode::Leaf {
                 profile: profile.clone(), fingerprint: fingerprint.clone(), cwd: cwd.clone(),
             }),
+            Node::SshRef { profile_ref, fingerprint } => nodes.push(DiskNode::Ssh {
+                profile_ref: profile_ref.clone(), fingerprint: fingerprint.clone(),
+            }),
             Node::Split { vertical, ratio, first, second } => {
                 nodes.push(DiskNode::Split { vertical: *vertical, ratio: *ratio });
                 flatten(first, nodes);
@@ -168,23 +194,25 @@ fn encode(record: &Record) -> Result<String, Error> {
     }
     let mut nodes = Vec::new();
     flatten(&record.root, &mut nodes);
-    let disk = DiskRecord { version: VERSION, name: record.name.clone(), focus: record.focus, nodes };
+    let version = if record.is_mixed_recipe() { MIXED_VERSION } else { VERSION };
+    let disk = DiskRecord { version, name: record.name.clone(), focus: record.focus, nodes };
     let text = toml::to_string(&disk).map_err(|_| Error::Invalid)?;
     if text.len() as u64 > MAX_BYTES { return Err(Error::RecordTooLarge); }
     Ok(text)
 }
 
-fn decode(text: &str) -> Result<Record, Error> {
+fn decode_version(text: &str, expected_version: u32) -> Result<Record, Error> {
     #[derive(Deserialize)]
     struct Header { version: u32 }
     let header: Header = toml::from_str(text).map_err(|_| Error::Invalid)?;
-    if header.version != VERSION { return Err(Error::UnsupportedVersion); }
+    if header.version != expected_version { return Err(Error::UnsupportedVersion); }
     let disk: DiskRecord = toml::from_str(text).map_err(|_| Error::Invalid)?;
     if disk.nodes.len() > 2 * MAX_PANES - 1 { return Err(Error::Invalid); }
     fn node(nodes: &mut impl Iterator<Item = DiskNode>, depth: usize) -> Result<Node, Error> {
         if depth > MAX_DEPTH { return Err(Error::Invalid); }
         Ok(match nodes.next().ok_or(Error::Invalid)? {
             DiskNode::Leaf { profile, fingerprint, cwd } => Node::Leaf { profile, fingerprint, cwd },
+            DiskNode::Ssh { profile_ref, fingerprint } => Node::SshRef { profile_ref, fingerprint },
             DiskNode::Split { vertical, ratio } => Node::Split {
                 vertical, ratio, first: Box::new(node(nodes, depth + 1)?),
                 second: Box::new(node(nodes, depth + 1)?),
@@ -193,7 +221,7 @@ fn decode(text: &str) -> Result<Record, Error> {
     }
     let mut nodes = disk.nodes.into_iter();
     let record = Record { name: disk.name, focus: disk.focus, root: node(&mut nodes, 0)? };
-    if nodes.next().is_some() { return Err(Error::Invalid); }
+    if nodes.next().is_some() || record.is_mixed_recipe() != (expected_version == MIXED_VERSION) { return Err(Error::Invalid); }
     record.validate()?;
     Ok(record)
 }
@@ -247,19 +275,30 @@ fn read_catalog(dir: &Path) -> Result<(Vec<Record>, usize), Error> {
         // Bound reads even if stale staging or unrelated files accumulate.
         if entries > MAX_CATALOG_ENTRIES { return Err(Error::CatalogFull); }
         let path = entry.path();
-        if path.extension() != Some(std::ffi::OsStr::new("toml")) { continue; }
+        // Older local-only readers skip .mixed rather than rejecting their entire v1 catalog.
+        let version = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("toml") => VERSION, Some("mixed") => MIXED_VERSION, _ => continue,
+        };
         if records.len() >= MAX_RECORDS { return Err(Error::CatalogFull); }
         let file = open_regular(&path, false)?;
         let mut buf = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut buf).map_err(|_| Error::Io)?;
         if buf.len() as u64 > MAX_BYTES { return Err(Error::RecordTooLarge); }
-        let record = decode(std::str::from_utf8(&buf).map_err(|_| Error::Invalid)?)?;
+        let record = decode_version(std::str::from_utf8(&buf).map_err(|_| Error::Invalid)?, version)?;
         let key = name_key(&record.name)?;
-        if path.file_name() != Some(std::ffi::OsStr::new(&filename(&key))) { return Err(Error::Invalid); }
+        if path.file_name() != record_filename(&key, record.is_mixed_recipe()).file_name() { return Err(Error::Invalid); }
         records.push((key, record));
     }
     records.sort_by(|a, b| a.0.cmp(&b.0));
+    // A downgraded writer might have created a same-name .toml beside a
+    // .mixed file. Never choose one on the basis of directory iteration order.
+    if records.windows(2).any(|pair| pair[0].0 == pair[1].0) { return Err(Error::Invalid); }
     Ok((records.into_iter().map(|(_, r)| r).collect(), entries))
+}
+
+fn record_filename(key: &str, mixed: bool) -> PathBuf {
+    let file = PathBuf::from(filename(key));
+    if mixed { file.with_extension("mixed") } else { file }
 }
 
 struct CatalogLock(File);
@@ -311,7 +350,7 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
     let mut staged = tempfile::Builder::new().prefix(".stage-").tempfile_in(&dir).map_err(|_| Error::Io)?;
     staged.write_all(text.as_bytes()).map_err(|_| Error::Io)?;
     staged.as_file().sync_all().map_err(|_| Error::Io)?;
-    staged.persist_noclobber(dir.join(filename(&key))).map_err(|e| {
+    staged.persist_noclobber(dir.join(record_filename(&key, record.is_mixed_recipe()))).map_err(|e| {
         if e.error.kind() == io::ErrorKind::AlreadyExists { Error::Exists } else { Error::Io }
     })?;
     Ok(())
@@ -376,6 +415,37 @@ mod tests {
     }
 
     #[test]
+    fn mixed_recipes_are_review_records_not_v1_local_launch_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let old = record("Local", tmp.path());
+        let mut mix = record("Mix", tmp.path());
+        let Node::Split { second, .. } = &mut mix.root else { unreachable!() };
+        **second = Node::SshRef { profile_ref: "a".repeat(64), fingerprint: "b".repeat(64) };
+        assert!(mix.is_mixed_recipe());
+        assert!(!old.is_mixed_recipe());
+        save_new(&config, &old).unwrap();
+        save_new(&config, &mix).unwrap();
+        assert_eq!(load(&config).unwrap(), [old.clone(), mix.clone()]);
+        let local_text = encode(&old).unwrap();
+        let mixed_text = encode(&mix).unwrap();
+        assert!(local_text.contains("version = 1"));
+        assert!(mixed_text.contains("version = 2"));
+        assert_eq!(decode_version(&mixed_text, VERSION), Err(Error::UnsupportedVersion));
+        assert_eq!(decode_version(&mixed_text.replace("version = 2", "version = 1"), VERSION), Err(Error::Invalid));
+        assert_eq!(decode_version(&local_text.replace("version = 1", "version = 2"), MIXED_VERSION), Err(Error::Invalid));
+        assert_eq!(decode_version(&mixed_text.replace(&"a".repeat(64), "not-a-digest"), MIXED_VERSION), Err(Error::Invalid));
+        assert!(sidecar(&config).unwrap().join(record_filename("mix", true)).is_file());
+        assert!(!sidecar(&config).unwrap().join(filename("mix")).exists());
+        let same_name = Record { name: mix.name.clone(), ..old };
+        assert_eq!(save_new(&config, &same_name), Err(Error::Exists));
+        // A downgraded binary only recognizes v1 TOML entries. If it later
+        // writes a colliding v1 name, a new reader must not silently prefer either.
+        std::fs::write(sidecar(&config).unwrap().join(filename("mix")), encode(&same_name).unwrap()).unwrap();
+        assert_eq!(load(&config), Err(Error::Invalid));
+    }
+
+    #[test]
     fn nested_layout_preserves_each_occurrence_of_the_same_profile() {
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("config.toml");
@@ -427,7 +497,7 @@ mod tests {
         };
         let text = encode(&r).unwrap();
         assert!(!text.contains("PRIVATE_"));
-        assert_eq!(decode(&text).unwrap(), r);
+        assert_eq!(decode_version(&text, VERSION).unwrap(), r);
         for change in [
             |o: &mut LocalOptions| o.command.push('x'),
             |o: &mut LocalOptions| o.args.push(String::new()),

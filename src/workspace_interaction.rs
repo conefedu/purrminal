@@ -377,10 +377,10 @@ impl Workspace {
         }).collect()
     }
 
-    fn open_layout_item(locale: Locale, name: String) -> PaletteItem {
+    fn open_layout_item(locale: Locale, name: String, mixed: bool) -> PaletteItem {
         PaletteItem::new(Source::Action, name.clone(), PaletteCommand::OpenNamedLayout(name))
-            .detail(locale.text("Open saved split layout"))
-            .keywords("open-named-layout Open split layout 打开分屏布局")
+            .detail(locale.text(if mixed { workspace_named_layout::REVIEW_MIXED } else { "Open saved split layout" }))
+            .keywords(if mixed { "review mixed local ssh recipe 预览 混合 分屏" } else { "open-named-layout Open split layout 打开分屏布局" })
             .shortcut(Some("Ctrl+F2".to_owned()))
     }
 
@@ -395,16 +395,19 @@ impl Workspace {
                 && tab.name.as_deref().unwrap_or_default() == name.as_str())
         {
             let enabled = !name.trim().is_empty() && self.can_save_named_layout();
+            let mixed = self.named_tab_contains_ssh();
             let detail = if name.trim().is_empty() { "Rename this tab first" }
+                else if !enabled && mixed { "Requires plain local shells and direct saved SSH profiles" }
                 else if !enabled { "Two or more local panes are required" }
+                else if mixed { "Save pane references only; cannot reopen sessions" }
                 else { "Save under this tab’s name" };
-            rows.push(PaletteItem::new(Source::Action, locale.text("Save named split layout"),
+            rows.push(PaletteItem::new(Source::Action, locale.text(if mixed { "Save mixed split recipe" } else { "Save named split layout" }),
                 PaletteCommand::SaveNamedLayout { tab_id: *tab_id, name: name.clone() })
                 .detail(locale.text(detail))
                 .keywords("save-named-layout Save named split layout 保存命名分屏布局")
                 .shortcut(enabled.then(|| "Ctrl+F2".to_owned())).enabled(enabled));
         }
-        rows.extend(self.named_layout_rows().into_iter().map(|name| Self::open_layout_item(locale, name)));
+        rows.extend(self.named_layout_rows().map(|(name, mixed)| Self::open_layout_item(locale, name, mixed)));
         rows
     }
 
@@ -886,7 +889,7 @@ impl Workspace {
             list = list.child(
                 dc::list_row_rich(row_id, item.source.sigil().to_string(), title, detail, trailing, is_sel)
                     .when(matches!(item.command, PaletteCommand::OpenNamedLayout(_)), |row|
-                        row.tooltip(dc::tooltip_detail(locale.text("Open saved split layout").to_owned(),
+                        row.tooltip(dc::tooltip_detail(item.detail.clone(),
                             Some("Ctrl+F2"), item.title.clone())))
                     .active(|d| d.bg(rgb(crate::design::tk().c.pressed)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, _| {
@@ -1587,5 +1590,25 @@ impl Workspace {
         let name = profile.name.clone();
         self.new_tab(profile, window, cx);
         self.toast(format!("{} · {name}", self.tr("Reopened")), None, ToastTone::Accent, cx);
+    }
+}
+
+#[cfg(test)]
+mod named_layout_row_tests {
+    use super::{Locale, Workspace};
+
+    #[test]
+    fn named_layout_row_distinguishes_review_from_launch_in_both_locales() {
+        for (locale, review, open) in [
+            (Locale::English, "Review mixed split recipe (no launch)", "Open saved split layout"),
+            (Locale::SimplifiedChinese, "预览混合分屏模板（不启动会话）", "打开已保存的分屏布局"),
+        ] {
+            let mixed = Workspace::open_layout_item(locale, "Ops".into(), true);
+            let local = Workspace::open_layout_item(locale, "Ops".into(), false);
+            assert_eq!(mixed.title, "Ops");
+            assert_eq!(mixed.detail, review);
+            assert_eq!(local.detail, open);
+            assert!(mixed.enabled && local.enabled);
+        }
     }
 }

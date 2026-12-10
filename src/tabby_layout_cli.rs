@@ -135,17 +135,19 @@ mod linux {
         format!("{:x}", hash.finalize())
     }
 
-    fn describe(node: &Node, level: usize, text: &mut String) {
+    fn describe(node: &Node, level: usize, text: &mut String) -> Result<(), &'static str> {
         let indent = "  ".repeat(level);
         match node {
             Node::Leaf { cwd, .. } => { let _ = writeln!(text, "{indent}Local shell in {cwd:?}"); }
+            Node::SshRef { .. } => return Err("This import supports only local split layouts."),
             Node::Split { vertical, ratio, first, second } => {
                 let axis = if *vertical { "Stacked" } else { "Side by side" };
                 let _ = writeln!(text, "{indent}{axis} ({:.1}%)", ratio * 100.0);
-                describe(first, level + 1, text);
-                describe(second, level + 1, text);
+                describe(first, level + 1, text)?;
+                describe(second, level + 1, text)?;
             }
         }
+        Ok(())
     }
 
     fn store_error(error: saved::Error) -> &'static str {
@@ -202,7 +204,7 @@ mod linux {
                 "Read-only plan for {:?} (source profile row {}).\nDestination configuration: {:?}\nEvery pane will use Purrminal's built-in shell: {:?}\nNo Tabby commands, connection options, titles or session state will be copied.\nFirst pane will be focused.\n",
                 record.name, request.row, destination, shell,
             );
-            describe(&record.root, 0, &mut summary);
+            describe(&record.root, 0, &mut summary)?;
             let _ = writeln!(summary, "Plan SHA-256: {token}\nNothing was saved. Re-run with --save {token} to save this plan.");
             std::io::stdout().lock().write_all(summary.as_bytes())
                 .map_err(|_| "Could not print the read-only plan.")?;
@@ -230,6 +232,15 @@ mod linux {
             let token = "a".repeat(64);
             assert_eq!(parse_strings(&[basic[0], basic[1], basic[2], basic[3], "--save", &token]).unwrap().expected, Some(token.clone()));
             assert!(parse_strings(&[basic[0], basic[1], basic[2], basic[3], "--save", &token, "--force"]).is_err());
+        }
+
+        #[test]
+        fn local_import_preview_cannot_describe_saved_ssh_as_a_local_pane() {
+            let mut summary = String::new();
+            assert!(describe(&Node::SshRef {
+                profile_ref: "a".repeat(64), fingerprint: "b".repeat(64),
+            }, 0, &mut summary).is_err());
+            assert!(summary.is_empty());
         }
 
         #[test]
