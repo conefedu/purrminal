@@ -80,6 +80,8 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [第十九轮 Windows x64 原生回归](https://github.com/conefedu/purrminal/actions/runs/48417408282)在 `473cdf7` 首次通过完整工作区：46 个 Cargo 目标全部核对，730 项实际通过、0 失败、21 项忽略，另有 33 项仅限 Unix 的测试提前返回。上一轮的 5 个失败用例均在原测试套件通过。ConPTY、暂存 EXE 命令行、合成 SSH-agent 管道和本地 ZIP 校验也通过；[验收记录](windows-preview.md#r19-windows-workspace-qualification)列有包摘要。未上传产物，尚未验证真实桌面输入法、安装升级回滚或正式签名。
 
+[第二十轮 Windows x64 原生验收](https://github.com/conefedu/purrminal/actions/runs/48437034960)在 `df3c92e` 实测 739 项通过、0 失败、22 项忽略，另有 33 项仅限 Unix 的测试未实际运行。同一台运行器从固定提交构建两个便携 ZIP，在临时目录完成安装旧版、替换新版、回滚和移除；每次都运行已安装的 EXE，回滚恢复了原版字节，配置、会话、命名布局和相邻文件保持不变。[Windows 验收记录](windows-preview.md#r20-windows-portable-zip-lifecycle)列有包和 EXE 摘要。没有上传产物；这不是系统安装器、自动更新、正式签名或桌面输入法验收。
+
 ### macOS Apple Silicon：原生构建、PTY 和本地预览包已通过
 
 [首次原生运行](https://github.com/conefedu/purrminal/actions/runs/48233914431)在 [33282e4](https://github.com/conefedu/purrminal/commit/33282e443e756066588735dbdbcdd41ce6ce87f0) 构建了只链接系统库的 ARM64 release 可执行文件，三个子进程 PTY 测试通过。工作区命令随后在应用测试目标遇到快捷键回归（398 通过、1 失败、10 忽略），未进入本地签名、解包 CLI 或 ZIP 阶段。[macOS 预览说明](macos-preview.md#首次原生结果)列出具体用例。Intel、原生窗口、IME 和正式签名／公证仍未验收。

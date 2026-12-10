@@ -119,6 +119,19 @@ These locations identify failing checks, not a diagnosis. The passing package te
 
 The separate MSVC release build, ConPTY input/output and child-observed resize, staged EXE CLI, synthetic SSH-agent pipe and local ZIP verification also passed. The runner reported ZIP SHA-256 `62a31404732b3d04b45c8b73e15fb73c303b1bfc66ac6bb07f17771a0b9697fb`; no artifacts were uploaded. This run did not cover desktop input or IME, signing, or installing, upgrading and rolling back a distribution.
 
+### R20 Windows portable ZIP lifecycle
+
+[Native Windows x64 run 48437034960](https://github.com/conefedu/purrminal/actions/runs/48437034960) passed on [df3c92e](https://github.com/conefedu/purrminal/commit/df3c92ee18ab7f3a5306f80e677d7c5c75a3e8f8) on the first and only attempt. The unfiltered locked workspace accounted for all 46 Cargo targets: **739 exercised passes, zero failures, 22 ignored**. Another 33 Unix-only fixture cases returned early and are excluded. The separate ConPTY I/O and child-observed resize, staged release CLI, synthetic SSH-agent pipe and ZIP checks passed.
+
+The same runner rebuilt [faee5ca](https://github.com/conefedu/purrminal/commit/faee5cada6962fddd8b6d090ee2226c6682398a5) and the candidate. It verified both ZIPs, installed the older one under a disposable directory, replaced it with the candidate, restored the saved older files, then removed the installation. At all three installed stages it verified the installed file set and bytes, ran the installed EXE's `--help` and checked the duplicate-profile diagnostic against private configuration. The restored EXE matched the original byte for byte. Configuration, saved session, named layouts and a neighboring file were unchanged after removal.
+
+| Rebuilt source | Local ZIP SHA-256 | Installed EXE SHA-256 |
+|---|---|---|
+| Older `faee5ca` | `ce0bb07517c0dda9166c03cca4b29f06a8d9ca1bd07c4b9e5aa2fbd5351c1631` | `0908cf449131e1249632648614df1defc0d325c248cb7bef57557640c8c43442` |
+| Candidate `df3c92e` | `79e66dda2a5a19697c824a4d76939f974d7783869b5c2ff9bd981bbcbb1c977a` | `07489e5ee54c6f878936517bdc2a140602eb7a6947e7fcc6f994f1a16f9274a9` |
+
+No artifact was uploaded. This is a **portable ZIP** lifecycle check, not a Windows system installer, an automatic updater, a signed release, or a test of a visible window or IME.
+
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
