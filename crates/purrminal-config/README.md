@@ -14,22 +14,30 @@ in a copy if necessary. The separate cursor-blink setting is unchanged.
 未设置或设为 `true` 时仍尊重系统的减少动态效果偏好。如果配置值无法读取，
 导入器会提示并采用减少动态效果；需要时可在 YAML 副本中明确填写布尔值。
 
-## Local shell tab titles / 本地终端标签标题
+## Local, serial and Telnet tab titles / 本地、串口和 Telnet 标签标题
 
-Saved local profiles keep Tabby's `disableDynamicTitle` preference. The profile's
-own flag wins, then the matching group **ID**'s local defaults, then the global
-`profileDefaults.local`. A fixed title keeps the profile name instead of a
-title sent by the shell. An explicit `false` or `null` allows shell titles
-even if a default fixes them. With no flag, titles remain dynamic. Parent groups,
-group display names and the generated fallback shell do not supply this preference.
-If the effective flag is malformed or hidden by a YAML merge, the importer warns
-and keeps the profile title; use an explicit boolean in a copy to choose otherwise.
-See Tabby's [profile defaults](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L369-L376)
-and [terminal tab creation](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L165-L173).
+For saved local, serial and Telnet profiles, `disableDynamicTitle: true` keeps the
+profile name on the tab instead of letting the session rename it. An explicit
+`false` or `null` allows title updates even when a default fixes the title.
+The importer reads the first setting it finds: the profile itself, the matching
+group **ID**'s defaults for that provider, then `profileDefaults` for that
+provider. Without a setting, titles remain dynamic. Parent groups, group display
+names and defaults for another provider do not apply. The generated fallback
+shell is unaffected. If the effective flag is malformed or hidden by a YAML
+merge, the importer warns and keeps the profile title; set a boolean explicitly
+in a copy to choose otherwise. See Tabby's [profile default layers](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L405-L413)
+and [tab creation](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L183-L191).
+Before version 5, [Tabby rebuilt groups from profile names](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/config.service.ts#L406-L436)
+and discarded their defaults. Serial and Telnet titles therefore use only the
+profile and global flags in these files. A versionless fragment with only modern
+rows still uses the modern group rule.
 
-已保存的本地终端配置会依次采用配置自身、直属分组、全局的标签标题设置。
-设为 `true` 时保留配置名称；显式设为 `false` 或 `null` 时允许 Shell 更新标题。
-父分组和自动生成的默认 Shell 不参与继承。
+导入本地、串口或 Telnet 配置时，标签标题优先采用配置自身的设置，其次是直属
+分组中该类型的设置，最后是该类型的全局设置。`true` 固定显示配置名称；
+显式填写 `false` 或 `null` 则允许会话更新标题。父分组和其他连接类型的设置
+不会生效，自动生成的默认 Shell 也不受影响。
+版本 5 以前的 Tabby 会按名称重建分组。导入旧配置时，串口和 Telnet 的标题
+只采用配置自身或全局设置，不读取已废弃分组的标题设置。
 
 ## Keeping local tabs after the shell exits / 本地 Shell 退出后保留标签页
 

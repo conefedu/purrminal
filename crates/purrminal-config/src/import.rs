@@ -17,6 +17,7 @@ mod origins;
 mod ssh_auth;
 mod ssh_route;
 mod split_layout;
+mod tab_preferences;
 use origins::FreshProfileOrigins;
 pub use origins::{ProfileOrigin, SourceIdForm, SourceProvider, SourceTable};
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
@@ -827,17 +828,28 @@ impl Importer {
         if let Some(groups) = root.get("groups").and_then(Value::as_sequence) {
             for group in groups {
                 if let Some(id) = group.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    source_groups.entry(id).or_insert(group);
+                    // A later group with a hidden ID cannot shadow an earlier
+                    // exact match. Keep only the uncertainty that preceded it.
+                    source_groups.entry(id).or_insert((group, merge_hidden_group_id));
                 } else if group.get("id").is_none() && group.get("<<").is_some() {
                     merge_hidden_group_id = true;
                 }
             }
         }
         let defaults = |provider: &str, id: Option<&str>| {
-            let group = id.and_then(|id| source_groups.get(id))?.get("defaults")?;
+            let (group, _) = source_groups.get(id?)?;
+            let group = group.get("defaults")?;
             group.get(provider)
         };
         let global = root.get("profileDefaults");
+        // Pre-v5 Tabby rebuilt groups from profile names, discarding the old
+        // declarations and their defaults. A versionless modern fragment stays
+        // modern; actual normalized legacy rows identify an old source.
+        let old_title_groups = match root.get("version") {
+            None | Some(Value::Null) => self.origins.rows().iter()
+                .any(|row| row.table != SourceTable::Profiles),
+            Some(v) => option_uint(v).is_some_and(|v| v < 5),
+        };
         let mut inherited_jumps = Vec::new();
         for (i, p) in seq.iter().enumerate() {
             let ty = s(p, "type").unwrap_or_default();
@@ -859,7 +871,7 @@ impl Importer {
                     if merge_hidden_group_id && group_id.is_some_and(|id| !id.is_empty()) {
                         return Err(ssh_route::error(i + 1, "transport", "specified with explicit group IDs, not YAML merge keys"));
                     }
-                    let group = group_id.and_then(|id| source_groups.get(id).copied());
+                    let group = group_id.and_then(|id| source_groups.get(id)).map(|&(group, _)| group);
                     ssh_route::check_sources(i + 1, p, group, global)?;
                     let options = self.ssh(p, &name, group.and_then(|g| get(g, "defaults.ssh")),
                         global.and_then(|g| get(g, "ssh")), i + 1)?;
@@ -919,25 +931,38 @@ impl Importer {
             if let Some(g) = s(p, "group").filter(|g| !g.is_empty()) {
                 prof.group = Some(Self::resolve_group(cfg, &g, declared_count, &mut group_ids));
             }
-            if ty == "local" {
-                let group_id = p.get("group").and_then(Value::as_str).filter(|id| !id.is_empty());
-                let direct_group = group_id.and_then(|id| source_groups.get(id).copied());
-                let preferences = local::TabPreferences {
-                    profile: p, group: direct_group, globals: global,
-                    uncertain_group: group_id.is_some() && merge_hidden_group_id,
-                };
+            let remote_title = matches!(ty.as_str(), "serial" | "telnet");
+            let group_id = p.get("group").and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && !(old_title_groups && remote_title));
+            let direct_group = group_id.and_then(|id| source_groups.get(id)).copied();
+            // Do not relax the existing local-shell ambiguity policy: its
+            // session-end fallback keeps the scrollback on an uncertain match.
+            let uncertain_group = group_id.is_some() && if remote_title {
+                direct_group.map_or(merge_hidden_group_id, |(_, hidden_before)| hidden_before)
+            } else {
+                merge_hidden_group_id
+            };
+            let preferences = tab_preferences::TabPreferences {
+                provider: &ty,
+                profile: p,
+                group: direct_group.map(|(group, _)| group),
+                globals: global,
+                uncertain_group,
+            };
+            if ty == "local" || remote_title {
                 prof.disable_dynamic_title = preferences.fixed_title().unwrap_or_else(|()| {
-                    self.warn(format!("local profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
+                    self.warn(format!("{ty} profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
                     true
                 });
-                prof.behavior_on_session_end = preferences.session_end().unwrap_or_else(|()| {
+            } else if let Some(x) = b(p, "disableDynamicTitle") {
+                prof.disable_dynamic_title = x;
+            }
+            if ty == "local" {
+                prof.behavior_on_session_end = preferences.local_session_end().unwrap_or_else(|()| {
                     self.warn(format!("local profile at source row {}: behaviorOnSessionEnd is unreadable or unsupported for a local shell; keeping the ended tab open. Set auto, keep or close explicitly in a copy of the YAML", i + 1));
                     SessionEndBehavior::Keep
                 });
             } else {
-                if let Some(x) = b(p, "disableDynamicTitle") {
-                    prof.disable_dynamic_title = x;
-                }
                 prof.behavior_on_session_end = match s(p, "behaviorOnSessionEnd").as_deref() {
                     Some("keep") => SessionEndBehavior::Keep,
                     Some("reconnect") => SessionEndBehavior::Reconnect,
