@@ -506,9 +506,15 @@ All settings files used by the check are temporary.
 X11/XIM using two disposable local terminal panes. Install Fcitx5, its Pinyin
 addon (e.g. `fcitx5-pinyin` on Debian), CJK fonts, a UTF-8 locale, and the
 screenshot dependencies above. The check types Pinyin with X11 keyboard events,
-checks the exact UTF-8 received by each pane, and saves screenshots before and
-after committing. Escape cancels without writing. This does not test Windows or
-Wayland. On the stock X11 path, cancel or finish an unfinished composition
+checks the exact UTF-8 received by two distinct PTY children across 16 phases, and
+saves the byte trace and before/after screenshots on the private display. Both
+mouse and keyboard switches are tested *with* a pending Pinyin candidate.
+Exit 0 requires both switches to discard that candidate; exit 3 plus a
+`focus-failure` receipt means the original candidate was measured in the newly
+focused pane. Missing prerequisites, unrecognized bytes and incomplete receipts
+are errors, not an expected stock result. No ambient-display opt-in is accepted.
+Offline oracle fixtures are not input-method evidence. This does not test
+Windows, Wayland or hardware keyboards. On the stock X11 path, cancel or finish an unfinished composition
 before switching panes: otherwise its candidate can commit into the newly
 focused pane.
 
