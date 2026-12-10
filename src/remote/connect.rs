@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use purrminal_config::{Config, Profile, ProfileKind};
+use purrminal_config::{Config, Profile, ProfileKind, SshAuth, SshOptions};
 use purrminal_remote::flow::HostKeyView;
 use purrminal_ssh::{
     AuthMethod, ConnectStep, HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyStatus, SshConfig, SshControl, SshError, SshSession,
@@ -107,17 +107,22 @@ fn prompt_on_unknown(cfg: &mut SshConfig, prompt: &purrminal_ssh::HostKeyPrompt)
 /// the interactive pieces (prompting host key policy, typed secrets,
 /// progress reporting) on top.
 pub fn build_config(profile: &Profile, config: &Config, vault: &SharedVault, secrets: &Secrets) -> Result<SshConfig, SshError> {
+    build_config_with_password(profile, config, secrets, |o| {
+        let guard = vault.lock().unwrap();
+        let v = guard.as_ref()?;
+        purrminal_vault::SecretStore::ssh_password(v, &o.user, &o.host, o.port).ok().flatten()
+    })
+}
+
+fn build_config_with_password(
+    profile: &Profile, config: &Config, secrets: &Secrets, mut lookup: impl FnMut(&SshOptions) -> Option<String>,
+) -> Result<SshConfig, SshError> {
     let ProfileKind::Ssh(options) = &profile.kind else {
         return Err(SshError::Profile("not an SSH profile".into()));
     };
     let saved = config.profile(&profile.id).is_some();
-    let vault = vault.clone();
-    let password = move |p: &Profile| -> Option<String> {
-        let ProfileKind::Ssh(o) = &p.kind else { return None };
-        let guard = vault.lock().unwrap();
-        let v = guard.as_ref()?;
-        purrminal_vault::SecretStore::ssh_password(v, &o.user, &o.host, o.port).ok().flatten()
-    };
+    // Apply the gate to each resolved hop, not just the card's top-level profile.
+    let mut password = |p: &Profile| password_options(p).and_then(&mut lookup);
     let mut cfg = if saved {
         SshConfig::from_config(config, &profile.id, password)?
     } else {
@@ -194,15 +199,17 @@ fn deliver<T>(tx: &mpsc::Sender<T>, cancelled: &AtomicBool, message: T) {
     }
 }
 
-/// Whether a password prompt is meaningful for this profile.
-pub fn can_prompt_password(profile: &Profile) -> bool {
-    match &profile.kind {
-        ProfileKind::Ssh(o) => matches!(
-            o.auth,
-            None | Some(purrminal_config::SshAuth::Password) | Some(purrminal_config::SshAuth::KeyboardInteractive)
-        ),
-        _ => false,
+/// These are the only auth modes that can consume a stored (or prompted) password.
+fn password_options(profile: &Profile) -> Option<&SshOptions> {
+    let ProfileKind::Ssh(o) = &profile.kind else { return None };
+    match o.auth {
+        None | Some(SshAuth::Password | SshAuth::KeyboardInteractive) => Some(o),
+        Some(SshAuth::Agent | SshAuth::PublicKey) => None,
     }
+}
+
+pub fn can_prompt_password(profile: &Profile) -> bool {
+    password_options(profile).is_some()
 }
 
 /// `~/Downloads` (or home) for SFTP downloads.
@@ -213,7 +220,6 @@ pub fn download_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use purrminal_config::SshOptions;
 
     fn pending(closes: &Arc<std::sync::atomic::AtomicUsize>) -> PendingParts {
         use purrminal_session::{SessionControl, SessionParts};
@@ -329,6 +335,58 @@ mod tests {
         assert_eq!(labels, vec!["agent", "key /k/id", "password", "keyboard-interactive"]);
         assert!(cfg.auth.iter().any(|m| matches!(m, AuthMethod::KeyFile { passphrase: Some(p), .. } if p == "pp")));
         assert!(cfg.auth.iter().any(|m| matches!(m, AuthMethod::Password(p) if p == "pw")));
+    }
+
+    #[test]
+    fn individual_auth_modes_only_read_passwords_they_can_use() {
+        use SshAuth::*;
+        for (auth, reads, labels) in [
+            (Some(Agent), 0, vec!["agent"]),
+            (Some(PublicKey), 0, vec!["key fixture-key"]),
+            (Some(Password), 1, vec!["password"]),
+            (Some(KeyboardInteractive), 1, vec!["keyboard-interactive"]),
+            (None, 1, vec!["agent", "key fixture-key", "password", "keyboard-interactive"]),
+        ] {
+            let p = Profile::new("solo", "solo", ProfileKind::Ssh(SshOptions {
+                host: "solo.invalid".into(), auth,
+                // A literal fixture avoids discovery of the machine's default identity files.
+                private_keys: vec!["fixture-key".into()], ..Default::default()
+            }));
+            let mut config = Config::default();
+            config.ssh.known_hosts_file = Some("fixture-known-hosts".into());
+            let mut calls = 0;
+            let cfg = build_config_with_password(&p, &config, &Secrets::default(), |_| {
+                calls += 1;
+                Some("fixture".into())
+            }).unwrap();
+            assert_eq!(calls, reads);
+            assert_eq!(cfg.auth.iter().map(AuthMethod::label).collect::<Vec<_>>(), labels);
+            assert!(matches!(cfg.host_key_policy, HostKeyPolicy::KnownHosts { unknown: UnknownHostAction::Reject, .. }));
+        }
+    }
+
+    #[test]
+    fn saved_chain_uses_each_hops_own_auth_mode_for_vault_access() {
+        let mut config = Config::default();
+        config.ssh.known_hosts_file = Some("fixture-known-hosts".into());
+        let profile = |id: &str, auth, jump: Option<&str>| Profile::new(id, id, ProfileKind::Ssh(SshOptions {
+            host: format!("{id}.invalid"), auth: Some(auth), jump_host: jump.map(str::to_owned),
+            private_keys: vec!["fixture-key".into()], ..Default::default()
+        }));
+        for (hop_auth, target_auth, expected) in [
+            (SshAuth::Agent, SshAuth::Password, "target.invalid"),
+            (SshAuth::KeyboardInteractive, SshAuth::PublicKey, "hop.invalid"),
+        ] {
+            let target = profile("target", target_auth, Some("hop"));
+            config.profiles = vec![profile("hop", hop_auth, None), target.clone()];
+            let mut read_hosts = Vec::new();
+            let cfg = build_config_with_password(&target, &config, &Secrets::default(), |o| {
+                read_hosts.push(o.host.clone());
+                Some("fixture".into())
+            }).unwrap();
+            assert_eq!(read_hosts, [expected]);
+            assert!(cfg.jump.is_some());
+        }
     }
 
     #[test]
