@@ -1,4 +1,4 @@
-//! Inspect a single declarative Purrminal theme pack. This parser has no I/O:
+//! Inspect a single declarative Purrminal theme pack. The byte parser has no I/O:
 //! a pack cannot select a scheme, grant permissions or supply code to load.
 use purrminal_themes::{ColorScheme, Rgb};
 use serde::Deserialize;
@@ -145,4 +145,39 @@ pub fn preview(bytes: &[u8]) -> Result<Preview, &'static str> {
         sha256: format!("{:x}", Sha256::digest(bytes)),
         themes,
     })
+}
+
+/// Read exactly the one selected regular file for preview, without retaining its path.
+/// Linux 5.6+ with procfs; there is intentionally no less restrictive fallback.
+#[cfg(target_os = "linux")]
+pub fn read_file(path: &std::path::Path) -> Result<Preview, &'static str> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+    use std::fs::File;
+    use std::io::Read as _;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+    const BAD_FILE: &str = "Select one regular local file (no symlink in the path), at most 32 KiB.";
+    // First pin the object without opening a device or FIFO for I/O. Resolve
+    // all user path components without following links, not just the basename.
+    let pinned = File::from(openat2(
+        CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS,
+    ).map_err(|_| BAD_FILE)?);
+    let meta = pinned.metadata().map_err(|_| BAD_FILE)?;
+    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        return Err(BAD_FILE);
+    }
+    // Reopen the same pinned inode via procfs, not the potentially replaced filename.
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| BAD_FILE)?;
+    let opened = file.metadata().map_err(|_| BAD_FILE)?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        return Err(BAD_FILE);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| BAD_FILE)?;
+    preview(&bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_file(_: &std::path::Path) -> Result<Preview, &'static str> {
+    Err("Local theme file preview is currently available on Linux only.")
 }

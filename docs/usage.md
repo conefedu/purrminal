@@ -269,7 +269,11 @@ profile-specific scheme. It does not change the application chrome. Choose
 **Save changes** to keep the choice after restart.
 **Auto** currently uses the configured Dark palette and does not follow system appearance.
 
-**Preview a local theme pack / 只读预览本地主题包 (Linux CLI).** From the source tree run:
+**Preview a local theme pack / 只读预览本地主题包 (Linux).** In **Settings → Color scheme**,
+choose **Preview local theme pack…** and select a file. The read-only panel shows
+the pack ID, version and each local theme's colors. Press **Esc** or **Close preview**
+to return to the palette list without applying a theme. The panel never changes settings.
+In the command line, from the source tree run:
 
 ```sh
 cargo run --locked -p purrminal-config --bin purrminal-theme-preview -- ./my-pack.toml
@@ -280,7 +284,7 @@ The command shows local IDs, version, exact file SHA-256, foreground, background
 cursor and all 16 ANSI colors. Sharing a name with a bundled theme never makes a
 local theme bundled. The hash is not a publisher signature. No settings are read
 or changed; nothing is installed, selected or executed. This isn't a Tabby plugin
-loader or a Settings UI. Linux 5.6+ with procfs is required for the file reader.
+loader. Both entry points require Linux 5.6+ with procfs for the file reader.
 
 Use one regular UTF-8 TOML file (32 KiB max, no symlinks in its path); no
 archives, scripts, network catalogs, external palettes or unknown fields.

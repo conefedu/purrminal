@@ -17,6 +17,8 @@ mod font_picker;
 mod finder;
 mod hotkey_catalog;
 mod preview;
+mod theme_preview;
+mod theme_preview_state;
 
 use crate::{config_file::{ConfigFile, SaveFailure}, import_preview};
 use preview::{Activity as PreviewActivity, Error as PreviewError};
@@ -97,6 +99,7 @@ enum SettingsControl {
     HotkeysSearch,
     ChoosePreview,
     ClearPreview,
+    ThemePack,
     Finder,
     Font,
     Save,
@@ -112,6 +115,7 @@ fn settings_controls(section: Section, can_save: bool, can_find: bool, has_previ
             .map(SettingsControl::Language))
         .chain((section == Section::Hotkeys).then_some(SettingsControl::HotkeysSearch))
         .chain((section == Section::Appearance).then_some(SettingsControl::Font))
+        .chain((section == Section::ColorScheme && cfg!(target_os = "linux")).then_some(SettingsControl::ThemePack))
         .chain((section == Section::Profiles).then_some(SettingsControl::ChoosePreview))
         .chain((section == Section::Profiles && has_preview).then_some(SettingsControl::ClearPreview))
         .chain(can_save.then_some(SettingsControl::Save))
@@ -194,6 +198,9 @@ pub struct SettingsView {
     finder_button: FocusHandle,
     finder_scroll: ScrollHandle,
     scheme_scroll: ScrollHandle,
+    theme_pack: theme_preview_state::State,
+    theme_pack_focus: FocusHandle,
+    theme_pack_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
     preview: preview::State,
     preview_focus: [FocusHandle; 2],
@@ -362,6 +369,9 @@ impl SettingsView {
             finder_button: cx.focus_handle(),
             finder_scroll: ScrollHandle::new(),
             scheme_scroll: ScrollHandle::new(),
+            theme_pack: Default::default(),
+            theme_pack_focus: cx.focus_handle(),
+            theme_pack_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             preview: preview::State::default(),
             preview_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -665,6 +675,7 @@ impl SettingsView {
             SettingsControl::ClearPreview => &self.preview_focus[1],
             SettingsControl::Finder => &self.finder_button,
             SettingsControl::Font => &self.font_focus,
+            SettingsControl::ThemePack => &self.theme_pack_focus,
             SettingsControl::Save => &self.save_focus,
         }
     }
@@ -718,6 +729,10 @@ impl SettingsView {
                 window.focus(self.control_focus(SettingsControl::ChoosePreview));
                 self.reveal_control = true;
             }
+            SettingsControl::ThemePack if self.section == Section::ColorScheme && cfg!(target_os = "linux") => {
+                window.focus(&self.theme_pack_focus);
+                if !self.dismiss_theme_pack(window, cx) { self.choose_theme_pack(cx); }
+            }
             SettingsControl::Font if self.section == Section::Appearance => self.open_font_picker(window, cx),
             SettingsControl::Save if self.can_save() => self.save(cx),
             _ => {}
@@ -736,6 +751,7 @@ impl SettingsView {
 
     pub fn set_section(&mut self, s: Section, cx: &mut Context<Self>) {
         if self.local_draft.is_some() { return; }
+        if s != Section::ColorScheme { self.theme_pack.dismiss(); }
         if self.section == Section::Profiles && s != Section::Profiles {
             self.clear_preview(cx);
         }
@@ -1224,7 +1240,8 @@ impl SettingsView {
             ))
     }
 
-    fn color_schemes(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn color_schemes(&self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
+        if self.theme_pack.is_open() { return self.theme_pack_panel(window, cx); }
         let a = &self.config.appearance;
         let hint = if a.color_scheme_mode == ColorSchemeMode::Auto {
             "Uses the Dark scheme. System appearance is not tracked."
@@ -1331,6 +1348,7 @@ impl SettingsView {
                 row.style().align_items = Some(AlignItems::Stretch);
                 row.flex_col().gap_2().whitespace_normal()
             }))
+            .child(self.theme_pack_control(window, cx))
             .child(sample)
             .child(list)
     }
@@ -1959,11 +1977,13 @@ impl SettingsView {
     }
 
     pub(crate) fn scrolls_with_key(&self, key: &str, width: Pixels) -> bool {
-        self.section.scrolls_with_key(key, width)
+        (self.theme_pack.is_open() && matches!(key, "home" | "end" | "pageup" | "pagedown"))
+            || self.section.scrolls_with_key(key, width)
     }
 
     pub(crate) fn scroll_list(&self, key: &str, cx: &mut Context<Self>) {
         let list = match self.section {
+            Section::ColorScheme if self.theme_pack.is_open() => &self.theme_pack_scroll,
             Section::Problems => &self.problems_scroll,
             Section::Hotkeys => &self.hotkeys_scroll,
             Section::Profiles if self.local_draft.is_some() && matches!(key, "pageup" | "pagedown") => &self.local_scroll,
@@ -2223,7 +2243,7 @@ impl Render for SettingsView {
             // Find is near the top of the first panel; do not try to fit the
             // whole panel into a viewport shorter than the panel itself.
             Some(SettingsControl::HotkeysSearch) => self.hotkeys_scroll.scroll_to_top_of_item(0),
-            Some(SettingsControl::ChoosePreview | SettingsControl::ClearPreview) | None => {}
+            Some(SettingsControl::ChoosePreview | SettingsControl::ClearPreview | SettingsControl::ThemePack) | None => {}
         }
 
         let reveal_preview = match reveal {
@@ -2234,7 +2254,7 @@ impl Render for SettingsView {
         let reveal_local = std::mem::take(&mut self.reveal_local);
         let body: AnyElement = match self.section {
             Section::Appearance => self.appearance(window, cx).into_any_element(),
-            Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
+            Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), window, cx).into_any_element(),
             Section::Profiles => match &self.local_draft {
                 Some(draft) => self.local_editor(draft, profiles_compact, reveal_local, cx).into_any_element(),
                 None => self.profiles(profiles_compact, reveal_preview, window, cx).into_any_element(),
@@ -2328,6 +2348,16 @@ mod tests {
                         .any(|control| matches!(control, ChoosePreview | ClearPreview)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn local_theme_preview_control_is_read_only_and_only_offered_on_linux() {
+        for can_save in [false, true] {
+            assert_eq!(super::settings_controls(Section::ColorScheme, can_save, true, false)
+                .any(|c| c == SettingsControl::ThemePack), cfg!(target_os = "linux"));
+            assert!(!super::settings_controls(Section::Profiles, can_save, true, true)
+                .any(|c| c == SettingsControl::ThemePack));
         }
     }
 

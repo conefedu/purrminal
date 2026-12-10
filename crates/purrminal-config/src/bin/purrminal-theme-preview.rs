@@ -5,32 +5,9 @@ const USAGE: &str = "Usage: purrminal-theme-preview FILE\nPreview one local them
 
 #[cfg(target_os = "linux")]
 fn run(path: &std::path::Path) -> Result<(), &'static str> {
-    use purrminal_config::theme_pack::{preview, MAX_BYTES};
-    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
     use std::fmt::Write as _;
-    use std::fs::File;
-    use std::io::{Read as _, Write as _};
-    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
-
-    const BAD_FILE: &str = "Select one regular local file (no symlink in the path), at most 32 KiB.";
-    // First pin the object without opening a device or FIFO for I/O. Resolve
-    // all user path components without following links, not just the basename.
-    let pinned = File::from(openat2(
-        CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS,
-    ).map_err(|_| BAD_FILE)?);
-    let meta = pinned.metadata().map_err(|_| BAD_FILE)?;
-    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-        return Err(BAD_FILE);
-    }
-    // Reopen the same pinned inode via procfs, not the potentially replaced filename.
-    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| BAD_FILE)?;
-    let opened = file.metadata().map_err(|_| BAD_FILE)?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-        return Err(BAD_FILE);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| BAD_FILE)?;
-    let pack = preview(&bytes)?;
+    use std::io::Write as _;
+    let pack = purrminal_config::theme_pack::read_file(path)?;
 
     // Do not disclose parent directories, or emit control/bidi characters from a filename.
     let basename = path.file_name().and_then(|p| p.to_str())

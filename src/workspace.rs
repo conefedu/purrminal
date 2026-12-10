@@ -1836,6 +1836,13 @@ impl Workspace {
                 // Closing Settings makes the PTY focused. Don't send it
                 // Escape repeats from this same physical press.
                 self.overlay_transition_keys.insert(key);
+                #[cfg(feature = "settings-ui")]
+                if let Some(view) = self.settings.as_ref()
+                    && view.update(cx, |editor, cx| editor.dismiss_theme_pack(window, cx))
+                {
+                    self.matcher.reset();
+                    return;
+                }
                 self.dispatch(Action::Settings, window, cx);
             }
             return;
