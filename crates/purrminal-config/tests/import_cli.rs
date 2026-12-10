@@ -466,3 +466,82 @@ fn local_title_import_masks_lower_layers_and_warns_without_printing_values() {
     }
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn ssh_terminal_type_survives_provider_and_direct_group_defaults() {
+    use purrminal_config::{Config, ProfileKind};
+    let temp = tempfile::tempdir().unwrap();
+    let yaml = r#"version: 8
+profileDefaults: {ssh: {options: {term: screen-256color}}}
+groups:
+  - {id: devices, name: Appliance group, defaults: {ssh: {options: {term: '  vt100 '}}}}
+  - {id: child, name: Child, parentGroupId: devices}
+  - {id: reset, name: Reset, defaults: {ssh: {options: {term: null}}}}
+profiles:
+  - {type: ssh, id: global, options: {host: one.invalid}}
+  - {type: ssh, id: group-a, group: devices, options: {host: two.invalid}}
+  - {type: ssh, id: group-b, group: devices, options: {host: three.invalid}}
+  - {type: ssh, id: own, group: devices, options: {host: four.invalid, term: ' VT220 '}}
+  - {type: ssh, id: blank, group: devices, options: {host: five.invalid, term: '  '}}
+  - {type: ssh, id: clear, group: devices, options: {host: six.invalid, term: null}}
+  - {type: ssh, id: no-ancestry, group: child, options: {host: seven.invalid}}
+  - {type: ssh, id: name-not-id, group: Appliance group, options: {host: eight.invalid}}
+  - {type: ssh, id: reset-by-group, group: reset, options: {host: nine.invalid}}
+  - {type: local, id: unaffected}
+"#;
+    let source = temp.path().join("source.yaml");
+    let dest = temp.path().join("settings.toml");
+    fs::write(&source, yaml).unwrap();
+    let invoke = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path()).args(args).output().unwrap();
+    let out = invoke(&["source.yaml", "-"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let cfg = Config::from_toml_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    for (id, host, term) in [
+        ("global", "one", "screen-256color"), ("group-a", "two", "vt100"),
+        ("group-b", "three", "vt100"), ("own", "four", "VT220"),
+        ("blank", "five", "xterm-256color"), ("clear", "six", "xterm-256color"),
+        ("no-ancestry", "seven", "screen-256color"), ("name-not-id", "eight", "screen-256color"),
+        ("reset-by-group", "nine", "xterm-256color"),
+    ] {
+        let ProfileKind::Ssh(o) = &cfg.profile(id).unwrap().kind else { panic!("{id}") };
+        assert_eq!(o.term, term, "{id}");
+        assert_eq!(o.host, format!("{host}.invalid"));
+    }
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+    assert!(matches!(cfg.profile("unaffected").unwrap().kind, ProfileKind::Local(_)));
+    assert!(!dest.exists());
+    fs::write(&dest, b"# retain my settings").unwrap();
+    assert!(!invoke(&["source.yaml", "settings.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), b"# retain my settings");
+    assert!(invoke(&["--force", "source.yaml", "settings.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), out.stdout);
+    assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+}
+
+#[test]
+fn ssh_terminal_type_resets_without_coercion_or_leaking_an_invalid_value() {
+    use purrminal_config::{Config, ProfileKind};
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (field, term) in [
+        ("", "xterm-256color"),
+        (", term: 1234", "xterm-256color"),
+        (", term: false", "xterm-256color"),
+        (", term: [PRIVATE_TERM]", "xterm-256color"),
+        (", term: \"\\uFEFF\\u00a0vt220\\u2029\"", "vt220"),
+        (", term: 'screen.xterm-256color'", "screen.xterm-256color"),
+    ] {
+        let yaml = format!("version: 8\nprofiles: [{{type: ssh, id: p, options: {{host: fixture.invalid{field}}}}}]\n");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .arg(&source).arg("-").output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success() && !err.contains("PRIVATE_TERM"), "{err}");
+        let toml = String::from_utf8(out.stdout).unwrap();
+        assert!(!toml.contains("PRIVATE_TERM"));
+        let cfg = Config::from_toml_str(&toml).unwrap();
+        let ProfileKind::Ssh(o) = &cfg.profile("p").unwrap().kind else { panic!() };
+        assert_eq!(o.term, term, "{field}");
+    }
+}

@@ -331,6 +331,16 @@ fn option_uint(v: &Value) -> Option<u32> {
         .map(|x| x as u32)
 }
 
+/// Match Tabby's resolveSSHTerminalType: do not coerce YAML numbers or booleans.
+/// JavaScript trim includes BOM, but not Unicode NEXT LINE (U+0085).
+fn ssh_terminal_type(value: Option<&Value>, default: String) -> String {
+    value.and_then(Value::as_str)
+        .map(|s| s.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(default)
+}
+
 // Unlike unsigned_value, this rejects fractional, non-numeric and
 // out-of-range values before narrowing to a TCP port.
 fn option_port(v: &Value) -> Option<u16> {
@@ -916,9 +926,9 @@ impl Importer {
     ) -> Result<SshOptions, ConfigError> {
         let d = SshOptions::default();
         if [group_defaults, global_defaults].into_iter().flatten().any(|l| unhandled_ssh_defaults(l,
-            |k| ssh_route::KEYS.contains(&k) || ssh_auth::KEYS.contains(&k))) {
+            |k| k == "term" || ssh_route::KEYS.contains(&k) || ssh_auth::KEYS.contains(&k))) {
             self.warn(format!(
-                "profile {name:?}: SSH defaults beyond the supported endpoint, authentication and route settings were not inherited; review settings before connecting"
+                "profile {name:?}: some SSH defaults were not inherited; review settings before connecting"
             ));
         }
         let endpoint = ProfileOptionFields {
@@ -945,7 +955,7 @@ impl Importer {
             ready_timeout: u(p, "options.readyTimeout").map(|x| x as u32),
             agent_forward: b(p, "options.agentForward").unwrap_or(false),
             x11: b(p, "options.x11").unwrap_or(false),
-            term: s(p, "options.term").unwrap_or(d.term),
+            term: ssh_terminal_type(endpoint.get("term"), d.term),
             cwd: s(p, "options.cwd").filter(|c| !c.is_empty()),
             skip_banner: b(p, "options.skipBanner").unwrap_or(false),
             ..Default::default()

@@ -118,3 +118,18 @@ and [filesystem provider](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-el
 路径，不读取密钥文件或导出密码。自动或代理认证若指定了密钥，因无法保持
 Tabby 选用代理身份的先后顺序，导入会中止。请保留原文件，单独核对认证
 方式；不要为了绕过提示而清空密钥列表。
+
+### Terminal type requested by SSH shells / SSH 终端类型
+
+If a set of saved SSH profiles uses a terminal type such as `vt100`, import
+keeps the setting from each profile's `options.term`, then its direct group
+**ID**, then `profileDefaults.ssh`. A nearer null, blank or non-text value
+resets it to `xterm-256color`, rather than using the lower layer. Nonempty
+text is trimmed, preserving its case. This selects the terminal name sent
+when requesting an SSH PTY; it does not install remote terminfo entries or
+change native authentication, keyboard mappings or the local emulator.
+See Tabby's [profile defaults](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/profiles.service.ts#L405-L414)
+and [shell PTY request](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-ssh/src/session/shellChannel.ts#L19-L39).
+
+同组 SSH 配置不再丢失共用的终端类型。配置本身优先于直属分组和全局默认值；
+显式空值、空白或非文本值恢复为 `xterm-256color`，不会继承下一级。
