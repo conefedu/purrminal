@@ -14,6 +14,9 @@ use serialport::SerialPort;
 pub const SERIAL_INPUT_BYTES: usize = 1024 * 1024;
 const SERIAL_INPUT_ITEMS: usize = 2048;
 const TRANSLATION_CHUNK: usize = 1024;
+/// Some drivers return a temporary "not writable" error without waiting for
+/// the port timeout. Don't busy-loop while the device has paused output.
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 enum Packet {
     Bytes(Box<[u8]>),
@@ -177,6 +180,12 @@ impl Output {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => bytes = &bytes[n..],
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    // A Write error accepted no bytes from this call. Keep the
+                    // lease and retry only this suffix; positive short writes
+                    // above are final. Never retry a drain or permanent error.
+                    self.pace(WRITE_RETRY_DELAY)?;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -317,6 +326,49 @@ mod tests {
             }
             assert_eq!(wire, expected);
             q.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn temporary_write_stalls_keep_only_the_unsent_suffix_and_fifo_order() {
+        use io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+        struct Scripted {
+            replies: VecDeque<io::Result<usize>>,
+            wire: Vec<u8>,
+        }
+        impl Write for Scripted {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = self.replies.pop_front().unwrap_or(Ok(bytes.len()))?;
+                self.wire.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        for disconnect in [false, true] {
+            let q = Output::default();
+            q.write(b"first").unwrap();
+            q.write(b"second").unwrap();
+            let mut port = Scripted {
+                replies: [Ok(2), Err(TimedOut.into()), Err(WouldBlock.into()), Ok(1)]
+                    .into_iter().collect(),
+                wire: Vec::new(),
+            };
+            if disconnect {
+                port.replies.push_back(Err(BrokenPipe.into()));
+            }
+            let sent = q.transmit(&mut port, lease(&q), &mut None, None);
+            if disconnect {
+                assert!(!sent);
+                assert!(q.input_failed());
+                assert!(q.next().is_none());
+                assert!(q.flush().is_err());
+                assert_eq!(port.wire, b"fir", "no replay or queued tail after a real error");
+            } else {
+                assert!(sent);
+                assert!(q.transmit(&mut port, lease(&q), &mut None, None));
+                q.flush().unwrap();
+                assert_eq!(port.wire, b"firstsecond");
+            }
         }
     }
 

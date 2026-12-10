@@ -204,3 +204,58 @@ fn profile_mapping() {
         Err(SerialError::NoPort)
     ));
 }
+
+/// Exercise the OS line discipline, not a simulated Write implementation.
+/// After XOFF, the following marker reaching the application confirms the
+/// pause byte was processed before the writer admitted any work.
+#[cfg(target_os = "linux")]
+#[test]
+fn software_flow_pause_can_outlive_a_driver_timeout_then_resume_or_close() {
+    use serialport::SerialPort;
+    use std::sync::mpsc;
+
+    for end in ["resume", "close", "unplug"] {
+        let (mut peer, slave) = serialport::TTYPort::pair().unwrap();
+        let mut cfg = SerialConfig::new(slave.name().unwrap(), 115_200);
+        drop(slave);
+        cfg.flow_control = serialport::FlowControl::Software;
+        let mut s = SerialSession::open(cfg).unwrap();
+        let mut r = s.take_reader().unwrap();
+        peer.write_all(b"\x13!").unwrap();
+        assert_eq!(recv_n(&mut r, 1), b"!");
+
+        let mut writer = s.writer();
+        writer.write_all(b"first\0\xff").unwrap();
+        writer.write_all(b"second").unwrap();
+        let (tx, result) = mpsc::channel();
+        let flush = std::thread::spawn(move || tx.send(writer.flush()).unwrap());
+        // 350ms exceeds three of the production port's 100ms I/O timeouts.
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ), "XOFF must keep accepted output pending, not fail the flush");
+        assert!(!s.control().input_failed());
+
+        if end == "unplug" {
+            drop(peer);
+            assert!(s.control().wait_closed(Duration::from_secs(3)));
+            assert!(result.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+            assert!(s.control().input_failed(), "a true device loss is not a pause");
+        } else if end == "close" {
+            s.control().close();
+            // Do not send XON: explicit close needs to interrupt the retry.
+            assert!(s.control().wait_closed(Duration::from_secs(3)));
+            assert!(result.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+            assert!(!s.control().input_failed());
+        } else {
+            peer.write_all(b"\x11").unwrap();
+            assert_eq!(read_exact_timeout(&mut peer, 13), b"first\0\xffsecond");
+            result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            peer.write_all(b"still here").unwrap();
+            assert_eq!(recv_n(&mut r, 10), b"still here");
+            s.control().close();
+            assert!(s.control().wait_closed(Duration::from_secs(3)));
+        }
+        flush.join().unwrap();
+    }
+}
