@@ -1435,6 +1435,9 @@ impl SettingsView {
         if preview.total == 0 {
             panel = panel.child(div().text_color(rgb(DIM())).child(self.tr("No supported profiles found in this file.")));
         }
+        if let Some(note) = preview.generated_shell_note {
+            panel = panel.child(div().w_full().whitespace_normal().text_xs().text_color(rgb(DIM())).child(self.tr(note)));
+        }
         if !preview.split_rows.is_empty() {
             let mut section = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
                 .child(div().w_full().whitespace_normal().text_color(rgb(TEXT())).child(locale.yaml_split_heading(preview.split_total)))

@@ -86,6 +86,7 @@ pub struct ImportPreview {
     pub split_total: usize,
     pub total: usize,
     pub skipped: usize,
+    pub generated_shell_note: Option<&'static str>,
     pub warnings: usize,
     pub errors: usize,
 }
@@ -228,9 +229,21 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         split_total: report.split_layout_reviews.len(),
         total,
         skipped: report.skipped_profiles.len(),
+        generated_shell_note: generated_shell_note(report.fallback_added.as_deref(), report.config.default_profile.as_deref()),
         warnings: report.warnings.len()
             + issues.iter().filter(|x| x.severity == Severity::Warning).count(),
         errors: issues.iter().filter(|x| x.severity == Severity::Error).count(),
+    })
+}
+
+/// The source can already own the stock ID. Only the converter knows which
+/// shell it added; neither that ID nor a profile name is a display label here.
+fn generated_shell_note(added: Option<&str>, default: Option<&str>) -> Option<&'static str> {
+    let added = added?;
+    Some(if Some(added) == default {
+        "Conversion adds a local shell as the default. It is not counted as a source profile."
+    } else {
+        "Conversion keeps the selected default and adds a local shell. The added shell is not counted as a source profile."
     })
 }
 
@@ -256,6 +269,30 @@ mod tests {
         assert_eq!((&proof.rows[0].name[..], proof.rows[0].kind, proof.rows[0].group.as_deref()), ("Demo", "ssh", Some("Labs")));
         assert!(!proof.rows[0].needs_review && proof.rows[1].needs_review);
         assert_eq!(fs::read(path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn generated_shell_notice_distinguishes_the_default_without_counting_a_source_row() {
+        use crate::i18n::Locale;
+        let default = Some(("Conversion adds a local shell as the default. It is not counted as a source profile.",
+            "转换时会添加一个本地 shell 作为默认配置。它不计入源配置数量。"));
+        let additional = Some(("Conversion keeps the selected default and adds a local shell. The added shell is not counted as a source profile.",
+            "转换时会保留选中的默认配置，并添加一个本地 shell。新增的 shell 不计入源配置数量。"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fallback.yaml");
+        for (source, total, expected) in [
+            ("{}", 0, default),
+            ("terminal: {profile: PRIVATE_ID}\nprofiles: [{id: PRIVATE_ID, type: ssh, name: Private, options: {host: demo.invalid}}]", 1, additional),
+            ("terminal: {profile: 'local:default'}\nprofiles: [{id: 'local:default', type: local, name: 'Default shell'}]", 1, None),
+            // Same source name and stock ID, but no selected default: the importer adds a distinct shell.
+            ("profiles: [{id: 'local:default', type: local, name: 'Default shell'}]", 1, default),
+        ] {
+            fs::write(&path, source).unwrap();
+            let p = read_preview(&path).unwrap();
+            assert_eq!((p.total, p.rows.len()), (total, total));
+            assert_eq!(p.generated_shell_note.map(|key| (Locale::English.text(key), Locale::SimplifiedChinese.text(key))), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]

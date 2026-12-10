@@ -509,6 +509,8 @@ impl Locale {
             "Preview Tabby YAML" => "预览 Tabby YAML",
             "Choose or drop a YAML file. Preview only: no settings change and no connection opens." => "选择或拖入 YAML 文件。仅预览，不修改设置，也不发起连接。",
             "No supported profiles found in this file." => "此文件中没有支持的连接配置。",
+            "Conversion adds a local shell as the default. It is not counted as a source profile." => "转换时会添加一个本地 shell 作为默认配置。它不计入源配置数量。",
+            "Conversion keeps the selected default and adds a local shell. The added shell is not counted as a source profile." => "转换时会保留选中的默认配置，并添加一个本地 shell。新增的 shell 不计入源配置数量。",
             "Needs review" => "需要核对",
             "The import command lists warnings. Use - as the output to preview without saving." => "导入命令会列出警告详情。输出位置填 - 可只预览、不写盘。",
             "Keyboard → device: newline rule skipped; line endings kept." => "键盘 → 设备：未转换换行规则，将保留原换行。",
