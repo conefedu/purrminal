@@ -55,7 +55,8 @@ jobs:
             libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             libfontconfig-dev libfreetype-dev mesa-vulkan-drivers fonts-dejavu-core \
-            xvfb xauth x11-utils xdotool imagemagick
+            xvfb xauth x11-utils xdotool imagemagick \
+            fcitx5 fcitx5-modules fcitx5-pinyin fcitx5-module-punctuation fonts-noto-cjk
           # Existing OpenSSH fixtures have an optional early return.
           if systemctl is-active --quiet ssh.service ssh.socket; then echo 'Unexpected system SSH listener'; exit 1; fi
           test -x /usr/sbin/sshd
@@ -163,3 +164,53 @@ jobs:
             else echo "Missing X11 receipt: $case"; status=1; fi
           done
           exit "$status"
+
+      - name: Measure stock and focus-patched Fcitx5 Pinyin on two private X11 panes
+        if: ${{ !cancelled() && steps.preview.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          umask 077
+          unset DISPLAY XAUTHORITY WAYLAND_DISPLAY SSH_AUTH_SOCK SSH_AGENT_PID
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code -- Cargo.lock
+          python3 -IB tools/pinyin-pane-receipt.py --self-test
+          target=x86_64-unknown-linux-gnu
+          cargo build --locked --offline --target "$target" -p purrminal --bin purrminal
+          stock="$CARGO_TARGET_DIR/$target/debug/purrminal"
+          patched="$RUNNER_TEMP/purrminal-preview/purrminal"
+          (cd "$RUNNER_TEMP/purrminal-preview" && sha256sum --strict --check SHA256SUMS)
+          read -r stock_sha _ < <(sha256sum "$stock")
+          read -r patched_sha _ < <(sha256sum "$patched")
+          [[ "$stock_sha" =~ ^[0-9a-f]{64}$ && "$patched_sha" =~ ^[0-9a-f]{64}$ && "$stock_sha" != "$patched_sha" ]]
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} == 1 && -f "${icds[0]}" ]]
+          export VK_ICD_FILENAMES="${icds[0]}"
+
+          # Collect both native results even if the ordinary build leaks its candidate.
+          failed=0
+          for mode in stock patched; do
+            case "$mode" in
+              stock) binary="$stock"; sha="$stock_sha"; strict=0 ;;
+              patched) binary="$patched"; sha="$patched_sha"; strict=1 ;;
+            esac
+            out="$RUNNER_TEMP/purrminal-xim-$mode"
+            log="$RUNNER_TEMP/purrminal-xim-$mode.log"
+            status=0
+            BIN="$binary" PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET="$strict" \
+              timeout -k 5s 150s tools/check-linux-pinyin.sh "$out" > "$log" 2>&1 || status=$?
+            cat "$log"
+            key="X11_PINYIN $mode sha256=$sha phases=16"
+            if [[ $(grep -c '^X11_PINYIN ' "$log") != 1 || $(grep -c "^PTY_BYTES $mode " "$log") != 16 ]]; then
+              echo "::error::$mode: missing or ambiguous native child-byte receipt (exit $status)"
+              failed=1
+            elif [[ $status == 0 && $(grep -Fxc "$key mouse=reset keyboard=reset result=pass" "$log") == 1 ]]; then
+              echo "PASS $mode: both native focus transfers reset Pinyin on $GITHUB_SHA"
+            elif [[ $status == 3 && $(grep -Ec "^$key mouse=(cross-pane-commit keyboard=(reset|cross-pane-commit)|reset keyboard=cross-pane-commit) result=focus-failure$" "$log") == 1 ]]; then
+              echo "::error::$mode: a held Pinyin candidate committed into another PTY"
+              failed=1
+            else
+              echo "::error::$mode: incomplete native evidence (exit $status), not a known-focus receipt"
+              failed=1
+            fi
+          done
+          exit "$failed"
