@@ -132,6 +132,12 @@ The same runner rebuilt [faee5ca](https://github.com/conefedu/purrminal/commit/f
 
 No artifact was uploaded. This is a **portable ZIP** lifecycle check, not a Windows system installer, an automatic updater, a signed release, or a test of a visible window or IME.
 
+### R22 Windows native window geometry
+
+[Windows x64 run 48460036767, attempt 1](https://github.com/conefedu/purrminal/actions/runs/48460036767) launched the verified staged executable for [`d9f0c51`](https://github.com/conefedu/purrminal/commit/d9f0c5184cfd5f983d268f26650eb4d27196f39f) in a disposable profile. The probe identified a shown top-level window belonging to its own application process, resized that same window, and restored it. Client width × height went from **900×620 to 708×508 and back to 900×620**. The same directly launched terminal child independently read its console size as **115 columns × 30 rows, then 90×24, then 115×30**. Application exit after `WM_CLOSE` was 0.
+
+The locked workspace accounted for all 46 Cargo targets: 748 exercised passes, 0 failures, 23 ignored; 33 Unix-only early returns were excluded. ConPTY I/O, staged EXE command-line checks, the test-only agent pipe, and the two-version portable ZIP lifecycle also passed. No artifact was uploaded. Programmatic window sizing does not establish visible rendering, interactive focus, keyboard input, IME, signing, or system-installer behavior.
+
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。

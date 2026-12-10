@@ -2,6 +2,12 @@
 
 **当前：开发版，未达到正式发布门槛。** 本页管理面向用户的功能验收；[早期移植对照](PARITY.md)仍可用于查找架构来源，但其空白状态不代表功能缺失或已经通过。
 
+## 第二十二轮：Windows 原生窗口尺寸与关闭
+
+[Windows x64 原生验收](https://github.com/conefedu/purrminal/actions/runs/48460036767)在[候选提交 `d9f0c51`](https://github.com/conefedu/purrminal/commit/d9f0c5184cfd5f983d268f26650eb4d27196f39f)验证了同一应用窗口的缩放和正常关闭。窗口客户区从 900×620 缩至 708×508 并还原；窗口内同一个终端子进程实际读到 115×30 → 90×24 → 115×30 （列×行）。探针发送 `WM_CLOSE` 后应用以 0 退出。完整工作区实际通过 748 项、0 失败、23 忽略；33 个仅限 Unix 的提前返回不计入通过数。
+
+这是一次 Windows 单平台验收，未测量画面、真实键盘、焦点切换或中文输入法。参见[回执和范围](windows-preview.md#r22-windows-native-window-geometry)；上一轮同一提交的三平台结果仍单独记录。
+
 ## 第二十一轮：同一提交的三平台原生验收
 
 三个独立的 `push` 作业均在首次尝试通过；验证的是[同一候选提交 `7bf54fb`](https://github.com/conefedu/purrminal/commit/7bf54fbb4f3ee52e0971e7f99b4c5cdd7601a410)，不是把不同版本的绿色记录拼在一起。
