@@ -14,9 +14,11 @@ See [docs/usage.md](docs/usage.md), [分屏与窗格编号 / Directional splits]
 
 ## 快速开始 / Build
 
-使用支持 Rust 2024 edition 的较新工具链。Debian/Ubuntu 依赖：
+Linux x86_64 默认构建请使用较新的稳定版 Rust。当前 `Cargo.lock` 中的依赖（包括 `russh 0.63.3`）要求 Rust 至少为 1.89；仅支持 2024 edition 还不够。1.89 是依赖声明的下限，不是已实测的最低版本。
 
-Use a recent Rust toolchain that supports the 2024 edition. On Debian/Ubuntu:
+For the default Linux x86-64 build, use a recent stable Rust toolchain. The locked dependencies (including `russh 0.63.3`) require at least Rust 1.89; edition 2024 support alone is not enough. This is a dependency lower bound, not a tested minimum.
+
+Debian/Ubuntu 依赖 / Build dependencies:
 
 ```sh
 sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
