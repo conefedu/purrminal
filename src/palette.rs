@@ -298,18 +298,25 @@ impl Palette {
             [None, Some(Source::Action), Some(Source::Profile), Some(Source::Theme), Some(Source::Recent)];
         let at = order.iter().position(|s| *s == self.filter).unwrap_or(0);
         let next = if forward { (at + 1) % order.len() } else { (at + order.len() - 1) % order.len() };
-        self.filter = order[next];
-        self.refresh();
+        self.set_filter(order[next]);
     }
     pub fn set_filter(&mut self, filter: Option<Source>) {
-        self.filter = filter;
-        self.refresh();
+        if self.filter != filter {
+            self.filter = filter;
+            // A typed sigil still owns the effective scope. Remember the chip
+            // for later without changing the results or their keyboard selection.
+            if parse_query(&self.query).0.is_none() { self.rebuild_hits(true); }
+        }
     }
     pub fn filter(&self) -> Option<Source> {
         self.filter
     }
 
     fn refresh(&mut self) {
+        self.rebuild_hits(false);
+    }
+
+    fn rebuild_hits(&mut self, keep_selection: bool) {
         self.source_counts.take();
         // While filtering, the catalog is immutable. Anchoring by its item index
         // keeps different commands with the same visible title distinct.
@@ -339,9 +346,10 @@ impl Palette {
             });
         }
         self.hits = hits;
-        // Typing re-targets the top hit; filter changes keep the same item if present.
+        // Text edits choose the best new match. Source navigation keeps the
+        // exact selected item when it survives, including in a nonempty search.
         self.selected = previous
-            .filter(|_| text.is_empty())
+            .filter(|_| keep_selection || text.is_empty())
             .and_then(|item| self.hits.iter().position(|hit| hit.item == item))
             .unwrap_or(0);
     }
@@ -487,6 +495,48 @@ mod tests {
         assert_eq!(p.filter(), None);
         p.cycle_filter(false);
         assert_eq!(p.filter(), Some(Source::Recent));
+    }
+
+    #[test]
+    fn changing_source_keeps_exact_highlight_for_committed_search_text() {
+        let recent = |id: &str| Item::new(Source::Recent, "同名", Command::OpenProfile(id.into())).detail("刚刚");
+        let mut p = Palette::new(vec![recent("first"), recent("second"),
+            Item::new(Source::Action, "同名", Command::Action("other".into()))]);
+        p.set_query("同名");
+        p.bump(1);
+        let chosen = Command::OpenProfile("second".into());
+        assert_eq!(p.selected().unwrap().command, chosen);
+        // Shift+Tab: All -> Recent. Both titles match; the same item must stay selected.
+        p.cycle_filter(false);
+        assert_eq!(p.scope(), Some(Source::Recent));
+        assert_eq!(p.selected().unwrap().command, chosen);
+        // Tab back to All still includes it. Only a scope that hides it falls back.
+        p.cycle_filter(true);
+        assert_eq!(p.selected().unwrap().command, chosen);
+        p.set_filter(Some(Source::Action));
+        assert_eq!(p.selected().unwrap().command, Command::Action("other".into()));
+        p.set_filter(None);
+        assert_eq!(p.selected().unwrap().command, Command::Action("other".into()));
+        p.set_query("同");
+        assert_eq!(p.selected().unwrap().command, Command::OpenProfile("first".into()));
+    }
+
+    #[test]
+    fn tab_under_a_typed_source_sigil_never_retargets_the_highlight() {
+        let mut p = Palette::new(vec![
+            Item::new(Source::Recent, "同名", Command::OpenProfile("first".into())),
+            Item::new(Source::Recent, "同名", Command::OpenProfile("second".into())),
+        ]);
+        p.set_query("~ 同名");
+        p.end();
+        let hits = p.hits().to_vec();
+        for forward in [true, false] {
+            p.cycle_filter(forward);
+            assert_eq!(p.scope(), Some(Source::Recent));
+            assert_eq!(p.filter(), forward.then_some(Source::Action));
+            assert_eq!(p.hits(), hits);
+            assert_eq!(p.selected().unwrap().command, Command::OpenProfile("second".into()));
+        }
     }
 
     #[test]
