@@ -8,6 +8,22 @@ pub struct Palette {
     pub ansi: [u32; 16],
 }
 
+/// These xterm defaults are independent of the theme; OSC overrides are resolved first.
+static XTERM_EXTENDED: [u32; 240] = {
+    const LEVEL: [u32; 6] = [0, 95, 135, 175, 215, 255];
+    let mut entries = [0; 240];
+    let mut i = 0;
+    while i < entries.len() {
+        entries[i] = if i < 216 {
+            LEVEL[i / 36] << 16 | LEVEL[i / 6 % 6] << 8 | LEVEL[i % 6]
+        } else {
+            (8 + 10 * (i as u32 - 216)) * 0x010101
+        };
+        i += 1;
+    }
+    entries
+};
+
 impl Palette {
     pub fn from_scheme(s: &purrminal_themes::ColorScheme) -> Self {
         let mut ansi = [0u32; 16];
@@ -19,18 +35,7 @@ impl Palette {
 
     /// xterm 256-color palette lookup.
     pub fn indexed(&self, i: u8) -> u32 {
-        match i {
-            0..=15 => self.ansi[i as usize],
-            16..=231 => {
-                let i = i - 16;
-                let level = |v: u8| if v == 0 { 0u32 } else { 55 + 40 * v as u32 };
-                (level(i / 36) << 16) | (level((i / 6) % 6) << 8) | level(i % 6)
-            }
-            _ => {
-                let v = 8 + 10 * (i as u32 - 232);
-                (v << 16) | (v << 8) | v
-            }
-        }
+        if i < 16 { self.ansi[i as usize] } else { XTERM_EXTENDED[(i - 16) as usize] }
     }
 }
 
@@ -62,6 +67,28 @@ mod tests {
         assert_eq!(p.indexed(231), 0xffffff);
         assert_eq!(p.indexed(232), 0x080808);
         assert_eq!(p.indexed(255), 0xeeeeee);
+    }
+
+    #[test]
+    fn xterm_cube_and_gray_ramp_do_not_depend_on_the_ansi_slots() {
+        let mut p = Palette::from_scheme(&purrminal_themes::tabby_default());
+        p.ansi = std::array::from_fn(|n| (n as u32 + 1) * 0x010203);
+        for (i, &rgb) in p.ansi.iter().enumerate() {
+            assert_eq!(p.indexed(i as u8), rgb);
+        }
+        let levels = [0, 95, 135, 175, 215, 255];
+        let mut i = 16;
+        for r in levels {
+            for g in levels {
+                for b in levels {
+                    assert_eq!(p.indexed(i), (r << 16) | (g << 8) | b);
+                    i += 1;
+                }
+            }
+        }
+        for (i, value) in (232..=255u8).zip((8..=238).step_by(10)) {
+            assert_eq!(p.indexed(i), value * 0x010101);
+        }
     }
 
     #[test]
