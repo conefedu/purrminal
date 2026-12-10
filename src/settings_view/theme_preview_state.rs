@@ -3,6 +3,21 @@
 use purrminal_config::theme_pack::Preview;
 use std::path::PathBuf;
 
+/// ANSI names describe terminal slots, not the hue a pack assigned to them. Keep
+/// identical RGB values as separate entries and do not render pack-colored text.
+type AnsiBank = (&'static str, [(purrminal_themes::Rgb, String); 8]);
+
+pub(super) fn ansi_legend(scheme: &purrminal_themes::ColorScheme, locale: crate::i18n::Locale) -> [AnsiBank; 2] {
+    const ROLES: [&str; 8] = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"];
+    [("Standard ANSI (0–7)", 0), ("Bright ANSI (8–15)", 8)].map(|(heading, first)| {
+        (locale.text(heading), std::array::from_fn(|i| {
+            let index = first + i;
+            let color = scheme.colors[index];
+            (color, format!("{index} {} {color}", locale.text(ROLES[i])))
+        }))
+    })
+}
+
 #[derive(Default)]
 pub(super) enum Panel {
     #[default]
@@ -67,6 +82,33 @@ mod tests {
     use super::*;
     use purrminal_config::theme_pack::preview;
     const PACK: &str = include_str!("../../crates/purrminal-config/tests/fixtures/theme-pack.toml");
+
+    #[test]
+    fn ansi_legend_names_each_slot_and_its_exact_value_in_both_locales() {
+        use crate::i18n::Locale::{English, SimplifiedChinese};
+        let mut pack = preview(PACK.as_bytes()).unwrap();
+        let scheme = &mut pack.themes[0].scheme;
+        // A perfectly valid theme can assign nearly the same color (or the
+        // very same color) to nominal black, bright white, and everything else.
+        scheme.colors = std::array::from_fn(|i| purrminal_themes::Rgb::new(0, 0xab, i as u8));
+        scheme.colors[15] = scheme.colors[0];
+        for (locale, headings, roles) in [
+            (English, ["Standard ANSI (0–7)", "Bright ANSI (8–15)"],
+                ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"]),
+            (SimplifiedChinese, ["ANSI 标准色（0–7）", "ANSI 亮色（8–15）"],
+                ["黑色", "红色", "绿色", "黄色", "蓝色", "品红", "青色", "白色"]),
+        ] {
+            for (bank, (heading, entries)) in ansi_legend(scheme, locale).into_iter().enumerate() {
+                assert_eq!(heading, headings[bank]);
+                for (i, (swatch, caption)) in entries.into_iter().enumerate() {
+                    let slot = bank * 8 + i;
+                    let blue = if slot == 15 { 0 } else { slot };
+                    assert_eq!(caption, format!("{slot} {} #00ab{blue:02x}", roles[i]));
+                    assert_eq!(swatch, scheme.colors[slot]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_an_explicit_single_current_choice_may_be_read_once() {

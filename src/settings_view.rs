@@ -66,8 +66,9 @@ impl Section {
         self == Self::Profiles && width < px(840.)
     }
 
-    fn narrow_navigation(self, width: Pixels) -> bool {
-        matches!(self, Self::Hotkeys | Self::Profiles) && width < px(500.)
+    fn narrow_navigation(self, width: Pixels, theme_pack_open: bool) -> bool {
+        width < px(500.) && (matches!(self, Self::Hotkeys | Self::Profiles)
+            || (self == Self::ColorScheme && theme_pack_open))
     }
 
     fn scrolls_with_key(self, key: &str, width: Pixels) -> bool {
@@ -2157,9 +2158,9 @@ impl Render for SettingsView {
         let hotkeys_compact = self.section.compact_hotkeys(viewport_width);
         let profiles_compact = self.section.compact_profiles(viewport_width);
         // At phone-sized widths the fixed 210 px sidebar can take more than
-        // half the client. Give the compact profile and hotkey shelves room
-        // without hiding any of the navigation or changing its focus order.
-        let narrow_nav = self.section.narrow_navigation(viewport_width);
+        // half the client. Give compact shelves and the read-only ANSI legend
+        // room without hiding navigation or changing its focus order.
+        let narrow_nav = self.section.narrow_navigation(viewport_width, self.theme_pack.is_open());
         let nav_width = if narrow_nav {
             (viewport_width * 0.42).clamp(px(120.), px(210.))
         } else {
@@ -2403,8 +2404,11 @@ mod tests {
                 (840., false, false), (1080., false, false)] {
             for section in Section::ALL {
                 assert_eq!(section.compact_profiles(gpui::px(width)), section == Section::Profiles && compact);
-                assert_eq!(section.narrow_navigation(gpui::px(width)),
-                    matches!(section, Section::Profiles | Section::Hotkeys) && thin_rail);
+                for theme_pack_open in [false, true] {
+                    assert_eq!(section.narrow_navigation(gpui::px(width), theme_pack_open),
+                        (matches!(section, Section::Profiles | Section::Hotkeys)
+                            || (section == Section::ColorScheme && theme_pack_open)) && thin_rail);
+                }
             }
         }
     }

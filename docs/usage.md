@@ -271,8 +271,15 @@ profile-specific scheme. It does not change the application chrome. Choose
 
 **Preview a local theme pack / 只读预览本地主题包 (Linux).** In **Settings → Color scheme**,
 choose **Preview local theme pack…** and select a file. The read-only panel shows
-the pack ID, version and each local theme's colors. Press **Esc** or **Close preview**
-to return to the palette list without applying a theme. The panel never changes settings.
+the pack ID, version and each local theme's colors. Each ANSI swatch has a slot
+number, a translated role name and the exact `#rrggbb` value, grouped into standard
+(0–7) and bright (8–15) slots. Use **Page Up/Down** to scroll or **Home/End** to
+jump to either end. Press **Esc** or **Close preview** to return to the palette
+list without applying a theme. The panel never changes settings.
+
+在「设置 → 配色方案」的本地主题包预览中，每个 ANSI 色块旁都会显示槽位编号、
+颜色角色名和文件中的 `#rrggbb` 色值。标准色（0–7）和亮色（8–15）分组显示。
+用 Page Up/Down 翻页、Home/End 跳至首尾，或按 Esc 退出，不会更改配色。
 In the command line, from the source tree run:
 
 ```sh

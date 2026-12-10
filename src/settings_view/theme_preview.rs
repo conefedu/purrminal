@@ -73,8 +73,20 @@ impl SettingsView {
                         special = special.child(div().flex().items_center().gap_1().child(div().size(px(12.)).bg(rgb(color.to_u32())))
                             .child(format!("{} {color}", self.tr(name))));
                     }
-                    body = body.child(row.child(special).child(label("ANSI 0–15".into()))
-                        .child(Self::swatches(scheme, 13.).flex_wrap()));
+                    row = row.child(special);
+                    for (heading, entries) in theme_preview_state::ansi_legend(scheme, Locale::for_config(&self.config)) {
+                        // Wrap entries to the available width. Text can wrap within an
+                        // entry too; neither a horizontal scrollbar nor hover is needed.
+                        let mut legend = div().w_full().min_w_0().flex().flex_wrap().gap_x_3().gap_y_1();
+                        for (color, caption) in entries {
+                            legend = legend.child(div().min_w_0().max_w_full().flex().items_center().gap_1()
+                                .child(div().size(px(12.)).flex_shrink_0().rounded_sm()
+                                    .border_1().border_color(rgb(DIM())).bg(rgb(color.to_u32())))
+                                .child(div().min_w_0().text_xs().text_color(rgb(TEXT())).whitespace_normal().child(caption)));
+                        }
+                        row = row.child(label(heading.to_owned())).child(legend);
+                    }
+                    body = body.child(row);
                 }
             }
         }
