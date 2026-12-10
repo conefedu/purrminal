@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 
 
@@ -32,7 +33,9 @@ BASE = '0.2.2'
 CRATE_SHA = '979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707'
 BUILDER = 'tools/build-linux-focus-preview.sh'
 # A change to the build recipe must be reviewed, not silently described as the old recipe.
-BUILDER_SHA = '4c9f603341c2082d0373f543bc83be1f58f7122d1dbe1989e46af9a007f556ac'
+BUILDER_SHA = '7264976931665efc2858c60c05c34ce0d954f875f01f4848ebe3f2770c41f614'
+LEGACY_BUILDER_SHA = '4c9f603341c2082d0373f543bc83be1f58f7122d1dbe1989e46af9a007f556ac'
+PREVIEW_SOURCE = 'pinned archive + X11 focus + detectable repeat (disposable preview)'
 PATCHES = (
     ('patches/gpui-0.2.2-x11-focus.patch', '7d287571c095844b5cd620a7e81eebb24368890e997684e2137783bbeeeb546d'),
     ('patches/gpui-0.2.2-x11-detectable-repeat.patch', 'bb491b43303ad05d7db4e499165c6b1c52009634bd68bc8eb2762076794a913d'),
@@ -84,7 +87,8 @@ def check_notices(raw, src):
 
 
 def prepare(src, info, cache):
-    require(sha((src / BUILDER).read_bytes()) == BUILDER_SHA, 'unknown Linux preview recipe')
+    recipe_sha = sha((src / BUILDER).read_bytes())
+    require(recipe_sha in (BUILDER_SHA, LEGACY_BUILDER_SHA), 'unknown Linux preview recipe')
     rust = inv.readout('rustc', '-vV', cwd=src).rstrip('\n')
     cargo = inv.readout('cargo', '-V', cwd=src).strip()
     require(one_field(rust, 'host') == TARGET and info.endswith('\n' + cargo + '\n' + rust + '\n'),
@@ -111,17 +115,31 @@ def prepare(src, info, cache):
     manifest = cargo_toml.read_bytes()
     section = b'[patch.crates-io]\n'
     require(manifest.count(section) == 1, 'unexpected Cargo patch section')
-    rewritten = manifest.replace(section, section + b'gpui = { path = "../gpui-0.2.2" }\n')
+    preview = b'gpui = { path = "../gpui-0.2.2" }'
+    if recipe_sha == LEGACY_BUILDER_SHA:
+        # Previously issued previews used an ordinary registry lock and no normal override.
+        rewritten = manifest.replace(section, section + preview + b'\n')
+        identity = b'name = "gpui"\nversion = "0.2.2"\n'
+        pinned = (identity + b'source = "' + inv.REGISTRY.encode() + b'"\n'
+                  + b'checksum = "' + CRATE_SHA.encode() + b'"\n')
+        require(old_lock.count(pinned) == 1, 'locked GPUI base identity mismatch')
+        effective_lock = old_lock.replace(pinned, identity)
+    else:
+        vendor = 'patches/gpui-0.2.2'
+        normal = f'gpui = {{ path = "{vendor}" }}'.encode()
+        require(manifest.count(normal) == 1 and tomllib.loads(manifest.decode())['patch']['crates-io']['gpui']
+                == {'path': vendor}, 'unexpected ordinary GPUI override')
+        gpui_rows = [p for p in tomllib.loads(old_lock.decode())['package'] if p['name'] == 'gpui']
+        require(len(gpui_rows) == 1 and gpui_rows[0]['version'] == BASE
+                and 'source' not in gpui_rows[0] and 'checksum' not in gpui_rows[0], 'locked GPUI identity mismatch')
+        require(one_field(info, 'GPUI source') == PREVIEW_SOURCE, 'wrong GPUI preview source')
+        rewritten = manifest.replace(normal, preview)
+        effective_lock = old_lock
     cargo_toml.write_bytes(rewritten)
-    identity = b'name = "gpui"\nversion = "0.2.2"\n'
-    pinned = (identity + b'source = "' + inv.REGISTRY.encode() + b'"\n'
-              + b'checksum = "' + CRATE_SHA.encode() + b'"\n')
-    require(old_lock.count(pinned) == 1, 'locked GPUI base identity mismatch')
-    effective_lock = old_lock.replace(pinned, identity)
     require(sha(effective_lock) == one_field(info, 'Patched Cargo.lock SHA-256'), 'effective lock mismatch')
     (src / 'Cargo.lock').write_bytes(effective_lock)
     return ({'identity': ('gpui', BASE), 'root': gpui, 'base_sha256': CRATE_SHA, 'patches': patches},
-            {'builder': BUILDER, 'builder_sha256': BUILDER_SHA, 'gpui_base_crate_sha256': CRATE_SHA,
+            {'builder': BUILDER, 'builder_sha256': recipe_sha, 'gpui_base_crate_sha256': CRATE_SHA,
              'patches': patches, 'source_cargo_toml_sha256': sha(manifest),
              'effective_cargo_toml_sha256': sha(rewritten), 'source_cargo_lock_sha256': source_sha,
              'effective_cargo_lock_sha256': sha(effective_lock)}, extra)
@@ -194,7 +212,10 @@ def verify(package, commit, expected_sum, companion, expected_zip, list_review=F
                     and m['preview_package'] == {'sha256sums_sha256': expected_sum, 'members': digests}
                     and m['source_cargo_lock_sha256'] == one_field(info.decode(), 'Source Cargo.lock SHA-256')
                     and m['effective_cargo_lock_sha256'] == one_field(info.decode(), 'Patched Cargo.lock SHA-256')
-                    and m['builder'] == BUILDER and m['builder_sha256'] == BUILDER_SHA
+                    and m['builder'] == BUILDER and m['builder_sha256'] in (BUILDER_SHA, LEGACY_BUILDER_SHA)
+                    and ((m['builder_sha256'] == LEGACY_BUILDER_SHA and 'GPUI source:' not in info.decode())
+                         or (m['builder_sha256'] == BUILDER_SHA and one_field(info.decode(), 'GPUI source') == PREVIEW_SOURCE
+                             and m['source_cargo_lock_sha256'] == m['effective_cargo_lock_sha256']))
                     and m['gpui_base_crate_sha256'] == one_field(info.decode(), 'GPUI crate SHA-256') == CRATE_SHA
                     and m['patches'] == expected_patches and m['project_notices'] == notice_hashes(tar),
                     'companion does not describe this preview recipe and package')

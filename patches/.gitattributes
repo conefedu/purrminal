@@ -1,0 +1,3 @@
+# Preserve upstream package bytes and the reviewed patch digests on every checkout.
+gpui-0.2.2/** -text
+gpui-0.2.2-*.patch text eol=lf

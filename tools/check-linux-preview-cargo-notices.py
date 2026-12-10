@@ -91,7 +91,7 @@ class Checks(unittest.TestCase):
             with self.subTest(size=len(bad)), self.assertRaises(ValueError):
                 pr.check_notices(self.tar(bad), self.src)
 
-    def recipe(self):
+    def recipe(self, legacy=False):
         builder = self.src / pr.BUILDER
         builder.parent.mkdir()
         builder.write_bytes(b'reviewed fixture builder\n')
@@ -106,13 +106,17 @@ class Checks(unittest.TestCase):
             (self.src / path).write_bytes(body)
             patches.append((path, inv.sha(body)))
         manifest = b'[package]\nname = "purrminal"\n[patch.crates-io]\n'
-        lock = b'name = "gpui"\nversion = "0.2.2"\n'
+        lock = b'[[package]]\nname = "gpui"\nversion = "0.2.2"\n'
         orig = lock + f'source = "{inv.REGISTRY}"\nchecksum = "{archive_sha}"\n'.encode()
+        if not legacy:
+            manifest += b'gpui = { path = "patches/gpui-0.2.2" }\n'
+            orig = lock
+            self.info += f'GPUI source: {pr.PREVIEW_SOURCE}\n'
         (self.src / 'Cargo.lock').write_bytes(orig)
         (self.src / 'Cargo.toml').write_bytes(manifest)
         self.info += (f'Source Cargo.lock SHA-256: {inv.sha(orig)}\nPatched Cargo.lock SHA-256: {inv.sha(lock)}\n'
                       f'GPUI crate SHA-256: {archive_sha}\n{self.cargo}\n{self.rust}\n')
-        for key, value in [('BUILDER_SHA', inv.sha(builder.read_bytes())), ('CRATE_SHA',archive_sha),
+        for key, value in [('LEGACY_BUILDER_SHA' if legacy else 'BUILDER_SHA', inv.sha(builder.read_bytes())), ('CRATE_SHA',archive_sha),
                            ('PATCHES',tuple(patches))]:
             self.enterContext(patch.object(pr, key, value))
         self.enterContext(patch.object(inv, 'readout', side_effect=lambda tool,*_,**kw: self.rust if tool == 'rustc' else self.cargo))
@@ -128,6 +132,20 @@ class Checks(unittest.TestCase):
         self.assertNotEqual(recipe['source_cargo_toml_sha256'], recipe['effective_cargo_toml_sha256'])
         self.assertEqual([kv['path'] for kv in patched['patches']], [p for p,_ in pr.PATCHES])
         self.assertEqual({n:inv.sha(b) for n,b in extra.items()}, {'preview/' + p:h for p,h in pr.PATCHES})
+
+    def test_legacy_preview_with_registry_lock_still_reconstructs(self):
+        orig, lock = self.recipe(legacy=True)
+        _, recipe, _ = pr.prepare(self.src, self.info, self.cache)
+        self.assertNotEqual(orig, lock)
+        self.assertEqual(recipe['builder_sha256'], pr.LEGACY_BUILDER_SHA)
+        self.assertEqual(recipe['effective_cargo_lock_sha256'], inv.sha(lock))
+
+    def test_vendored_recipe_rejects_substituted_normal_override(self):
+        self.recipe()
+        path = self.src / 'Cargo.toml'
+        path.write_bytes(path.read_bytes().replace(b'patches/gpui-0.2.2', b'/other/gpui'))
+        with self.assertRaisesRegex(ValueError, 'ordinary GPUI override'):
+            pr.prepare(self.src, self.info, self.cache)
 
     def test_receipt_hashes_and_exact_toolchain_required(self):
         self.recipe()
@@ -188,8 +206,18 @@ class Checks(unittest.TestCase):
         self.assertEqual(occupied.read_bytes(), b'keep')
 
     def test_receipts_texts_patches_and_extra_members_verified_offline(self):
-        self.info += (f'Source Cargo.lock SHA-256: {"1"*64}\nPatched Cargo.lock SHA-256: {"2"*64}\n'
+        self.check_recipient(legacy=False)
+
+    def test_recipient_can_still_verify_an_older_registry_lock_preview(self):
+        self.check_recipient(legacy=True)
+
+    def check_recipient(self, legacy):
+        effective = ('2' if legacy else '1') * 64
+        builder = pr.LEGACY_BUILDER_SHA if legacy else pr.BUILDER_SHA
+        self.info += (f'Source Cargo.lock SHA-256: {"1"*64}\nPatched Cargo.lock SHA-256: {effective}\n'
                       f'GPUI crate SHA-256: {pr.CRATE_SHA}\n')
+        if not legacy:
+            self.info += f'GPUI source: {pr.PREVIEW_SOURCE}\n'
         digest = self.pack()
         members, sums, info, _ = pr.authenticate(self.package, self.pin, digest)
         patches = [{'path': p, 'sha256': key} for p, key in pr.PATCHES]
@@ -199,8 +227,8 @@ class Checks(unittest.TestCase):
         m = dict(format=2, variant='linux-x11-focus-preview', commit=self.pin, target=pr.TARGET,
                  root_package='purrminal', features='default', edges=['normal','build'], packages=[gpui],
                  preview_package={'sha256sums_sha256':digest, 'members':members},
-                 source_cargo_lock_sha256='1'*64, effective_cargo_lock_sha256='2'*64,
-                 patches=patches, builder=pr.BUILDER, builder_sha256=pr.BUILDER_SHA,
+                 source_cargo_lock_sha256='1'*64, effective_cargo_lock_sha256=effective,
+                 patches=patches, builder=pr.BUILDER, builder_sha256=builder,
                  gpui_base_crate_sha256=pr.CRATE_SHA, project_notices=docs)
         extra = {'preview/build-info.txt':info,'preview/SHA256SUMS':sums}
         for p, _ in pr.PATCHES:
@@ -211,6 +239,7 @@ class Checks(unittest.TestCase):
         for i, (manifest, texts, evidence) in enumerate([
             (m, blobs, extra),
             ({**m, 'variant':'stock'}, blobs, extra),
+            ({**m, 'builder_sha256':pr.BUILDER_SHA if legacy else pr.LEGACY_BUILDER_SHA}, blobs, extra),
             (m, {**blobs,next(iter(blobs)):b'changed'}, extra),
             (m, blobs, {**extra, 'unlisted':b'fail'}),
             (m, blobs, {**extra,'preview/build-info.txt':b'wrong'}),

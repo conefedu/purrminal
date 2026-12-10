@@ -23,10 +23,18 @@ complete dependency inventory and does not set a license for Purrminal’s own c
 
 ## GPUI 0.2.2
 
-The optional Linux X11 focus and autorepeat preview uses two
-[patch files](patches/) against the [GPUI 0.2.2 crate](https://crates.io/crates/gpui/0.2.2).
-The crate declares Apache-2.0; its complete [Apache license text](patches/LICENSE-GPUI-APACHE-2.0.txt)
-is preserved alongside the patches. The regular build does not apply these preview patches.
+The regular build uses the [vendored GPUI source](patches/gpui-0.2.2/) from the
+[GPUI 0.2.2 crate](https://crates.io/crates/gpui/0.2.2), with the project's
+[X11 focus patch](patches/gpui-0.2.2-x11-focus.patch). The separate Linux X11
+preview also applies the [detectable autorepeat patch](patches/gpui-0.2.2-x11-detectable-repeat.patch).
+The crate declares Apache-2.0. Its [original license](patches/LICENSE-GPUI-APACHE-2.0.txt)
+is preserved; see [source and patch provenance](patches/gpui-0.2.2.md).
+The vendored source example `examples/svg/dragon.svg` is unchanged from
+the GPUI archive: [Dragon clip art](https://commons.wikimedia.org/wiki/File:Dragon_clip_art.svg)
+by Ebaychatter0, licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
+The vendored [X11 clipboard source](patches/gpui-0.2.2/src/platform/linux/x11/clipboard.rs)
+retains Zed and Arboard's notices; the [macOS display-link source](patches/gpui-0.2.2/src/platform/mac/display_link.rs)
+retains its upstream MIT attribution.
 
 ## xattr 0.2.3
 

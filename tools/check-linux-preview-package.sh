@@ -70,6 +70,8 @@ grep -Fx 'Staged ELF CLI smoke: --help; unknown profile rejected with exit 2 (no
 grep -Fx "Commit: $commit" build-info.txt
 source_sha="$(git -C "$repo" show "$commit:Cargo.lock" | sha256sum | cut -d' ' -f1)"
 grep -Fx "Source Cargo.lock SHA-256: $source_sha" build-info.txt
+grep -Fx "Patched Cargo.lock SHA-256: $source_sha" build-info.txt
+grep -Fx 'GPUI source: pinned archive + X11 focus + detectable repeat (disposable preview)' build-info.txt
 grep -Fx 'cargo fixture (packaging test only)' build-info.txt
 members=(LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES
     crates/purrminal-themes/README.md patches/LICENSE-GPUI-APACHE-2.0.txt

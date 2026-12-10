@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a disposable Purrminal Linux preview with the pinned GPUI X11 preview patches.
+# Build a detached two-patch preview, distinct from the regular focus-only vendored build.
 # This does not modify Cargo.toml, Cargo.lock, or your normal build.
 set -euo pipefail
 
@@ -41,22 +41,22 @@ patch --directory="$tmp/gpui-$base" -p1 --batch --fuzz=0 \
     < "$tmp/project/patches/gpui-0.2.2-x11-detectable-repeat.patch"
 cd "$tmp/project"
 source_lock_sha="$(sha256sum Cargo.lock | cut -d' ' -f1)"
-python3 - "$base" "$expected" <<'PY'
+python3 - "$base" <<'PY'
 from pathlib import Path
 import sys
-base, expected = sys.argv[1:]
+import tomllib
+base = sys.argv[1]
 manifest = Path("Cargo.toml")
-s = manifest.read_text()
-patch_section = "[patch.crates-io]\n"
-assert s.count(patch_section) == 1
-manifest.write_text(s.replace(patch_section, patch_section + f'gpui = {{ path = "../gpui-{base}" }}\n'))
-lock = Path("Cargo.lock")
-s = lock.read_text()
-pin = f'name = "gpui"\nversion = "{base}"\n'
-registry = 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
-checksum = f'checksum = "{expected}"\n'
-assert s.count(pin + registry + checksum) == 1
-lock.write_text(s.replace(pin + registry + checksum, pin))
+original = manifest.read_text()
+vendored = f"patches/gpui-{base}"
+assert tomllib.loads(original)["patch"]["crates-io"]["gpui"] == {"path": vendored}
+old = f'gpui = {{ path = "{vendored}" }}'
+assert original.count(old) == 1
+# The ordinary lock already records a local gpui. Switch only the disposable
+# manifest; the preview source was independently replayed from the pinned crate.
+manifest.write_text(original.replace(old, f'gpui = {{ path = "../gpui-{base}" }}'))
+gpui, = (p for p in tomllib.loads(Path("Cargo.lock").read_text())["package"] if p["name"] == "gpui")
+assert gpui["version"] == base and "source" not in gpui and "checksum" not in gpui
 PY
 export CARGO_TARGET_DIR="${PURRMINAL_PREVIEW_TARGET_DIR:-$tmp/target}"
 rust="$("${RUSTC:-rustc}" -vV)"
@@ -102,6 +102,7 @@ if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then smoke_env+=("LD_LIBRARY_PATH=$LD_LIBRAR
     printf 'Target: %s\nSource Cargo.lock SHA-256: %s\n' "$host" "$source_lock_sha"
     printf 'Patched Cargo.lock SHA-256: '; sha256sum Cargo.lock | cut -d' ' -f1
     printf 'GPUI crate SHA-256: %s\n' "$expected"
+    printf 'GPUI source: pinned archive + X11 focus + detectable repeat (disposable preview)\n'
     printf 'Staged ELF CLI smoke: --help; unknown profile rejected with exit 2 (no display)\n'
     cargo -V
     printf '%s\n' "$rust"
