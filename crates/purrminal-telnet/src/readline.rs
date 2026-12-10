@@ -3,7 +3,7 @@
 //! All state, including split UTF-8 and bracketed-paste frames, is per session.
 
 use std::{collections::VecDeque, io};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 const LIMIT: usize = 4096;
@@ -271,9 +271,14 @@ impl Readline {
         // Inserting a joining character, or deleting between two clusters,
         // can form a *new* grapheme across the old cursor on either side.
         if self.cursor != self.draft.len() && self.cursor != floor {
-            let p = self.cursor - floor;
-            self.cursor = self.draft[floor..].grapheme_indices(true)
-                .find(|(i, _)| *i >= p).map_or(self.draft.len(), |(i, _)| floor + i);
+            let editable = &self.draft[floor..];
+            // Start one scalar before the splice: its next boundary is the
+            // first at or after the edit. Supply the whole editable segment
+            // for contextual rules (flags, conjuncts, ZWJ), not bytes before floor.
+            let before = editable[..self.cursor - floor].char_indices().next_back().unwrap().0;
+            let mut cursor = GraphemeCursor::new(before, editable.len(), true);
+            self.cursor = floor + cursor.next_boundary(editable, 0)
+                .expect("the entire editable segment was supplied").unwrap_or(editable.len());
         }
     }
 
@@ -800,6 +805,28 @@ mod tests {
         // Removing the separating letter makes a single flag at the splice.
         feed(&mut r, "🇦X🇧!\x01\x06\x1b[3~".as_bytes(), true);
         assert_eq!((r.draft.as_str(), r.cursor), ("🇦🇧!", "🇦🇧".len()));
+    }
+
+    #[test]
+    fn snap_at_splice_matches_full_segmentation_without_crossing_the_edit_floor() {
+        // Cutting at every scalar also exercises floors inside a previous
+        // flag pair, conjunct or emoji cluster after visibility changes.
+        for text in ["", "abc", "色e\u{301}x", "🇦🇧🇨🇩🇪🇫🇬!",
+            "👩🏾\u{200d}💻\u{200d}👦x", "\u{600}\u{600}ab", "각中",
+            "क्\u{200d}षिक्कक", "a\u{301}\u{301}b"] {
+            let mut editor = Readline { draft: text.into(), ..Readline::default() };
+            let offsets: Vec<_> = text.char_indices().map(|(i, _)| i)
+                .chain(std::iter::once(text.len())).collect();
+            for (i, &floor) in offsets.iter().enumerate() {
+                for &splice in &offsets[i..] {
+                    let expected = text[floor..].grapheme_indices(true)
+                        .map(|(j, _)| floor + j).find(|&j| j >= splice).unwrap_or(text.len());
+                    editor.cursor = splice;
+                    editor.snap_cursor(floor);
+                    assert_eq!(editor.cursor, expected, "{text:?} at {splice} above {floor}");
+                }
+            }
+        }
     }
 
     #[test]
