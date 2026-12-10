@@ -514,25 +514,31 @@ Exit 0 requires both switches to discard that candidate; exit 3 plus a
 focused pane. Missing prerequisites, unrecognized bytes and incomplete receipts
 are errors, not an expected stock result. No ambient-display opt-in is accepted.
 Offline oracle fixtures are not input-method evidence. This does not test
-Windows, Wayland or hardware keyboards. On the stock X11 path, cancel or finish an unfinished composition
-before switching panes: otherwise its candidate can commit into the newly
-focused pane.
+Wayland, Windows, macOS, other input methods or hardware keyboards.
 
-An opt-in Linux X11 preview builds with small patches to GPUI 0.2.2:
-`tools/build-linux-focus-preview.sh OUT_DIR`. This resets pending composition
-when the focused control changes. Where the X11 server supports detectable
-autorepeat, holding Esc or a Settings shortcut no longer repeats the overlay
-transition or leaks those repeats into the shell. The normal build still
-uses the stock X11 autorepeat path. The tool requires Git, Bash, Python 3, curl, GNU tar, patch and the normal Rust/Linux
+With the old unpatched default build ([R23, `df98bf4`](https://github.com/conefedu/purrminal/actions/runs/48531944149)),
+finish or cancel composition before switching panes: an unconfirmed candidate
+can otherwise reach the new pane. Since R24 the default build includes the GPUI
+X11 focus reset. In the [Ubuntu 24.04 X11/Fcitx5 Pinyin check at `e8d27bf`](https://github.com/conefedu/purrminal/actions/runs/48552530874),
+the installed default **dev-profile** binary and the preview both discarded the
+pending candidate on mouse and keyboard pane switches. Pressing Space then sent
+only a space to the new pane. This was not a release-package test.
+
+The optional Linux X11 preview (`tools/build-linux-focus-preview.sh OUT_DIR`)
+also patches detectable autorepeat. Where the X11 server supports it, holding
+Esc or a Settings shortcut no longer repeats the overlay transition or leaks
+those repeats into the shell. This repeat change is not in the default build. The tool requires Git, Bash, Python 3, curl, GNU tar, patch and the normal Rust/Linux
 build dependencies. It builds the checked-out commit in a temporary directory
 and leaves its checksum-verified binary in `OUT_DIR`.
 For a non-root Linux x86-64 preview install, see [private-prefix install,
 upgrade, rollback and removal](linux-native-check.md#private-prefix-lifecycle-for-linux-x86-64-previews).
 Linux x86-64 用户也可按该指南在独立目录中升级或回退预览版，不改动真实用户设置。
-To require focus-switch cancellation in the native input test:
+To check both binaries, use separate output directories:
 ```sh
+PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=0 BIN=/path/to/installed/purrminal \
+  tools/check-linux-pinyin.sh DEFAULT_PROOF_DIR
 PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=1 BIN=OUT_DIR/purrminal \
-  tools/check-linux-pinyin.sh PROOF_DIR
+  tools/check-linux-pinyin.sh PREVIEW_PROOF_DIR
 ```
-The stock Linux binary still requires the workaround above. The preview only
-changes the X11 path, not Wayland or Windows.
+The modes distinguish the binaries in the receipt; a cross-pane leak fails
+either check.

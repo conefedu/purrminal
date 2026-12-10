@@ -30,7 +30,7 @@ Status / 状态: ✅ done · 🟡 partial · ⬜ not started
 
 | 验收对象 | 现有基础设施能做什么 | 不能据此关闭什么 |
 |---|---|---|
-| 中文输入不串到相邻窗格 | Ubuntu 私有 Xvfb 配齐 Fcitx5 Pinyin、CJK 字体与 UTF-8 环境后，使用[真实拼音测试](../tools/check-linux-pinyin.sh)，分别记录普通构建与补丁版在提交、取消和焦点切换时两个子进程收到的字节；补丁版要求 `PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=1`。 | [使用说明](usage.md#native-linux-verification--原生-linux-验收)记录了普通 X11 构建未完成的组字可能落入新窗格。R21 的分屏/缩放不是 IME 验收；Wayland、Windows、macOS 仍需真实输入环境，粘贴或模拟回调不能替代。 |
+| 中文输入不串到相邻窗格 | [R23 旧默认版](https://github.com/conefedu/purrminal/actions/runs/48531944149)实测候选词串入新窗格。[R24 的 Ubuntu 24.04 X11/Fcitx5 拼音实测](https://github.com/conefedu/purrminal/actions/runs/48552530874)中，带焦点修复的默认开发安装版与双补丁预览版，都在鼠标和键盘切换后只向新窗格输入空格。两版可按[使用说明](usage.md#native-linux-verification--原生-linux-验收)分别复测。 | 只有预览版带额外的 X11 自动重复按键修复。此结果不覆盖优化发布包、其他输入法、Wayland、Windows 或 macOS。 |
 | 模板、配置、已安装项不被误替换 | 现有 Ubuntu/X11 加 OpenSSH 回环可验第 1 项；临时目录、假数据和受控本地服务可先验第 2、3 项的冲突与回退。以上是下一步，不是已通过记录。 | 协议回环不能证明原生桌面交互；离线样本不能证明外部服务或原版插件兼容。 |
 | 按平台交付 | [同一 SHA 的三平台验收](native-qualification.md)已覆盖原生回归；Windows x64 和 macOS ARM64 还实测了临时目录内两个便携包的升级、回滚与移除。 | 不是系统安装器、正式签名/公证或已公开产物；也不替代真实 Windows/macOS 桌面、Intel Mac 或物理串口的验收。 |
 
