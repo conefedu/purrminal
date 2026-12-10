@@ -99,11 +99,83 @@ fn compare_cold_first_key_census() {
         };
         let (mut before, mut after) = (Vec::new(), Vec::new());
         for i in 0..9 {
-            if i % 2 == 0 { before.push(sample(&mut re, None)); after.push(sample(&mut re, Some(text.as_bytes()[0]))); }
-            else { after.push(sample(&mut re, Some(text.as_bytes()[0]))); before.push(sample(&mut re, None)); }
+            if i % 2 == 0 { before.push(sample(&mut re, None)); after.push(sample(&mut re, Some(text.as_bytes()))); }
+            else { after.push(sample(&mut re, Some(text.as_bytes()))); before.push(sample(&mut re, None)); }
         }
         before.sort_by(f64::total_cmp);
         after.sort_by(f64::total_cmp);
         println!("{label}: DFA {:.3} µs, prefix {:.3} µs", before[4], after[4]);
+    }
+}
+
+#[test]
+fn short_literals_keep_overlap_visibility_and_dfa_boundary_semantics() {
+    // Resize changes physical wrap boundaries. Delegate a complex row whole,
+    // including any ASCII text preceding its first non-ASCII character.
+    let mut term = grid(16, 5, "ababa aAbAa SK\r\nA\x1b[8mA\x1b[0mAaAa abcd\r\n01234567ABCDÄKſ界\r\nlongline-longline-more ababa");
+    let mut queries: Vec<String> = ["aa", "aA", "aaa", "aba", "ababa", " a", "  ", "   ",
+        "sk", "kS", "12345678", "ongline-", "longline-", "界", "ſ界", "ABCD"]
+        .into_iter().map(str::to_owned).collect();
+    for b in b' '..=b'~' { queries.push(format!("a{}", char::from(b))); }
+    for cols in [16, 3, 2, 9, 22] {
+        term.resize(TermSize::new(cols, 5));
+        for query in &queries {
+            let got = compare(&term, query, None);
+            if let Some(m) = got.matches.last() {
+                assert_eq!(compare(&term, query, Some(m)).index, Some(got.matches.len() - 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn short_literals_bound_dense_hidden_and_visible_matches_before_late_fallback() {
+    let row = "aa\x1b[8maA\x1b[0mAa".repeat(12);
+    let term = grid(80, 24, &(format!("{row}\r\n").repeat(540) + "K界AA\r\n" + &format!("{row}\r\n").repeat(50)));
+    let c = compare(&term, "aA", None);
+    assert!(c.capped);
+    assert_eq!(c.matches.len(), CENSUS_KEEP);
+    assert!(c.total > CENSUS_KEEP && c.total < CENSUS_SCAN);
+    let last = Point::new(term.bottommost_line() - 6, Column(3));
+    compare(&term, "aa", Some(&(last..=last)));
+}
+
+#[test]
+#[ignore = "optimized fresh multi-character census timing, not GUI latency"]
+fn compare_short_literal_census() {
+    use std::{hint::black_box, time::Instant};
+    let mut term = grid(80, 24, "");
+    let mut parser: Processor = Processor::new();
+    for i in 0..2048 {
+        let result = if i % 17 == 0 { "error" } else { "ready" };
+        let row = format!("{i:04} workers=16 build: local index {result} (stage {} of 8)\r\n", i % 8);
+        parser.advance(&mut term, row.as_bytes());
+    }
+    let dense = grid(80, 24, &("aA".repeat(38) + "\r\n").repeat(2048));
+    let mixed = grid(80, 24, &"界 task: ready, ſtatus KB\r\n".repeat(2048));
+    let wrapped = grid(40, 12, &"soft-wrap: task ready 123456 ".repeat(1300));
+    for (label, term, query) in [
+        ("sparse", &term, "error"), ("common", &term, "READY"), ("miss", &term, "missing"),
+        ("dense capped", &dense, "aa"), ("long near miss", &dense, "aaaaaaab"),
+        ("early Unicode", &mixed, "ready"), ("early wrap", &wrapped, "task"),
+    ] {
+        let mut re = RegexSearch::new(&literal_expression(query)).unwrap();
+        let expected = compare(term, query, None);
+        let mut sample = |ascii| {
+            let start = Instant::now();
+            for _ in 0..8 {
+                let c = census(black_box(term), &mut re, expected.matches.first(), ascii);
+                black_box((c.matches, c.total, c.capped, c.index));
+            }
+            start.elapsed().as_secs_f64() * 1e6 / 8.
+        };
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for i in 0..9 {
+            if i % 2 == 0 { old.push(sample(None)); new.push(sample(Some(query.as_bytes()))); }
+            else { new.push(sample(Some(query.as_bytes()))); old.push(sample(None)); }
+        }
+        old.sort_by(f64::total_cmp);
+        new.sort_by(f64::total_cmp);
+        println!("{label}, {query:?}, {} matches: DFA {:.3} µs, candidate {:.3} µs", expected.total, old[4], new[4]);
     }
 }

@@ -323,7 +323,7 @@ impl Census {
 }
 
 fn census<T>(
-    term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>, ascii: Option<u8>,
+    term: &Term<T>, re: &mut RegexSearch, current: Option<&Match>, ascii: Option<&[u8]>,
 ) -> Census {
     let top = Point::new(term.topmost_line(), Column(0));
     let end = Point::new(term.bottommost_line(), term.last_column());
@@ -347,14 +347,46 @@ fn census<T>(
         capped
     };
 
-    // A single ASCII literal occupies one cell throughout the plain prefix.
-    // Case folding there is ASCII case folding; hard/soft row breaks cannot
-    // join two scalars into a one-scalar match. From the first non-ASCII or
-    // double-width cell on, let the pinned DFA handle folding (e.g. K/ſ)
-    // and wide-cell coordinates. Its input is cell.c, not combining extras.
+    // Only simple ASCII cells can be matched byte-for-byte. Everything else
+    // goes through the pinned DFA, including Unicode folds and wide spans.
     let regex_start = 'prefix: {
         let Some(needle) = ascii else { break 'prefix Some(top) };
         let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+        if needle.len() > 1 {
+            // A short literal fits into one rolling ASCII-folded word. Only
+            // inspect whole hard-ended, plain rows here: the first wrapped or
+            // complex row may join a neighbour or fold Unicode, so start the
+            // original DFA at its boundary before emitting any match from it.
+            // Very narrow grids also stay entirely with the pinned iterator.
+            if needle.len() > 8 || term.columns() < 3 { break 'prefix Some(top); }
+            let key = needle.iter().fold(0u64, |n, b| (n << 8) | u64::from(b.to_ascii_lowercase()));
+            let mask = u64::MAX >> (8 * (8 - needle.len()));
+            for line in top.line.0..=end.line.0 {
+                let row = &term.grid()[Line(line)][..];
+                if row[term.last_column().0].flags.contains(Flags::WRAPLINE)
+                    || row.iter().any(|c| !c.c.is_ascii() || c.flags.intersects(wide))
+                {
+                    break 'prefix Some(Point::new(Line(line), Column(0)));
+                }
+                let mut word = 0u64;
+                for (col, cell) in row.iter().enumerate() {
+                    word = (word << 8) | u64::from((cell.c as u8).to_ascii_lowercase());
+                    // The query cannot contain NUL: a partial window cannot
+                    // compare equal. Reset after every match, even if hidden,
+                    // to consume the same non-overlapping spans as RegexIter.
+                    if word & mask == key {
+                        let lo = col + 1 - needle.len();
+                        let visible = row[lo..=col].iter().all(|c| !c.flags.contains(Flags::HIDDEN));
+                        let span = Point::new(Line(line), Column(lo))..=Point::new(Line(line), Column(col));
+                        if record(span, visible) { break 'prefix None; }
+                        word = 0;
+                    }
+                }
+            }
+            break 'prefix None;
+        }
+        // A one-byte needle cannot straddle cells, even on soft wraps.
+        let needle = needle[0];
         for line in top.line.0..=end.line.0 {
             for (col, cell) in term.grid()[Line(line)][..].iter().enumerate() {
                 if !cell.c.is_ascii() || cell.flags.intersects(wide) {
@@ -406,7 +438,8 @@ impl Query {
 
     fn census<T>(&mut self, term: &Term<T>, current: Option<&Match>) -> Option<Census> {
         let Prepared::Ready(pattern) = &mut self.prepared else { return None };
-        let ascii = match self.text.as_bytes() { [b] if b.is_ascii() => Some(*b), _ => None };
+        let bytes = self.text.as_bytes();
+        let ascii = (bytes.len() <= 8 && bytes.is_ascii()).then_some(bytes);
         Some(census(term, pattern, current, ascii))
     }
 }
