@@ -202,3 +202,37 @@ jobs:
       - name: Confirm all independent Windows gates passed on this SHA
         run: |
           Write-Host "Exact commit $env:GITHUB_SHA passed the unfiltered native workspace including all five prior Windows regression cases, targeted ConPTY I/O and geometry, synthetic pipe, staged release CLI, local ZIP verification and disposable portable install/update/rollback/removal. No system installer, interactive desktop, upload or release."
+
+      # Observe only this disposable process's window. No keys, foreground operation,
+      # mouse, screenshot, credential or installer. Missing display/geometry is NOT a pass.
+      - name: Verify one process-owned GPUI window, terminal geometry and clean close
+        timeout-minutes: 3
+        env:
+          NEW_DIGEST: ${{ steps.preview.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -IB tools/check-windows-window-probe.py WindowsWindowProbe
+          if ($LASTEXITCODE) { throw 'Portable window-receipt fixtures failed.' }
+          # The earlier build's SHA-256, not a path or digest chosen by the probe.
+          $lines = @(python -IB tools/windows-window-probe.py --candidate-sha256 $env:NEW_DIGEST)
+          if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 1) {
+            throw 'No native application window receipt; a missing desktop or timed-out phase is not a pass.'
+          }
+          $pair = '([1-9][0-9]{0,4})x([1-9][0-9]{0,4})'
+          $triple = $pair + '>' + $pair + '>' + $pair
+          $pattern = '^PURRMINAL_WINDOW_OK sha=' + [regex]::Escape($env:GITHUB_SHA) + ' client=' + $triple + ' child_cells=' + $triple + ' close=0$'
+          $m = [regex]::Match([string]$lines[0], $pattern)
+          if (!$m.Success) { throw 'Malformed or wrong-commit native window receipt.' }
+          # Both axes must shrink, then exactly recover, for client AND child console.
+          foreach ($i in @(1, 2, 7, 8)) {
+            $before = [int]$m.Groups[$i].Value
+            $small = [int]$m.Groups[($i + 2)].Value
+            $restored = [int]$m.Groups[($i + 4)].Value
+            if ($before -gt 65535 -or $small -ge $before -or $restored -ne $before) {
+              throw 'Incomplete shrink/restore evidence.'
+            }
+          }
+          if ([int]$m.Groups[7].Value -eq 80 -and [int]$m.Groups[8].Value -eq 24) { throw 'Provisional initial grid.' }
+          Write-Host $lines[0]
+          Write-Host 'Native HWND and child terminal geometry only; no visible-pixel, foreground, keyboard or IME evidence.'
