@@ -31,6 +31,22 @@ and [terminal tab creation](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-
 设为 `true` 时保留配置名称；显式设为 `false` 或 `null` 时允许 Shell 更新标题。
 父分组和自动生成的默认 Shell 不参与继承。
 
+## Keeping local tabs after the shell exits / 本地 Shell 退出后保留标签页
+
+For saved local profiles, **When a session ends** follows the profile, its
+direct group ID, then the global local-profile defaults. `keep` retains the
+ended tab and its output; `close` or `auto` closes a normally exited local
+shell. Without a setting the default is `auto`. Explicit `null` masks any
+inherited value and keeps the tab, matching [Tabby's close condition](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-terminal/src/api/baseTerminalTab.component.ts#L795-L810)
+and [local exit handling](https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-local/src/components/terminalTab.component.ts#L121-L127).
+Unknown values, a hidden YAML setting, or `reconnect` on a local shell
+produce a warning and keep the tab open rather than discard output. This
+does not relaunch anything or affect remote profiles or the generated shell.
+
+本地配置现在会继承直属分组或全局的“会话结束时”设置。选“保留”后，
+Shell 退出不会清掉标签页和输出；显式 `null` 同样保留。无法识别的值
+会提示并保留标签页，不会自动重启程序。
+
 ## SSH profiles
 
 `purrminal-config-import` refuses to convert a profile with an active

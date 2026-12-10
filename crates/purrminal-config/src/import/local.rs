@@ -1,40 +1,67 @@
-use super::{ConfigError, Importer, LocalOptions, ProfileOptionFields};
+use super::{ConfigError, Importer, LocalOptions, ProfileOptionFields, SessionEndBehavior};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 
-/// A profile-level display preference, NOT a launch option. ConfigProxy
-/// exposes an explicit null leaf, and Tabby's title guard treats it as false.
-pub(super) fn fixed_title(
-    profile: &Value, group: Option<&Value>, globals: Option<&Value>, uncertain_group: bool,
-) -> Result<bool, ()> {
-    fn setting(mut map: Option<&Value>, path: &[&str]) -> Result<Option<bool>, ()> {
-        for key in path {
-            let Some(parent) = map.filter(|v| !v.is_null()) else { return Ok(None) };
-            let plain = parent.as_mapping().ok_or(())?;
-            map = plain.get(*key);
-            // serde_yaml leaves merges unexpanded. An explicit key still wins;
-            // a hidden key must not silently fall through to a lower default.
-            if map.is_none() && plain.contains_key("<<") {
-                return Err(());
+/// Profile-level tab preferences, not launch options. Tabby's ConfigProxy
+/// distinguishes an explicitly null leaf from a missing one.
+pub(super) struct TabPreferences<'a> {
+    pub profile: &'a Value,
+    pub group: Option<&'a Value>,
+    pub globals: Option<&'a Value>,
+    pub uncertain_group: bool,
+}
+
+impl TabPreferences<'_> {
+    fn field(&self, key: &str) -> Result<Option<&Value>, ()> {
+        fn lookup<'a>(mut map: Option<&'a Value>, path: &[&str]) -> Result<Option<&'a Value>, ()> {
+            for key in path {
+                let Some(parent) = map.filter(|v| !v.is_null()) else { return Ok(None) };
+                let plain = parent.as_mapping().ok_or(())?;
+                map = plain.get(*key);
+                // An explicit leaf wins over an unexpanded YAML merge; an
+                // absent leaf behind one is not a reason to try a lower layer.
+                if map.is_none() && plain.contains_key("<<") {
+                    return Err(());
+                }
             }
+            Ok(map)
         }
-        match map {
-            None => Ok(None),
-            Some(Value::Null) => Ok(Some(false)),
-            Some(Value::Bool(fixed)) => Ok(Some(*fixed)),
+        if let Some(v) = lookup(Some(self.profile), &[key])? {
+            return Ok(Some(v));
+        }
+        if self.uncertain_group {
+            return Err(());
+        }
+        if let Some(v) = lookup(self.group, &["defaults", "local", key])? {
+            return Ok(Some(v));
+        }
+        lookup(self.globals, &["local", key])
+    }
+
+    pub(super) fn fixed_title(&self) -> Result<bool, ()> {
+        match self.field("disableDynamicTitle")? {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(v)) => Ok(*v),
             _ => Err(()),
         }
     }
-    if let Some(fixed) = setting(Some(profile), &["disableDynamicTitle"])? {
-        return Ok(fixed);
+
+    pub(super) fn session_end(&self) -> Result<SessionEndBehavior, ()> {
+        use SessionEndBehavior::*;
+        match self.field("behaviorOnSessionEnd")? {
+            None => Ok(Auto),
+            // A local Tabby tab closes on 'close' or 'auto', not on null.
+            Some(Value::Null) => Ok(Keep),
+            Some(v) => match v.as_str() {
+                Some("auto") => Ok(Auto),
+                Some("close") => Ok(Close),
+                Some("keep") => Ok(Keep),
+                // Reconnect is offered for connectable profiles, not local shells.
+                // Never silently discard the ended shell's scrollback.
+                _ => Err(()),
+            },
+        }
     }
-    if uncertain_group {
-        return Err(());
-    }
-    if let Some(fixed) = setting(group, &["defaults", "local", "disableDynamicTitle"])? {
-        return Ok(fixed);
-    }
-    Ok(setting(globals, &["local", "disableDynamicTitle"])?.unwrap_or(false))
 }
 
 impl ProfileOptionFields<'_> {

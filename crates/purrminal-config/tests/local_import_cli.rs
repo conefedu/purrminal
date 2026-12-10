@@ -240,3 +240,69 @@ profiles:
     assert!(!warnings.contains("PRIVATE"));
     assert!(!report.config.to_toml_string().unwrap().contains("PRIVATE"));
 }
+
+#[test]
+fn local_tab_end_behavior_resolves_before_native_config_is_written() {
+    use purrminal_config::SessionEndBehavior::{Auto, Close, Keep, Reconnect};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("in.yaml");
+    let dest = temp.path().join("out.toml");
+    let yaml = b"version: 8
+profileDefaults: {local: {behaviorOnSessionEnd: keep}}
+groups:
+  - {id: direct, name: Display, defaults: {local: {behaviorOnSessionEnd: close}}}
+  - {id: child, parentGroupId: direct}
+profiles:
+  - {type: local, id: inherited}
+  - {type: local, id: group, group: direct}
+  - {type: local, id: override, group: direct, behaviorOnSessionEnd: auto}
+  - {type: local, id: 'null', group: direct, behaviorOnSessionEnd: null}
+  - {type: local, id: child, group: child}
+  - {type: local, id: display, group: Display}
+  - {type: local, id: wrong-scope, options: {behaviorOnSessionEnd: close}}
+  - {type: telnet, id: remote, behaviorOnSessionEnd: reconnect, options: {host: example.invalid}}
+";
+    fs::write(&source, yaml).unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path()).args(args).output().unwrap();
+    let stdout = run(&["in.yaml", "-"]);
+    assert!(stdout.status.success(), "{:?}", stdout.stderr);
+    assert!(stdout.stderr.is_empty(), "{:?}", stdout.stderr);
+    let cfg = Config::from_toml_str(std::str::from_utf8(&stdout.stdout).unwrap()).unwrap();
+    for (id, expected) in [
+        ("inherited", Keep), ("group", Close), ("override", Auto), ("null", Keep),
+        ("child", Keep), ("display", Keep), ("wrong-scope", Keep),
+        ("remote", Reconnect), ("local:default", Auto),
+    ] {
+        assert_eq!(cfg.profile(id).unwrap().behavior_on_session_end, expected, "{id}");
+    }
+    assert!(!dest.exists());
+    fs::write(&dest, b"# keep my current config").unwrap();
+    assert!(!run(&["in.yaml", "out.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), b"# keep my current config");
+    assert!(run(&["--force", "in.yaml", "out.toml"]).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), stdout.stdout);
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+}
+
+#[test]
+fn local_tab_end_behavior_warns_only_if_the_effective_setting_is_unusable() {
+    use purrminal_config::SessionEndBehavior::{Auto, Close, Keep};
+    for (global, group, profile, expected, warning) in [
+        ("{}", "{}", "", Auto, false),
+        ("{local: {behaviorOnSessionEnd: close}}", "{local: {behaviorOnSessionEnd: null}}", "", Keep, false),
+        ("{local: {behaviorOnSessionEnd: PRIVATE_VALUE}}", "{}", "", Keep, true),
+        ("{local: {behaviorOnSessionEnd: PRIVATE_VALUE}}", "{local: {behaviorOnSessionEnd: close}}", "", Close, false),
+        ("{}", "{local: {<<: {behaviorOnSessionEnd: keep}}}", "", Keep, true),
+        ("{}", "{local: {<<: {behaviorOnSessionEnd: keep}}}", ", behaviorOnSessionEnd: auto", Auto, false),
+        ("{}", "{}", ", behaviorOnSessionEnd: reconnect", Keep, true),
+    ] {
+        let yaml = format!("version: 8\nprofileDefaults: {global}\ngroups: [{{id: g, defaults: {group}}}]\nprofiles: [{{type: local, id: p, group: g{profile}}}]\n");
+        let (cfg, _, stderr) = convert_selection(&yaml);
+        assert_eq!(cfg.profile("p").unwrap().behavior_on_session_end, expected);
+        assert_eq!(stderr.contains("behaviorOnSessionEnd"), warning, "{stderr}");
+        assert!(!stderr.contains("PRIVATE_VALUE"));
+        assert!(!cfg.to_toml_string().unwrap().contains("PRIVATE_VALUE"));
+    }
+}
