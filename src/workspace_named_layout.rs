@@ -28,6 +28,10 @@ pub(super) struct Catalog {
     visible: Vec<Record>,
     /// An independent failed open can invalidate a discovery still in flight.
     invalidations: u64,
+    // One foreground mixed review at a time (named_layout_busy). Watch its exact
+    // selected record, not the whole catalog, until the read-only callback returns.
+    #[cfg(target_os = "linux")]
+    reviewing: Option<Result<Record, &'static str>>,
 }
 
 impl Catalog {
@@ -36,14 +40,44 @@ impl Catalog {
     }
 
     fn seed(&mut self) {
+        // A new command palette supersedes an outstanding preview from the old one.
+        // Ordinary window focus changes alone need not erase a read-only snapshot.
+        #[cfg(target_os = "linux")]
+        { self.reviewing = None; }
         self.visible.clear();
         if let Some(Ok(records)) = &self.latest {
             self.visible.extend_from_slice(records);
         }
     }
 
+    /// Begin only for the exact record still present in the most recent discovery.
+    /// The frozen visible palette row alone is not proof of freshness.
+    #[cfg(target_os = "linux")]
+    fn begin_mixed_review(&mut self, record: &Record) -> Result<(), &'static str> {
+        let Some(Ok(latest)) = &self.latest else { return Err(STORE_UNAVAILABLE); };
+        if !latest.contains(record) { return Err(LAYOUT_CHANGED); }
+        self.reviewing = Some(Ok(record.clone()));
+        Ok(())
+    }
+
+    /// None means that the caller's palette was replaced; discard its feedback.
+    #[cfg(target_os = "linux")]
+    fn finish_mixed_review(&mut self) -> Option<Result<(), &'static str>> {
+        self.reviewing.take().map(|state| state.map(drop))
+    }
+
     /// Returns whether palette rows, or the availability notice, changed.
     fn apply(&mut self, read: Result<Vec<Record>, saved::Error>, palette_open: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(Ok(selected)) = &self.reviewing {
+            // Latch the first observed drift, even if a later scan restores the
+            // original bytes. Unrelated names and harmless reordering do not count.
+            match &read {
+                Err(_) => self.reviewing = Some(Err(STORE_UNAVAILABLE)),
+                Ok(records) if !records.contains(selected) => self.reviewing = Some(Err(LAYOUT_CHANGED)),
+                _ => {}
+            }
+        }
         let status_changed = self.unavailable() != read.is_err();
         let before = self.visible.len();
         match &read {
@@ -443,7 +477,11 @@ impl Workspace {
         if let Err(e) = mixed::review(&self.config, true, &record) { self.named_warning(e, cx); return; }
         let Some(source) = self.tabs.active().map(|t| (t.id, t.focused)) else { return; };
         let generation = self.config_generation;
-        let revision = (source.0, source.1, generation, self.named_layout_catalog.invalidations);
+        if let Err(reason) = self.named_layout_catalog.begin_mixed_review(&record) {
+            self.named_warning(reason, cx);
+            return;
+        }
+        let revision = (source.0, source.1, generation);
         self.named_layout_busy = true;
         let check = cx.background_executor().spawn(async move {
             verify_record(&path, &record)?;
@@ -455,13 +493,15 @@ impl Workspace {
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.named_layout_busy = false;
                 if let Err(StageError::Catalog(e)) = &result { ws.apply_named_layout_read(Err(*e), cx); }
+                let Some(catalog_status) = ws.named_layout_catalog.finish_mixed_review() else { return; };
                 let Some(current) = ws.tabs.active().map(|t| (t.id, t.focused)) else { return; };
                 if !window.is_window_active() || ws.config_generation != generation || current != source { return; }
+                if let Err(reason) = catalog_status { ws.named_warning(reason, cx); return; }
                 match result {
                     Ok((r, prepared)) => {
-                        let observed = (current.0, current.1, ws.config_generation, ws.named_layout_catalog.invalidations);
-                        if prepared.confirm(&observed).is_err() {
-                            ws.named_warning(STORE_UNAVAILABLE, cx);
+                        let observed = (current.0, current.1, ws.config_generation);
+                        if let Err(reason) = prepared.confirm(&observed) {
+                            ws.named_warning(reason, cx);
                             return;
                         }
                         let outline = mixed::outline(&r, ws.tr("Local"));
@@ -639,6 +679,84 @@ mod tests {
         assert_eq!(state.visible, [changed.clone()]);
         state.seed();
         assert_eq!(state.visible, [changed]);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod catalog_review {
+        use super::*;
+
+        fn recipe(name: &str, focus: usize) -> Record {
+            Record { name: name.into(), focus, root: Node::Split {
+                vertical: false, ratio: 0.5,
+                first: Box::new(Node::Leaf { profile: None, fingerprint: Some("a".repeat(64)), cwd: "/".into() }),
+                second: Box::new(Node::SshRef { profile_ref: "b".repeat(64), fingerprint: "c".repeat(64) }),
+            } }
+        }
+
+        #[::core::prelude::v1::test]
+        fn an_old_visible_row_cannot_start_a_review_after_a_healthy_replacement_or_deletion() {
+            let original = recipe("Mix", 0);
+            for new_catalog in [vec![recipe("Mix", 1)], vec![]] {
+                let mut state = Catalog::default();
+                state.apply(Ok(vec![original.clone()]), false);
+                state.seed();
+                state.apply(Ok(new_catalog), true);
+                assert_eq!(state.visible, [original.clone()]);
+                assert_eq!(state.begin_mixed_review(&original), Err(LAYOUT_CHANGED));
+                assert_eq!(state.finish_mixed_review(), None);
+            }
+        }
+
+        #[::core::prelude::v1::test]
+        fn observed_same_name_drift_or_removal_stays_revoked_after_restoration() {
+            let original = recipe("Mix", 0);
+            let mut changed = original.clone();
+            let Node::Split { second, .. } = &mut changed.root else { unreachable!() };
+            let Node::SshRef { fingerprint, .. } = second.as_mut() else { unreachable!() };
+            *fingerprint = "d".repeat(64);
+            for new_catalog in [vec![changed], vec![]] {
+                let mut state = Catalog::default();
+                state.apply(Ok(vec![original.clone()]), true);
+                state.begin_mixed_review(&original).unwrap();
+                state.apply(Ok(new_catalog), false);
+                state.apply(Ok(vec![original.clone()]), false);
+                assert_eq!(state.finish_mixed_review(), Some(Err(LAYOUT_CHANGED)));
+                // A fresh deliberate selection may inspect the restored record.
+                state.begin_mixed_review(&original).unwrap();
+                assert_eq!(state.finish_mixed_review(), Some(Ok(())));
+            }
+        }
+
+        #[::core::prelude::v1::test]
+        fn unrelated_catalog_changes_do_not_revoke_the_selected_preview() {
+            let selected = recipe("Mix", 0);
+            let other = recipe("Other", 0);
+            let mut state = Catalog::default();
+            state.apply(Ok(vec![selected.clone(), other.clone()]), true);
+            state.begin_mixed_review(&selected).unwrap();
+            state.apply(Ok(vec![other, selected.clone(), recipe("New", 1)]), false);
+            state.apply(Ok(vec![recipe("Other", 1), selected]), false);
+            assert_eq!(state.finish_mixed_review(), Some(Ok(())));
+            assert_eq!(state.finish_mixed_review(), None);
+        }
+
+        #[::core::prelude::v1::test]
+        fn failed_reads_stay_unavailable_but_a_new_palette_silently_supersedes_its_old_review() {
+            let selected = recipe("Mix", 0);
+            let mut state = Catalog::default();
+            assert_eq!(state.begin_mixed_review(&selected), Err(STORE_UNAVAILABLE));
+            state.apply(Ok(vec![selected.clone()]), true);
+            state.begin_mixed_review(&selected).unwrap();
+            state.apply(Err(saved::Error::Io), false);
+            state.apply(Ok(vec![selected.clone()]), true);
+            assert_eq!(state.finish_mixed_review(), Some(Err(STORE_UNAVAILABLE)));
+
+            state.begin_mixed_review(&selected).unwrap();
+            state.seed(); // toggle_palette opened a new interaction, not an ordinary read
+            assert_eq!(state.finish_mixed_review(), None);
+            state.begin_mixed_review(&selected).unwrap();
+            assert_eq!(state.finish_mixed_review(), Some(Ok(())));
+        }
     }
 
     #[::core::prelude::v1::test]
