@@ -202,8 +202,7 @@ pub(crate) fn read_preview(path: &Path) -> Result<ImportPreview, ReadError> {
         _ => ReadError::InvalidYaml,
     })?;
     let issues = report.config.validate();
-    let rows = report.config.profiles.iter().enumerate()
-        .filter(|(_, p)| report.fallback_added.as_deref() != Some(p.id.as_str()));
+    let rows = report.source_profile_rows();
     let total = rows.clone().count();
     let rows = rows
         .take(MAX_ROWS)

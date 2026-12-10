@@ -93,7 +93,7 @@ fn main() -> ExitCode {
     }
     eprintln!(
         "imported {} profiles, {} groups, {} hotkey overrides into {}",
-        report.config.profiles.len(),
+        report.source_profile_rows().count(),
         report.config.groups.len(),
         report.config.hotkeys.len(),
         out.display()

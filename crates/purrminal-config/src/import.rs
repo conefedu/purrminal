@@ -151,6 +151,18 @@ pub struct ImportReport {
     pub skipped_profiles: Vec<String>,
 }
 
+impl ImportReport {
+    /// Rows from the source in a fresh import report, with their output config indices.
+    /// These are not YAML row numbers or persistent origin metadata.
+    /// Excludes only the shell this conversion added. A source row with an allocated
+    /// ID still counts; neither that ID nor a literal ID proves identity across devices.
+    pub fn source_profile_rows(&self) -> impl Iterator<Item = (usize, &Profile)> + Clone + '_ {
+        let fallback = self.fallback_added.as_deref();
+        self.config.profiles.iter().enumerate()
+            .filter(move |(_, profile)| Some(profile.id.as_str()) != fallback)
+    }
+}
+
 /// Before migration, Tabby replaces the outer document with the config
 /// inside its vault when `encrypted` is set. Outer profile-like fields are
 /// not a plaintext fallback. A separate credentials vault in an otherwise
