@@ -10,6 +10,30 @@ Purrminal is a from-scratch Rust rewrite using GPUI (Zed's UI framework),
 Priority / 优先级: **P0** = MVP, **P1** = next, **P2** = later, **P3** = maybe never.
 Status / 状态: ✅ done · 🟡 partial · ⬜ not started
 
+## 发布前优先补哪三条用户路径？
+
+以下按用户迁移后的影响排序，不是完成率。查的是 Purrminal `84c0ff5`，对照 [Tabby v1.0.238 固定源码](https://github.com/Eugeny/tabby/tree/54869e108aaa336fdd01bc4de5b160fd8feccf7b)，不是页首较新的架构参考版本。下方旧表的空白列不表示“未实现”。[三平台验收记录](RELEASE-READINESS.md)对应候选 `7bf54fb`；随后的 `84c0ff5` 只补文档。
+
+1. **保存本地与 SSH 混合分屏，第二天按原布局打开。** Tabby 的[命名布局](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/profiles.ts#L37-L56)保存不带会话内容的模板；[恢复逻辑](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/components/splitTab.component.ts#L1041-L1066)按类型还原子窗格，[SSH 标签](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-ssh/src/components/sshTab.component.ts#L195-L209)也有自己的恢复信息。Purrminal 的[命名布局](../src/workspace_named_layout.rs)仅支持 Linux 本地窗格；[单独的 YAML 布局导入](usage.md#import-a-tabby-local-split-as-a-purrminal-layout-linux)保留部分结构，但明确把可导入的窗格映射到内置 shell。
+
+   **验收：** Ubuntu/X11 上用一个本地 shell 和一个已保存的回环 SSH 配置，保存、重启、显式重开，核对比例、焦点及两个不同的子会话。保存时不发起新连接；删除或替换连接配置后，不能误开同名配置、退回本地 shell 或改写原模板。先验原生布局，再单列 Tabby 导入；两者都不同于自动恢复上次会话。
+
+2. **将桌面配置从 A 同步到 B，不用逐机导入。** Tabby 可[选择远端配置并上传、下载](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-settings/src/components/configSyncSettingsTab.component.pug#L39-L108)；[同步服务](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-settings/src/services/configSync.service.ts#L87-L135)区分本地连接设置与可同步内容。Purrminal 有离线导入和[本地凭据库](../crates/purrminal-vault/src/lib.rs)，但在[设置入口](../src/settings_view.rs)与[配置模型](../crates/purrminal-config/src/model.rs)未找到桌面同步流程。
+
+   **验收：** 用两个临时配置目录和本地测试服务，同步一项外观设置及一个不含凭据的配置；检查取消、断线或两端同时修改不会静默覆盖，范围外的设置和凭据不传输。模拟服务只验证客户端；宣称与 Tabby Web 互通，还需固定服务版本的实际往返。能同步配置不等于能在浏览器运行终端。
+
+3. **找到一个扩展，安装、更新、卸载，再重启。** Tabby 的[插件管理器](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-plugin-manager/src/services/pluginManager.service.ts#L27-L107)区分可发现与已安装的软件包，支持按版本安装和卸载。Purrminal [明确不能运行原版插件](../README.md)。内置配色和原生协议模块不是插件宿主。
+
+   **验收：** 可先用本地、无脚本的测试主题包走通两个版本的安装、切换和移除；损坏的更新不影响原主题，重启后已移除的主题不再出现。即使通过也只算声明式主题管理；原版插件兼容还须列明支持哪些接口，用具名样本验证加载、行为和故障隔离，不能泛称兼容 npm/Angular 插件。
+
+### 哪些发布阻断现在就能验？
+
+| 验收对象 | 现有基础设施能做什么 | 不能据此关闭什么 |
+|---|---|---|
+| 中文输入不串到相邻窗格 | Ubuntu 私有 Xvfb 配齐 Fcitx5 Pinyin、CJK 字体与 UTF-8 环境后，使用[真实拼音测试](../tools/check-linux-pinyin.sh)，分别记录普通构建与补丁版在提交、取消和焦点切换时两个子进程收到的字节；补丁版要求 `PURRMINAL_PINYIN_REQUIRE_FOCUS_RESET=1`。 | [使用说明](usage.md#native-linux-verification--原生-linux-验收)记录了普通 X11 构建未完成的组字可能落入新窗格。R21 的分屏/缩放不是 IME 验收；Wayland、Windows、macOS 仍需真实输入环境，粘贴或模拟回调不能替代。 |
+| 模板、配置、已安装项不被误替换 | 现有 Ubuntu/X11 加 OpenSSH 回环可验第 1 项；临时目录、假数据和受控本地服务可先验第 2、3 项的冲突与回退。以上是下一步，不是已通过记录。 | 协议回环不能证明原生桌面交互；离线样本不能证明外部服务或原版插件兼容。 |
+| 按平台交付 | [同一 SHA 的三平台验收](native-qualification.md)已覆盖原生回归；Windows x64 和 macOS ARM64 还实测了临时目录内两个便携包的升级、回滚与移除。 | 不是系统安装器、正式签名/公证或已公开产物；也不替代真实 Windows/macOS 桌面、Intel Mac 或物理串口的验收。 |
+
 ## Architecture mapping / 架构对照
 
 | Tabby (TS) | Purrminal (Rust) |
