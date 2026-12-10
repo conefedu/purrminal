@@ -231,7 +231,13 @@ with an optional 7% wash. Do not add whiskers, mouths, gradients or tilt.
   position, and a clickable UI theme chip (≥720px).
 - **Home** (Ctrl+Shift+H, the tab-bar mark, or `PURRMINAL_HOME=1`): blueprint
   grid, hero mark and wordmark, six action cards with shortcuts, profiles list,
-  live system readouts and theme cards. Esc returns to the session; plain typing
+  live system readouts and theme cards. The sidebar's **Preview profiles** rows open a
+  read-only connection plan, not a command or connection. Use **Back to profiles → Open
+  selected** to launch, or use the **Open profile** card directly. Duplicate IDs are
+  not actionable, including duplicates outside the first five rows. With Settings enabled,
+  **Preview Tabby YAML** focuses **Choose YAML** without reading a file, changing settings,
+  or starting a connection. The dialog opens only on a second, explicit action.
+  Esc returns to the session; plain typing
   is not sent to the hidden terminal while Home is open. Any action closes it.
 - **Component gallery** (Ctrl+Shift+G, the Home card, or
   `PURRMINAL_GALLERY=1`): every token and component in the current theme.

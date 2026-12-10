@@ -25,9 +25,11 @@ const GROUPS: &[(Section, &[(&str, &str)])] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hit { section: Section, label: Option<&'static str> }
 
+const TABBY_PREVIEW_HIT: Hit = Hit { section: Section::Profiles, label: Some(PREVIEW_TABBY) };
+
 impl Hit {
     fn landing(self) -> SettingsControl {
-        if self.section == Section::Profiles && self.label == Some(PREVIEW_TABBY) {
+        if self == TABBY_PREVIEW_HIT {
             SettingsControl::ChoosePreview
         } else {
             SettingsControl::Section(Section::ALL.iter().position(|s| *s == self.section)
@@ -109,12 +111,24 @@ impl SettingsView {
         window.focus(&self.finder_input);
         cx.notify();
     }
+    // Both Home and a matching finder result land on a control. Neither selects a file.
+    fn land_on_hit(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_section(hit.section, cx);
+        window.focus(self.control_focus(hit.landing()));
+        self.reveal_control = true;
+        cx.notify();
+    }
+
+    pub(crate) fn focus_tabby_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_find_section() && !self.finding_section() {
+            self.land_on_hit(TABBY_PREVIEW_HIT, window, cx);
+        }
+    }
+
     fn finish_finder(&mut self, choice: Option<Hit>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(finder) = self.finder.take() else { return; };
-        let focus = if let Some(hit) = choice {
-            self.set_section(hit.section, cx);
-            Some(hit.landing())
-        } else if finder.return_to == Some(SettingsControl::ClearPreview) && !self.preview.can_clear() {
+        if let Some(hit) = choice { return self.land_on_hit(hit, window, cx); }
+        let focus = if finder.return_to == Some(SettingsControl::ClearPreview) && !self.preview.can_clear() {
             // A chooser can finish empty while the finder is open.
             Some(SettingsControl::ChoosePreview)
         } else { finder.return_to };
@@ -201,7 +215,7 @@ impl SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{find, Finder, Section, SettingsControl, Locale};
+    use super::{find, Finder, Section, SettingsControl, Locale, TABBY_PREVIEW_HIT};
     #[test]
     fn all_sections_exposed_once_in_nav_order_and_empty_finder_preserves_current() {
         assert_eq!(find("   ").iter().map(|h| h.section).collect::<Vec<_>>(), Section::ALL);
@@ -225,7 +239,9 @@ mod tests {
     }
     #[test]
     fn explicit_preview_match_focuses_choose_without_starting_it() {
+        assert_eq!(TABBY_PREVIEW_HIT.landing(), SettingsControl::ChoosePreview);
         for q in ["Tabby YAML", "导入", "迁移", "profiles import"] {
+            assert!(find(q).contains(&TABBY_PREVIEW_HIT));
             let mut f = Finder::new(Section::Appearance, None);
             assert!(f.entry.insert(q));
             f.changed();

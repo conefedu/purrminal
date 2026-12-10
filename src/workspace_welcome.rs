@@ -9,17 +9,36 @@ use purrminal_config::ProfileKind;
 
 pub(super) const HOME_ENV: &str = "PURRMINAL_HOME";
 
-fn profile_glyph(p: &Profile) -> (&'static str, String, &'static str) {
-    match &p.kind {
-        ProfileKind::Local(o) => ("LC", if o.command.is_empty() { "Login shell".into() } else { o.command.clone() }, "LOCAL"),
-        ProfileKind::Ssh(o) => (
-            "SH",
-            if o.user.is_empty() { format!("{}:{}", o.host, o.port) } else { format!("{}@{}:{}", o.user, o.host, o.port) },
-            "SSH",
-        ),
-        ProfileKind::Serial(o) => ("SR", format!("{} · {} baud", o.port, o.baudrate), "SERIAL"),
-        ProfileKind::Telnet(o) => ("TN", format!("{}:{}", o.host, o.port), "TELNET"),
+/// A Home shortcut holds identity, not a launchable profile or connection details.
+struct HomeReview {
+    id: String,
+    config_generation: u64,
+}
+
+impl HomeReview {
+    fn select(&self, picker: &mut ProfilePicker, current_generation: u64) -> bool {
+        if self.config_generation != current_generation { return false; }
+        // The chooser can insert a synthetic default before the saved rows.
+        // Find the exact ID, not a display name or position on the Home panel.
+        let row = picker.rows().find(|(_, p)| p.id == self.id).map(|(row, _)| row);
+        let Some(row) = row.filter(|row| picker.profile(*row).is_some()) else { return false; };
+        picker.select_row(row);
+        picker.selected_row() == Some(row)
     }
+}
+
+fn home_profile_kind(profile: &Profile) -> (&'static str, &'static str) {
+    match &profile.kind {
+        ProfileKind::Local(_) => ("LC", "LOCAL"),
+        ProfileKind::Ssh(_) => ("SH", "SSH"),
+        ProfileKind::Serial(_) => ("SR", "SERIAL"),
+        ProfileKind::Telnet(_) => ("TN", "TELNET"),
+    }
+}
+
+fn home_profile_title(profile: &Profile, locale: Locale) -> String {
+    crate::profile_preview_model::clean_label(&profile.name, None)
+        .unwrap_or_else(|| locale.text("Unnamed profile").to_owned())
 }
 
 impl Workspace {
@@ -91,6 +110,33 @@ impl Workspace {
             self.gallery_subscription = None;
             self.focus_active(window, cx);
             cx.notify();
+        }
+    }
+
+    fn review_home_profile(&mut self, choice: &HomeReview, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.home || self.profile_picker.is_some() || choice.config_generation != self.config_generation {
+            return;
+        }
+        // Do not dispatch NewTab or run captured options. Only the chooser can subsequently open it.
+        self.home = false;
+        self.toggle_profile_picker(window, cx);
+        let selected = self.profile_picker.as_mut().is_some_and(|p| choice.select(p, self.config_generation));
+        if !selected {
+            self.dismiss_profile_picker();
+            self.open_home(cx);
+            return;
+        }
+        self.picker_query_changed(cx);
+        self.preview_picker_row(self.picker_generation, window, cx);
+    }
+
+    #[cfg(feature = "settings-ui")]
+    fn review_tabby_from_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.home || self.settings.is_some() { return; }
+        self.home = false;
+        self.toggle_settings(window, cx);
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |view, cx| view.focus_tabby_preview(window, cx));
         }
     }
 
@@ -196,7 +242,7 @@ impl Workspace {
                 this.close_home(window, cx);
                 this.dispatch(Action::NewTab, window, cx);
             }).into_any_element(),
-            self.welcome_card("home-profiles", "⌁", self.tr("Open profile"), self.tr("SSH, serial, telnet and local"), None, false, cx, |this, window, cx| {
+            self.welcome_card("home-profiles", "⌁", self.tr("Open profile"), self.tr("Choose a profile, then open it"), None, false, cx, |this, window, cx| {
                 this.close_home(window, cx);
                 this.dispatch(Action::ProfileSelector, window, cx);
             }).into_any_element(),
@@ -216,44 +262,41 @@ impl Workspace {
                 this.open_gallery(window, cx);
             }).into_any_element(),
         ];
-        let mut profiles: Vec<Profile> = self.config.profiles.iter().take(5).cloned().collect();
-        if profiles.is_empty() {
-            profiles.push(self.config.default_profile());
-        }
-        let default_id = self.config.default_profile().id;
-        let rows: Vec<_> = profiles
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let (g, sub, kind) = profile_glyph(&p);
-                let selected = p.id == default_id;
-                let meta = if selected { format!("{kind} · DEFAULT") } else { kind.to_string() };
-                list_row(("home-profile", i), g, p.name.clone(), sub, meta, selected).on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_home(window, cx);
-                    this.new_tab(p.clone(), window, cx);
-                }))
-            })
-            .collect();
+        let default = self.config.default_profile();
+        let profiles = if self.config.profiles.is_empty() { std::slice::from_ref(&default) }
+            else { &self.config.profiles[..self.config.profiles.len().min(5)] };
+        let rows: Vec<_> = profiles.iter().enumerate().map(|(i, p)| {
+            let (glyph, kind) = home_profile_kind(p);
+            let unique = self.config.resolve_profile(&p.id).is_ok();
+            let selected = p.id == default.id && unique;
+            let meta = if selected { format!("{kind} · {}", self.tr("Default")) } else { kind.to_owned() };
+            let subtitle = self.tr(if unique { "Preview plan" } else { "Duplicate ID · choose a unique profile" });
+            let row = list_row(("home-profile", i), glyph, home_profile_title(p, self.locale()), subtitle, meta, selected);
+            if !unique { return row.cursor_default().opacity(0.65); }
+            let choice = HomeReview { id: p.id.clone(), config_generation: self.config_generation };
+            row.on_click(cx.listener(move |this, _, window, cx| this.review_home_profile(&choice, window, cx)))
+        }).collect();
         let themes: Vec<_> = UiTheme::ALL.into_iter().map(|t| self.theme_card(t, cx)).collect();
         let a = &self.config.appearance;
         let tabs_open = self.tabs.len();
+        let hero_header = div().flex().flex_row().flex_wrap().items_center().gap(px(10.))
+            .child(text_style(div(), typ::MICRO).text_color(rgb(c.accent)).child("PRM·00"))
+            .child(text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(caps(self.tr("Session console"))))
+            .child(div().flex_1().h(px(1.)).bg(rgb(c.line)));
+        #[cfg(feature = "settings-ui")]
+        let hero_header = hero_header.child(
+            button("home-tabby-preview", self.tr("Preview Tabby YAML"), ButtonKind::Secondary)
+                .size(ButtonSize::Small).on(c.canvas).build()
+                .tooltip(tooltip(self.tr("Choose or drop a YAML file. Preview only: no settings change and no connection opens."), None))
+                .on_click(cx.listener(|this, _, window, cx| this.review_tabby_from_home(window, cx))),
+        );
         let hero = div()
             .relative()
             .flex()
             .flex_col()
             .gap(px(22.))
             .p(px(28.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(text_style(div(), typ::MICRO).text_color(rgb(c.accent)).child("PRM·00"))
-                    .child(text_style(div(), typ::MICRO).text_color(rgb(c.text_faint)).child(caps(self.tr("Session console"))))
-                    .child(div().flex_1().h(px(1.)).bg(rgb(c.line)))
-                    .child(badge_on(format!("v{}", env!("CARGO_PKG_VERSION")), Tone::Accent, c.canvas)),
-            )
+            .child(hero_header.child(badge_on(format!("v{}", env!("CARGO_PKG_VERSION")), Tone::Accent, c.canvas)))
             .child(
                 div()
                     .flex()
@@ -304,7 +347,7 @@ impl Workspace {
             .bg(rgb(c.surface))
             .border_l_1()
             .border_color(rgb(c.line))
-            .child(section_header("01", self.tr("Profiles"), format!("{:02}", self.config.profiles.len().max(1))))
+            .child(section_header("01", self.tr("Preview profiles"), format!("{:02}", self.config.profiles.len().max(1))))
             .child(panel(Cuts::diagonal(cut::MD), c.surface, c.surface, elevation::FLAT).flex().flex_col().overflow_hidden().children(rows))
             .child(section_header("02", self.tr("System"), "LIVE"))
             .child(
@@ -388,4 +431,65 @@ fn blueprint_grid() -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+#[cfg(test)]
+mod home_profile_tests {
+    use super::{home_profile_kind, home_profile_title, Config, HomeReview, Locale, Profile, ProfileKind, ProfilePicker};
+    use purrminal_config::{LocalOptions, SshOptions};
+
+    fn local(id: &str, name: &str) -> Profile {
+        Profile::new(id, name, ProfileKind::Local(LocalOptions { command: "private-program".into(), ..Default::default() }))
+    }
+    fn remote(id: &str, name: &str) -> Profile {
+        Profile::new(id, name, ProfileKind::Ssh(SshOptions {
+            user: "private-user".into(), host: "private-host.invalid".into(), ..Default::default()
+        }))
+    }
+    fn choice(id: &str) -> HomeReview { HomeReview { id: id.into(), config_generation: 17 } }
+
+    #[test]
+    fn choosing_identical_names_preserves_exact_id_and_does_not_change_config() {
+        let config = Config { profiles: vec![local("one", "same"), remote("two", "same")], ..Default::default() };
+        let before = config.clone();
+        let mut picker = ProfilePicker::new(&config);
+        assert!(choice("two").select(&mut picker, 17));
+        let selected = picker.profile(picker.selected_row().unwrap()).unwrap();
+        assert_eq!(selected.id, "two");
+        assert_eq!(crate::profile_preview_model::project(&config, selected).unwrap().details.type_label(), "SSH");
+        assert_eq!(config, before);
+        // The clicked ID still exists but its old generation may refer to different options.
+        let old = picker.selected_row();
+        assert!(!choice("one").select(&mut picker, 18));
+        assert!(!choice("removed").select(&mut picker, 17));
+        assert_eq!(picker.selected_row(), old);
+    }
+
+    #[test]
+    fn duplicate_beyond_home_limit_is_inert_and_inserted_builtin_is_not_a_saved_row() {
+        let config = Config { default_profile: Some("dup".into()), profiles: vec![
+            remote("dup", "first"), remote("two", "same"), remote("three", "three"),
+            remote("four", "four"), remote("five", "five"), local("dup", "different"),
+        ], ..Default::default() };
+        let mut picker = ProfilePicker::new(&config);
+        assert!(!choice("dup").select(&mut picker, 17));
+        assert!(choice("two").select(&mut picker, 17));
+        assert_eq!(picker.selected_row(), Some(2)); // synthetic default at index zero
+        assert_eq!(picker.profile(2).unwrap().id, "two");
+        let empty = Config { profiles: vec![], ..Default::default() };
+        let builtin = empty.default_profile();
+        let mut p = ProfilePicker::new(&empty);
+        assert!(choice(&builtin.id).select(&mut p, 17));
+        assert!(p.profile(p.selected_row().unwrap()).unwrap().is_builtin_local());
+    }
+
+    #[test]
+    fn home_summary_is_label_only_not_raw_options() {
+        let a = remote("private-id", " \u{202e}网关\n");
+        let b = local("private-id", "");
+        assert_eq!(home_profile_title(&a, Locale::English), "网关");
+        assert_eq!(home_profile_title(&b, Locale::SimplifiedChinese), "未命名配置");
+        assert_eq!(home_profile_kind(&a), ("SH", "SSH"));
+        assert_eq!(home_profile_kind(&b), ("LC", "LOCAL"));
+    }
 }
