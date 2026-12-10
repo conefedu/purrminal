@@ -2,6 +2,18 @@
 
 **当前：开发版，未达到正式发布门槛。** 本页管理面向用户的功能验收；[早期移植对照](PARITY.md)仍可用于查找架构来源，但其空白状态不代表功能缺失或已经通过。
 
+## 第二十一轮：同一提交的三平台原生验收
+
+三个独立的 `push` 作业均在首次尝试通过；验证的是[同一候选提交 `7bf54fb`](https://github.com/conefedu/purrminal/commit/7bf54fbb4f3ee52e0971e7f99b4c5cdd7601a410)，不是把不同版本的绿色记录拼在一起。
+
+| 原生作业 | 该提交实际验证的范围 |
+|---|---|
+| [Ubuntu 24.04 x64 / X11](https://github.com/conefedu/purrminal/actions/runs/48448477908) | 完整工作区 811 项通过、0 失败、23 忽略。两组真实 OpenSSH 回环另行通过 10/10 和 15/15，不重复计数。补丁版预览程序通过 X11 分屏拖动、键盘缩放与输入路由，以及复制标签和打开独立窗口的检查。 |
+| [Windows x64](https://github.com/conefedu/purrminal/actions/runs/48448477915) | 核对全部 46 个 Cargo 目标，746 项实际通过、0 失败、23 忽略；另有 33 项 Unix 专用用例提前返回，不计入通过数。ConPTY 输入输出与尺寸变化、已暂存 EXE 的命令行、便携 ZIP 的安装、替换、回滚与移除均通过。 |
+| [macOS Apple Silicon](https://github.com/conefedu/purrminal/actions/runs/48448477990) | 锁定依赖的 release 工作区测试命令通过；其中应用目标 439 项通过、0 失败、17 忽略（不是工作区总数）。三个真实 PTY 检查全部通过，ARM64 预览包的临时安装、替换、回滚和移除通过。 |
+
+Windows 和 macOS 各自在同一台一次性运行器上构建两个固定版本；回滚恢复了旧版可执行文件的原始字节，移除后配置、会话、命名布局及相邻文件不变。三个作业均未上传产物。结果不代表真实 Windows/macOS 桌面与输入法、Wayland、系统安装器、正式签名、公证或 V1.0.0 发布已验收。
+
 ## 对照范围
 
 先固定 [Tabby v1.0.238](https://github.com/Eugeny/tabby/releases/tag/v1.0.238) 为桌面稳定版基准，按该版本的可见行为验收。现有移植清单参考的是上游较新的 [4f0654d](https://github.com/Eugeny/tabby/commit/4f0654da4b95)，两者不混用；更新基准时另记新增项。对齐的是用户可以完成的操作，不要求照搬 Tabby 的 Electron/Angular 实现。
