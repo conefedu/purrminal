@@ -18,11 +18,15 @@ fn framed(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-fn profile_ref(id: &str) -> String {
+// Capture and review must agree on which saved IDs can be referenced.
+fn profile_ref(id: &str) -> Option<String> {
+    if id.len() > 1024 || id.trim().is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
     let mut h = Sha256::new();
     h.update(b"purrminal:mixed-ssh-id:v1\0");
     framed(&mut h, id);
-    format!("{:x}", h.finalize())
+    Some(format!("{:x}", h.finalize()))
 }
 
 pub(super) fn plain_local(o: &LocalOptions) -> bool {
@@ -102,13 +106,11 @@ fn ssh_witness(o: &SshOptions) -> Option<String> {
 pub(super) fn capture_ssh(config: &Config, captured: &Profile) -> Result<Node, &'static str> {
     let ProfileKind::Ssh(current) = &captured.kind else { return Err(UNSUPPORTED) };
     let witness = ssh_witness(current).ok_or(UNSUPPORTED)?;
-    if captured.id.trim().is_empty() || captured.id.len() > 1024 || captured.id.chars().any(char::is_control) {
-        return Err(UNSUPPORTED);
-    }
+    let key = profile_ref(&captured.id).ok_or(UNSUPPORTED)?;
     let saved = config.profile(&captured.id).ok_or(CHANGED)?;
     let ProfileKind::Ssh(opts) = &saved.kind else { return Err(CHANGED) };
     if ssh_witness(opts).as_ref() != Some(&witness) { return Err(CHANGED); }
-    Ok(Node::SshRef { profile_ref: profile_ref(&captured.id), fingerprint: witness })
+    Ok(Node::SshRef { profile_ref: key, fingerprint: witness })
 }
 
 // A read-only review uses the same ownership rule as a future preparation:
@@ -161,8 +163,7 @@ fn prepare_references<R: PartialEq, L>(config: &Config, declared: bool, record: 
     // SSH reference is matched once, then fills each distinct saved occurrence.
     for p in &config.profiles {
         let ProfileKind::Ssh(o) = &p.kind else { continue };
-        if p.id.len() > 1024 { continue; }
-        let key = profile_ref(&p.id);
+        let Some(key) = profile_ref(&p.id) else { continue };
         if let Some((witness, occurrences)) = wanted.remove(key.as_str()) {
             if config.profile(&p.id).is_none() || ssh_witness(o).as_deref() != Some(witness) { return Err(CHANGED); }
             for ticket in occurrences {
@@ -297,6 +298,33 @@ mod tests {
         assert_eq!(review(&altered, true, &rec), Err(CHANGED));
         altered.profiles.pop();
         assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+    }
+
+    #[test]
+    fn capture_and_review_agree_on_representable_saved_ssh_ids() {
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let (mut config, mut record) = fixture(root);
+        assert_eq!(review(&config, true, &record), Ok(()));
+        let mut set_id = |id: &str| {
+            config.profiles[1].id = id.into();
+            // A v1 opaque ID is just an equality witness. Its shape alone
+            // does not establish that this ID was representable at capture.
+            let mut h = Sha256::new();
+            h.update(b"purrminal:mixed-ssh-id:v1\0");
+            framed(&mut h, id);
+            let Node::Split { second, .. } = &mut record.root else { unreachable!() };
+            let Node::SshRef { profile_ref, .. } = second.as_mut() else { unreachable!() };
+            *profile_ref = format!("{:x}", h.finalize());
+            (capture_ssh(&config, &config.profiles[1]), review(&config, true, &record))
+        };
+        for id in ["", "   ", "fixture\nrow", &"x".repeat(1025)] {
+            assert_eq!(set_id(id), (Err(UNSUPPORTED), Err(CHANGED)));
+        }
+        for id in ["fixture ssh", "测试", &"x".repeat(1024)] {
+            let (node, review) = set_id(id);
+            assert!(matches!(node, Ok(Node::SshRef { .. })));
+            assert_eq!(review, Ok(()));
+        }
     }
 
     #[test]
