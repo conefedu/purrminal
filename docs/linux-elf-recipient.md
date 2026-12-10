@@ -7,8 +7,8 @@ already installed. Select the image and its package manifest independently.
 Nothing here designates an officially supported release or distro minimum.
 
 Obtain the ordinary optimized Purrminal ELF, its SHA-256, and the full source
-commit from the trusted build receipt, independently of the file you are
-checking. That receipt must establish the normal release profile and provenance;
+commit from the [trusted producer receipt](#producer-capture-an-ordinary-optimized-build),
+independently of the file you are checking. That receipt must establish the normal release profile and provenance;
 the checker verifies **the bytes**, not the source commit, flags, or signature.
 Do not copy a digest calculated from a downloaded ELF into the expected input.
 
@@ -64,3 +64,88 @@ The tests compile tiny local fixtures; none of their binaries is launched.
 References: [GNU readelf](https://sourceware.org/binutils/docs/binutils/readelf.html),
 [glibc dynamic-linker guidance](https://www.sourceware.org/glibc/manual/2.41/html_node/Dynamic-Linker-Hardening.html),
 and [glibc's per-provider version check](https://codebrowser.dev/glibc/glibc/elf/dl-version.c.html).
+
+## Producer: capture an ordinary optimized build
+
+The recipient checker cannot tell how the bytes were built. An installation
+tracker that says `release` is not enough either: Cargo records that name
+even when a profile override disables optimization. Use a **trusted, quiescent
+native x86-64 Linux producer** with the approved compiler and development
+packages already installed. Use a fresh checkout of the independently reviewed
+commit, a separate empty build volume with space for a cold optimized build,
+and an isolated, already populated, **credential-free offline Cargo home**.
+Do not reuse preview/home build products. Do not run this on a nearly full
+volume or interpret an old debug cache's size as the peak space requirement.
+
+Example for Bash, from the checkout, with a direct trusted toolchain bin
+directory (not an unconfigured rustup shim). All builds stay local; this does
+not fetch, publish, install system packages, or start Purrminal.
+
+```bash
+set -euo pipefail
+umask 077
+: "${SOURCE_COMMIT:?reviewed full Git commit}"
+: "${RUN_PARENT:?trusted private directory on a sufficiently large build volume}"
+: "${RUST_BIN:?absolute directory containing the reviewed cargo and rustc}"
+: "${OFFLINE_CARGO_HOME:?trusted isolated prefetched locked dependencies}"
+: "${GPUI_CRATE_ARCHIVE:?independently obtained pinned gpui-0.2.2.crate}"
+src=$(pwd -P)
+[[ "$RUST_BIN" == /* && -x "$RUST_BIN/cargo" && -x "$RUST_BIN/rustc" ]] || exit 1
+[[ "$RUN_PARENT" == /* && "$OFFLINE_CARGO_HOME" == /* ]] || exit 1
+# Cargo walks ancestor and home configuration even without shell overrides.
+check_cfg() { test ! -e "$1/config" && test ! -L "$1/config" &&
+              test ! -e "$1/config.toml" && test ! -L "$1/config.toml"; }
+check_cfg "$OFFLINE_CARGO_HOME" || exit 1
+d=$src
+while :; do
+    check_cfg "$d/.cargo" || exit 1
+    [[ "$d" == / ]] && break
+    d=$(dirname "$d")
+done
+run=$(mktemp -d "$RUN_PARENT/purrminal-release.XXXXXXXX")
+mkdir "$run/home" "$run/target" "$run/prefix" "$run/tmp"
+clean=(env -i PATH="$RUST_BIN:/usr/bin:/bin" LC_ALL=C HOME="$run/home"
+       TMPDIR="$run/tmp" CARGO_HOME="$OFFLINE_CARGO_HOME"
+       CARGO_TARGET_DIR="$run/target" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true)
+triple=x86_64-unknown-linux-gnu
+"${clean[@]}" cargo -Vv > "$run/cargo-version.txt"
+"${clean[@]}" rustc -vV > "$run/rustc-version.txt"
+grep -Fx "host: $triple" "$run/rustc-version.txt"
+"${clean[@]}" /usr/bin/python3 -IB tools/check-linux-release-build.py \
+    --source "$src" --commit "$SOURCE_COMMIT" --source-only
+"${clean[@]}" /usr/bin/python3 -IB tools/check-gpui-source.py --archive "$GPUI_CRATE_ARCHIVE"
+"${clean[@]}" cargo metadata --format-version 1 --locked --offline \
+    --filter-platform "$triple" > "$run/metadata.json"
+"${clean[@]}" cargo install --path . --bin purrminal --locked --offline \
+    --profile release --target "$triple" --jobs 1 --root "$run/prefix" \
+    --message-format=json > "$run/build.jsonl" 2> "$run/cargo-stderr.log"
+"${clean[@]}" /usr/bin/python3 -IB tools/check-linux-release-build.py \
+    --source "$src" --commit "$SOURCE_COMMIT" --evidence "$run" > "$run/producer.json"
+cat "$run/producer.json"
+```
+
+Keep the producer result with the trusted build record, separately from a
+distributed ELF; share only the necessary public digest and revision. The raw
+build inputs/logs may contain local paths. The checker binds the clean Git
+tree and lockfile, resolved ordinary vendored GPUI, application default
+features, fresh Cargo artifacts for the app and GPUI, the reported optimization
+settings, the release install tracker, and the installed/build-output bytes.
+Those two files can be hard links; this is not independent signing.
+
+**Trust boundary:** Cargo JSON reports the profile, not all actual compiler or
+linker arguments. A caller-supplied `RUSTFLAGS` can change code generation
+without changing that JSON; the clean build environment and trusted toolchain
+are mandatory. This is a producer consistency check, not a tamper-proof build
+attestation, proof of dependency source authenticity, or bit reproducibility.
+It does not by itself test launch, package licenses, GUI, upgrades or
+distribution. Use `install_sha256` from the independently obtained build
+record as the recipient's expected SHA, then run the static recipient check
+and independent staged CLI/desktop acceptance on the declared runtime.
+
+The producer regression suite builds tiny project-shaped Rust fixtures with
+no registry dependencies. It never runs the generated executables:
+`python3 -IB tools/test-linux-release-build.py`, with the reviewed Cargo
+toolchain on PATH. These fixtures are not Purrminal builds. Cargo's
+[structured build output](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
+and [profile overrides](https://doc.rust-lang.org/cargo/reference/profiles.html)
+explain why both a trusted invocation and build messages are required.
