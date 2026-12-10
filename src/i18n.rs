@@ -711,6 +711,7 @@ impl Locale {
             "A split layout exceeds the supported file size. No layout was saved." => "有分屏布局超过文件大小限制，未保存新布局。",
             "This layout needs a named tab with two or more local panes" => "请先命名标签页，并保留至少两个本地窗格。",
             "A local profile is missing or changed. No panes were opened." => "本地配置已删除或更改，未打开任何窗格。",
+            "A saved local program is unavailable or not executable. No panes were opened." => "保存的本地程序不可用或不可执行，未打开任何窗格。",
             "A saved working directory is unavailable. No panes were opened." => "保存的工作目录不可用，未打开任何窗格。",
             "Choose a local profile with an absolute executable path." => "请选择使用可执行文件绝对路径的本地配置。",
             "The saved layout changed. Reopen the command palette." => "已保存的布局发生变化，请重新打开命令面板。",

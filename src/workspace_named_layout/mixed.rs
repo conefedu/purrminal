@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 
 pub(super) const UNSUPPORTED: &str = "A mixed recipe needs plain local shells and direct saved SSH profiles without custom keys, routes, forwards or startup options.";
 pub(super) const CHANGED: &str = "A mixed recipe profile is missing, duplicated, or changed. Nothing was opened.";
+#[cfg(target_os = "linux")]
+const PROGRAM_UNAVAILABLE: &str = "A saved local program is unavailable or not executable. No panes were opened.";
 pub(super) const REVIEW: &str = "Review mixed split recipe (no launch)";
 pub(super) const REVIEWED: &str = "Mixed recipe reviewed. No panes opened.";
 
@@ -27,7 +29,7 @@ pub(super) fn plain_local(o: &LocalOptions) -> bool {
 
 /// Keep the v1 executable witness for plain shells but never clone, serialize
 /// or fingerprint environment, argument, start-directory or display metadata.
-pub(super) fn local_witness(o: &LocalOptions) -> Option<String> {
+fn witnessed_program(o: &LocalOptions) -> Option<(String, String)> {
     if !plain_local(o) { return None; }
     let program = if o.command.trim().is_empty() { crate::local_shell::default_shell() } else { o.command.clone() };
     // This bounded mixed design supports literal path selectors only. A
@@ -35,20 +37,26 @@ pub(super) fn local_witness(o: &LocalOptions) -> Option<String> {
     if program.len() > 4096 || !std::path::Path::new(&program).is_absolute()
         || !program.chars().all(|c| c.is_alphanumeric() || "/\\:._-+".contains(c))
     { return None; }
-    Some(saved::fingerprint(&LocalOptions { command: program, pause_after_exit: o.pause_after_exit, ..Default::default() }))
+    let options = LocalOptions { command: program, pause_after_exit: o.pause_after_exit, ..Default::default() };
+    let digest = saved::fingerprint(&options);
+    Some((options.command, digest))
 }
 
-pub(super) fn verify_local(config: &Config, id: Option<&str>, expected: Option<&str>) -> Result<(), &'static str> {
-    let digest = match id {
+pub(super) fn local_witness(o: &LocalOptions) -> Option<String> {
+    witnessed_program(o).map(|(_, digest)| digest)
+}
+
+pub(super) fn verified_local_program(config: &Config, id: Option<&str>, expected: Option<&str>) -> Result<String, &'static str> {
+    let (program, digest) = match id {
         Some(id) => {
             let p = config.profile(id).ok_or(CHANGED)?;
             let ProfileKind::Local(o) = &p.kind else { return Err(CHANGED) };
-            local_witness(o)
+            witnessed_program(o)
         }
-        None => local_witness(&LocalOptions::default()),
+        None => witnessed_program(&LocalOptions::default()),
     }.ok_or(CHANGED)?;
     if expected != Some(digest.as_str()) { return Err(CHANGED); }
-    Ok(())
+    Ok(program)
 }
 
 /// Only destination selectors and simple terminal options can enter this
@@ -100,24 +108,33 @@ pub(super) fn capture_ssh(config: &Config, captured: &Profile) -> Result<Node, &
     Ok(Node::SshRef { profile_ref: profile_ref(&captured.id), fingerprint: witness })
 }
 
-pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result<(), &'static str> {
+// Bind local programs to their actual verified witnesses, and keep every
+// occurrence's own directory. No Profile, command line or SSH connection state
+// is retained. Resolve *all* references before checking any filesystem path.
+fn reviewed_locals<'r>(config: &Config, declared: bool, record: &'r Record) -> Result<Vec<(String, &'r str)>, &'static str> {
     use std::collections::BTreeMap;
     // Gather only requested references. Repeated panes do not trigger extra
     // scans or hashes of the settings catalog.
-    fn collect<'a>(config: &Config, node: &'a Node, wanted: &mut BTreeMap<&'a str, &'a str>) -> Result<(), &'static str> {
+    fn collect<'a>(config: &Config, node: &'a Node, wanted: &mut BTreeMap<&'a str, &'a str>,
+        locals: &mut Vec<(String, &'a str)>) -> Result<(), &'static str> {
         match node {
-            Node::Leaf { profile, fingerprint, .. } => verify_local(config, profile.as_deref(), fingerprint.as_deref()),
+            Node::Leaf { profile, fingerprint, cwd } => {
+                let program = verified_local_program(config, profile.as_deref(), fingerprint.as_deref())?;
+                locals.push((program, cwd));
+                Ok(())
+            }
             Node::SshRef { profile_ref, fingerprint } => {
                 if wanted.insert(profile_ref, fingerprint).is_some_and(|prior| prior != fingerprint) { return Err(CHANGED); }
                 Ok(())
             }
-            Node::Split { first, second, .. } => { collect(config, first, wanted)?; collect(config, second, wanted) }
+            Node::Split { first, second, .. } => { collect(config, first, wanted, locals)?; collect(config, second, wanted, locals) }
         }
     }
     record.validate().map_err(|_| CHANGED)?;
     if !declared || !record.is_mixed_recipe() { return Err(CHANGED); }
     let mut wanted = BTreeMap::new();
-    collect(config, &record.root, &mut wanted)?;
+    let mut locals = Vec::new();
+    collect(config, &record.root, &mut wanted, &mut locals)?;
     for p in &config.profiles {
         let ProfileKind::Ssh(o) = &p.kind else { continue };
         if p.id.len() > 1024 { continue; }
@@ -125,10 +142,30 @@ pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result
         if let Some(witness) = wanted.remove(key.as_str()) {
             // The typed model's unique lookup also catches a local/SSH ID collision.
             if config.profile(&p.id).is_none() || ssh_witness(o).as_deref() != Some(witness) { return Err(CHANGED); }
-            if wanted.is_empty() { return Ok(()); }
+            if wanted.is_empty() { return Ok(locals); }
         }
     }
     Err(CHANGED)
+}
+
+pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result<(), &'static str> {
+    reviewed_locals(config, declared, record).map(drop)
+}
+
+/// Metadata-only readiness at the moment of review, not a launch grant. Any
+/// future launch still needs fresh identity, directory and executable checks.
+#[cfg(target_os = "linux")]
+pub(super) fn preflight_disk(path: &std::path::Path, record: &Record) -> Result<(), &'static str> {
+    use crate::session::StrictCwd;
+    use std::path::Path;
+    let (config, declared) = super::read_disk_config(path, false)?;
+    for (program, cwd) in reviewed_locals(&config, declared, record)? {
+        let dir = StrictCwd::open(Path::new(cwd)).map_err(|_| super::CWD_MISSING)?;
+        // witnessed_program permits only literal absolute program paths. Unlike
+        // PTY staging, review does not build a command or inherit the environment.
+        if !dir.executable_file(Path::new(&program)) { return Err(PROGRAM_UNAVAILABLE); }
+    }
+    Ok(())
 }
 
 /// A read-only snapshot of the pane tree. Labels contain only pane kind,
@@ -261,6 +298,64 @@ mod tests {
             change(o);
             assert_eq!(review(&altered, true, &rec), Err(CHANGED));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_preflight_checks_the_saved_program_without_executing_it_or_using_a_default() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = tmp.path().join("settings.toml");
+        let program = tmp.path().join("fixture-shell");
+        let marker = tmp.path().join("unexpected-launch");
+        let (mut cfg, mut rec) = fixture(tmp.path());
+        let ProfileKind::Local(o) = &mut cfg.profiles[0].kind else { unreachable!() };
+        o.command = program.to_str().unwrap().into();
+        let Node::Split { first, .. } = &mut rec.root else { unreachable!() };
+        let Node::Leaf { fingerprint, .. } = first.as_mut() else { unreachable!() };
+        *fingerprint = local_witness(o);
+        let fallback = Profile::new("local:fallback", "Shell", ProfileKind::Local(LocalOptions {
+            command: "/bin/sh".into(), ..Default::default()
+        }));
+        cfg.default_profile = Some(fallback.id.clone());
+        cfg.profiles.push(fallback);
+        cfg.save(&path).unwrap();
+
+        // All identities and the saved directory are valid, so the old review
+        // accepted this recipe even though the selected literal does not exist.
+        assert_eq!(super::super::verify_disk(&path, &rec), Ok(()));
+        assert_eq!(preflight_disk(&path, &rec), Err(PROGRAM_UNAVAILABLE));
+        fs::write(&program, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Err(PROGRAM_UNAVAILABLE));
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Ok(()));
+        assert!(!marker.exists());
+        fs::remove_file(&program).unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Err(PROGRAM_UNAVAILABLE));
+        fs::create_dir(&program).unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Err(PROGRAM_UNAVAILABLE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_preflight_checks_each_occurrences_cwd_including_after_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let (cfg, mut rec) = fixture(tmp.path());
+        cfg.save(&path).unwrap();
+        let Node::Split { first, second, .. } = &mut rec.root else { unreachable!() };
+        let mut repeated = first.clone();
+        let Node::Leaf { cwd, .. } = repeated.as_mut() else { unreachable!() };
+        let last_dir = tmp.path().join("later-pane");
+        *cwd = last_dir.to_str().unwrap().into();
+        *second = Box::new(Node::Split { vertical: false, ratio: 0.5, first: second.clone(), second: repeated });
+        assert_eq!(preflight_disk(&path, &rec), Err(super::super::CWD_MISSING));
+        std::fs::write(&last_dir, b"not a directory").unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Err(super::super::CWD_MISSING));
+        std::fs::remove_file(&last_dir).unwrap();
+        std::fs::create_dir(&last_dir).unwrap();
+        assert_eq!(preflight_disk(&path, &rec), Ok(()));
     }
 
     #[cfg(target_os = "linux")]

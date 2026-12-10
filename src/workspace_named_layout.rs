@@ -282,7 +282,7 @@ impl Workspace {
                 let profile_id = (!profile.is_builtin_local()).then_some(profile.id.as_str());
                 let witness = if mixed_tab {
                     let fingerprint = mixed::local_witness(local).ok_or(mixed::UNSUPPORTED)?;
-                    mixed::verify_local(&self.config, profile_id, Some(&fingerprint))?;
+                    mixed::verified_local_program(&self.config, profile_id, Some(&fingerprint))?;
                     fingerprint
                 } else {
                     let fingerprint = saved::fingerprint(&effective_options(profile)?);
@@ -447,8 +447,7 @@ impl Workspace {
         self.named_layout_busy = true;
         let check = cx.background_executor().spawn(async move {
             verify_record(&path, &record)?;
-            verify_disk(&path, &record)?;
-            local_leaves(&record.root, |_, _, cwd| Path::new(cwd).is_dir().then_some(()).ok_or(CWD_MISSING))?;
+            mixed::preflight_disk(&path, &record)?;
             Ok::<_, StageError>(record)
         });
         cx.spawn_in(window, async move |this, cx| {

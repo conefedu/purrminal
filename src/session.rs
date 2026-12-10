@@ -553,36 +553,39 @@ impl StrictCwd {
         Ok(())
     }
 
+    /// Check one candidate by metadata and access, without opening the program
+    /// or searching PATH. Relative candidates are resolved against this directory.
+    pub(crate) fn executable_file(&self, p: &std::path::Path) -> bool {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false; };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let fd = self.dir.as_raw_fd();
+        unsafe {
+            libc::fstatat(fd, path.as_ptr(), st.as_mut_ptr(), 0) == 0
+                && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
+                && libc::faccessat(fd, path.as_ptr(), libc::X_OK, 0) == 0
+        }
+    }
+
     /// Mirror portable-pty's absolute, ./relative and PATH search rules. Use
     /// the directory handle for relative checks, not the application's cwd.
     /// Return a path with a slash so exec never performs a second PATH search.
     fn executable(&self, spec: &LaunchSpec, builder: &CommandBuilder) -> anyhow::Result<std::path::PathBuf> {
-        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
         use std::path::{Component, Path};
 
         anyhow::ensure!(!spec.program.is_empty() && !spec.program.contains('\0')
             && spec.args.iter().all(|s| !s.contains('\0'))
             && spec.env.iter().all(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0')),
             "invalid local launch options");
-        let valid = |p: &Path| {
-            let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false; };
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            let fd = self.dir.as_raw_fd();
-            unsafe {
-                libc::fstatat(fd, path.as_ptr(), st.as_mut_ptr(), 0) == 0
-                    && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && libc::faccessat(fd, path.as_ptr(), libc::X_OK, 0) == 0
-            }
-        };
         let exe = Path::new(&spec.program);
         if exe.is_absolute() || matches!(exe.components().next(), Some(Component::CurDir | Component::ParentDir)) {
-            anyhow::ensure!(valid(exe), "layout executable is unavailable");
+            anyhow::ensure!(self.executable_file(exe), "layout executable is unavailable");
             return Ok(exe.to_owned());
         }
         if let Some(path) = builder.get_env("PATH") {
             for entry in std::env::split_paths(path) {
                 let candidate = entry.join(exe);
-                if valid(&candidate) {
+                if self.executable_file(&candidate) {
                     return Ok(if candidate.is_absolute() { candidate } else { Path::new(".").join(candidate) });
                 }
             }
