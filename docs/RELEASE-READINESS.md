@@ -2,6 +2,12 @@
 
 **当前：开发版，未达到正式发布门槛。** 本页管理面向用户的功能验收；[早期移植对照](PARITY.md)仍可用于查找架构来源，但其空白状态不代表功能缺失或已经通过。
 
+## 第二十三轮：默认 Linux 构建的跨窗格中文输入阻塞
+
+[Ubuntu 24.04 x64 首次验收](https://github.com/conefedu/purrminal/actions/runs/48531944149)在[候选提交 `df98bf4`](https://github.com/conefedu/purrminal/commit/df98bf401485a0e495d9b02aaff1de14cd590df5)失败。用 Fcitx 5 拼音输入“你好”但不确认，用鼠标或键盘切到另一窗格，再按空格，默认构建会把“你好”写入新窗格的终端子进程。带固定 GPUI 补丁的预览构建在相同两种切换下都只输入空格。默认构建的完整工作区测试通过 827 项、0 失败、24 忽略，但不能替代这项真实输入验收。
+
+这是 Linux X11 默认构建上的发布阻塞；不能据此判断 Wayland、其他输入法或其他平台。参见[两个构建的 PTY 字节与测试范围](linux-native-pilot.md#r23-real-pinyin-across-split-panes)。
+
 ## 第二十二轮：Windows 原生窗口尺寸与关闭
 
 [Windows x64 原生验收](https://github.com/conefedu/purrminal/actions/runs/48460036767)在[候选提交 `d9f0c51`](https://github.com/conefedu/purrminal/commit/d9f0c5184cfd5f983d268f26650eb4d27196f39f)验证了同一应用窗口的缩放和正常关闭。窗口客户区从 900×620 缩至 708×508 并还原；窗口内同一个终端子进程实际读到 115×30 → 90×24 → 115×30 （列×行）。探针发送 `WM_CLOSE` 后应用以 0 退出。完整工作区实际通过 748 项、0 失败、23 忽略；33 个仅限 Unix 的提前返回不计入通过数。

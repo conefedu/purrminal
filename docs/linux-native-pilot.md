@@ -88,3 +88,23 @@ The runner uploaded no artifacts. This is a result for a software-rendered X11
 preview, not Wayland, IME, hardware graphics or public release acceptance.
 The [confined Debian run](linux-native-check.md#integrated-r15-candidate)
 on the same revision still had twelve SSH fixture failures.
+
+## R23: real Pinyin across split panes
+
+[Attempt 1 on Ubuntu 24.04 x64](https://github.com/conefedu/purrminal/actions/runs/48531944149)
+**failed the default-build IME gate** at [`df98bf4`](https://github.com/conefedu/purrminal/commit/df98bf401485a0e495d9b02aaff1de14cd590df5).
+The gate ran Fcitx 5 Pinyin on a private Xvfb display for each build, recording 16
+snapshots from two separate terminal child PTYs. A pending `你好` produced no
+child bytes before or during the focus transfer. Pressing Space afterwards gave
+these results:
+
+| Focus transfer | Default build: newly focused child | Preview with pinned GPUI patches: newly focused child |
+|---|---|---|
+| Mouse, left to right | `你好` (`e4bda0e5a5bd`) | Space (`20`) |
+| Keyboard, right to left | `你好` (`e4bda0e5a5bd`) | Space (`20`) |
+
+Fresh normal commits (`你好`, `中国`), Escape cancellation and plain input were
+also checked. The stock workspace passed 827 tests with no failures and 24
+ignored (the nested child is not counted twice); the preceding OpenSSH and X11
+checks also passed. Nothing was uploaded. A passing preview does not qualify
+the default build, Wayland, another input method or another platform.
