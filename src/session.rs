@@ -36,6 +36,32 @@ pub type SharedVault = Arc<Mutex<Option<purrminal_vault::UnlockedVault>>>;
 /// Opens a remote transport (SSH / serial / telnet). Runs on a background thread.
 pub type Connector = Box<dyn FnOnce() -> Result<SessionParts, String> + Send>;
 
+/// Sole owner of a connected transport that has not been installed in a pane.
+pub(crate) struct PendingParts(Option<SessionParts>);
+
+impl PendingParts {
+    pub(crate) fn new(parts: SessionParts) -> Self {
+        Self(Some(parts))
+    }
+
+    fn control(&self) -> &Arc<dyn SessionControl> {
+        &self.0.as_ref().expect("unclaimed transport").control
+    }
+
+    /// The pane's resizer must already own shutdown under its publication lock.
+    fn claim(mut self) -> SessionParts {
+        self.0.take().expect("unclaimed transport")
+    }
+}
+
+impl Drop for PendingParts {
+    fn drop(&mut self) {
+        if let Some(parts) = &self.0 {
+            parts.control.close();
+        }
+    }
+}
+
 /// What a tab connects to.
 pub enum Target {
     Local(LaunchSpec),
@@ -813,6 +839,17 @@ impl Session {
     fn spawn_remote_with_limit(description: String, connect: Connector, size: GridSize, options: TermConfig,
         pending_input_limit: Option<usize>,
     ) -> Self {
+        Self::spawn_pending_remote(description, move || connect().map(PendingParts::new), size, options, pending_input_limit)
+    }
+
+    pub(crate) fn spawn_prepared_remote(description: String, parts: PendingParts, size: GridSize, options: TermConfig) -> Self {
+        Self::spawn_pending_remote(description, move || Ok(parts), size, options, None)
+    }
+
+    fn spawn_pending_remote(
+        description: String, connect: impl FnOnce() -> Result<PendingParts, String> + Send + 'static,
+        size: GridSize, options: TermConfig, pending_input_limit: Option<usize>,
+    ) -> Self {
         let (term, tx, rx) = new_term(size, options);
         let writer = Arc::new(Mutex::new(WriterSlot { writer: None, input_limit: pending_input_limit }));
         let resizer = Arc::new(Mutex::new(Some(Resizer::Connecting)));
@@ -830,42 +867,42 @@ impl Session {
                     // put editable text into terminal scrollback. No draft
                     // bytes or credentials travel through this event channel.
                     let redraw = tx.clone();
-                    parts.control.use_readline_draft_view(Arc::new(move || {
+                    parts.control().use_readline_draft_view(Arc::new(move || {
                         let _ = redraw.send(SessionEvent::ReadlineDraftChanged);
                     }));
                     let mut applied_size = None;
-                    loop {
+                    let (reader, control) = loop {
                         let mut state = r.lock().unwrap();
                         if !matches!(state.as_ref(), Some(Resizer::Connecting)) {
                             // The pane closed before the worker could publish the transport.
                             drop(state);
-                            parts.control.close();
                             return;
                         }
                         let size = *sz.lock().unwrap();
                         if applied_size == Some(size) {
-                            *w.lock().unwrap() = WriterSlot {
-                                writer: Some(parts.writer), input_limit: parts.control.input_limit(),
-                            };
-                            *state = Some(Resizer::Remote(parts.control.clone()));
-                            break;
+                            let mut slot = w.lock().unwrap();
+                            let input_limit = parts.control().input_limit();
+                            *state = Some(Resizer::Remote(parts.control().clone()));
+                            let SessionParts { reader, writer, control } = parts.claim();
+                            *slot = WriterSlot { writer: Some(writer), input_limit };
+                            break (reader, control);
                         }
                         // Some transports perform I/O during resize. Keep pane close
                         // and UI resize free to update pending state in the meantime.
                         drop(state);
-                        parts.control.resize(size.cols as u16, size.rows as u16);
+                        parts.control().resize(size.cols as u16, size.rows as u16);
                         applied_size = Some(size);
-                    }
+                    };
                     // Only publish after the pane accepted both the writer
                     // and controller and released its publication lock.
                     let _ = tx.send(SessionEvent::RemoteStart(RemoteStart::Connected));
-                    pump(parts.reader, &t, &mut parser, &tx);
+                    pump(reader, &t, &mut parser, &tx);
                     // Reader EOF finalizes this connection's delivery state.
                     // Publish uncertainty first so a pane is kept for review.
-                    if parts.control.input_failed() {
+                    if control.input_failed() {
                         let _ = tx.send(SessionEvent::InputFailed);
                     }
-                    let status = parts.control.exit_status();
+                    let status = control.exit_status();
                     log::info!("{description} closed (exit status {status:?})");
                     let _ = tx.send(SessionEvent::Exited);
                 }

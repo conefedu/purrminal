@@ -8,22 +8,42 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use purrminal_config::{Config, Profile, ProfileKind};
 use purrminal_remote::flow::HostKeyView;
 use purrminal_ssh::{
-    AuthMethod, ConnectStep, HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyStatus, SshConfig, SshError, SshSession,
+    AuthMethod, ConnectStep, HostKeyDecision, HostKeyInfo, HostKeyPolicy, HostKeyStatus, SshConfig, SshControl, SshError, SshSession,
     UnknownHostAction,
 };
 
-use crate::session::{SharedVault, APP_VAULT_PASSPHRASE_ENV};
+use crate::session::{PendingParts, SharedVault, APP_VAULT_PASSPHRASE_ENV};
+
+/// Convert the raw SSH handle immediately: dropping an unclaimed raw session
+/// alone does not close its transport (a standalone reader can remain live).
+pub struct ConnectedSsh {
+    pub(super) parts: PendingParts,
+    pub(super) control: SshControl,
+    pub(super) banner: Option<String>,
+    pub(super) forward_errors: Vec<String>,
+}
+
+impl From<SshSession> for ConnectedSsh {
+    fn from(mut session: SshSession) -> Self {
+        Self {
+            control: session.control(),
+            banner: session.banner.take(),
+            forward_errors: std::mem::take(&mut session.forward_errors),
+            parts: PendingParts::new(session.into_session_parts()),
+        }
+    }
+}
 
 pub enum Msg {
     Step(ConnectStep),
     HostKey(HostKeyView, std::sync::mpsc::Sender<HostKeyDecision>),
-    Done(Result<SshSession, SshError>),
+    Done(Result<ConnectedSsh, SshError>),
 }
 
 /// Secrets typed into the connect card for this attempt.
@@ -35,7 +55,7 @@ pub struct Secrets {
 }
 
 pub struct AttemptHandle {
-    pub rx: flume::Receiver<Msg>,
+    pub rx: mpsc::Receiver<Msg>,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -110,7 +130,9 @@ pub fn build_config(profile: &Profile, config: &Config, vault: &SharedVault, sec
 }
 
 pub fn start(profile: Profile, config: Config, vault: SharedVault, secrets: Secrets) -> AttemptHandle {
-    let (tx, rx) = flume::unbounded();
+    // Dropping this single receiver drops unread results even if a connected
+    // transport still holds a sender through its host-key prompt.
+    let (tx, rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let c2 = cancelled.clone();
     std::thread::Builder::new()
@@ -157,15 +179,19 @@ pub fn start(profile: Profile, config: Config, vault: SharedVault, secrets: Secr
             cfg.set_progress(Arc::new(move |s| {
                 let _ = stx.send(Msg::Step(s));
             }));
-            let result = purrminal_ssh::connect_blocking(cfg);
-            if c2.load(Ordering::Acquire) {
-                // Nobody is waiting: dropping the session closes it.
-                return;
-            }
-            let _ = tx.send(Msg::Done(result));
+            let result = purrminal_ssh::connect_blocking(cfg).map(ConnectedSsh::from);
+            deliver(&tx, &c2, Msg::Done(result));
         })
         .expect("spawn connect thread");
     AttemptHandle { rx, cancelled }
+}
+
+/// The message already owns shutdown before the flag check. Cancellation,
+/// failed send, and an unread successful send all preserve that ownership.
+fn deliver<T>(tx: &mpsc::Sender<T>, cancelled: &AtomicBool, message: T) {
+    if !cancelled.load(Ordering::Acquire) {
+        let _ = tx.send(message);
+    }
 }
 
 /// Whether a password prompt is meaningful for this profile.
@@ -188,6 +214,79 @@ pub fn download_dir() -> PathBuf {
 mod tests {
     use super::*;
     use purrminal_config::SshOptions;
+
+    fn pending(closes: &Arc<std::sync::atomic::AtomicUsize>) -> PendingParts {
+        use purrminal_session::{SessionControl, SessionParts};
+        struct Probe(Arc<std::sync::atomic::AtomicUsize>);
+        impl SessionControl for Probe {
+            fn resize(&self, _: u16, _: u16) {}
+            fn close(&self) { self.0.fetch_add(1, Ordering::SeqCst); }
+            fn is_closed(&self) -> bool { self.0.load(Ordering::SeqCst) != 0 }
+            fn wait_closed(&self, _: Duration) -> bool { self.is_closed() }
+        }
+        PendingParts::new(SessionParts {
+            reader: Box::new(std::io::empty()), writer: Box::new(std::io::sink()),
+            control: Arc::new(Probe(closes.clone())),
+        })
+    }
+
+    #[test]
+    fn abandoned_success_closes_even_with_a_sender_retained_by_the_transport() {
+        use std::sync::atomic::AtomicUsize;
+        for (cancel_before_send, drop_before_send) in [(true, false), (false, true), (false, false)] {
+            let closes = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel();
+            let mut rx = Some(rx);
+            if drop_before_send { drop(rx.take()); }
+            deliver(&tx, &AtomicBool::new(cancel_before_send), pending(&closes));
+            assert_eq!(closes.load(Ordering::SeqCst), usize::from(cancel_before_send || drop_before_send));
+            drop(rx); // unread queue; tx is deliberately still alive
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+            drop(tx);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn stale_reconnect_or_lost_pane_closes_only_its_delivery() {
+        use super::super::{LatestDelivery, PreparedLink};
+        use std::sync::atomic::AtomicUsize;
+        let old = Arc::new(AtomicUsize::new(0));
+        let new = Arc::new(AtomicUsize::new(0));
+        let mut pane = LatestDelivery::new();
+        let offer = |count: &Arc<_>| PreparedLink { parts: pending(count), description: "fixture".into() };
+        let stale = pane.offer(offer(&old));
+        let current = pane.offer(offer(&new));
+        assert_eq!(old.load(Ordering::SeqCst), 1);
+        assert!(pane.claim(&stale).is_none());
+        assert_eq!(new.load(Ordering::SeqCst), 0);
+        drop(pane); // unbound before the current callback was dispatched
+        assert!(current.take().is_none());
+        assert_eq!(new.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn claimed_success_transfers_once_and_closes_only_on_pane_drop() {
+        use super::super::{LatestDelivery, PreparedLink};
+        use crate::session::{GridSize, RemoteStart, Session, SessionEvent};
+        use std::sync::atomic::AtomicUsize;
+        let closes = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        deliver(&tx, &AtomicBool::new(false), pending(&closes));
+        let mut ticket = LatestDelivery::new();
+        let slot = ticket.offer(PreparedLink { parts: rx.try_recv().unwrap(), description: "fixture".into() });
+        let ready = ticket.claim(&slot).unwrap();
+        assert!(ticket.claim(&slot).is_none());
+        drop(ticket);
+        let pane = Session::spawn_prepared_remote(ready.description, ready.parts,
+            GridSize { cols: 80, rows: 24 }, Default::default());
+        assert!(matches!(pane.events.recv_timeout(Duration::from_secs(5)), Ok(SessionEvent::Wakeup)));
+        assert!(matches!(pane.events.recv_timeout(Duration::from_secs(5)),
+            Ok(SessionEvent::RemoteStart(RemoteStart::Connected))));
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        drop(pane);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn typed_secrets_reach_the_auth_list() {

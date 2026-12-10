@@ -18,7 +18,7 @@ mod view;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -27,31 +27,65 @@ use purrminal_remote::catalog::{step_selection, Catalog, CatalogRow, CatalogSect
 use purrminal_remote::editor::{jump_candidates, Draft, DraftKind, Field, FieldError};
 use purrminal_remote::flow::{classify, Command, ConnectFlow, FlowEvent, FlowState, ReconnectPolicy, Secret};
 use purrminal_remote::recents::{now as unix_now, Outcome, Recents};
-use purrminal_session::SessionParts;
 use purrminal_ssh::{HostKeyDecision, SshControl};
 
 use crate::config_file::{ConfigFile, SaveFailure};
-use crate::session::{RemoteStart, SharedVault};
-use connect::{AttemptHandle, Msg, Secrets};
+use crate::session::{PendingParts, RemoteStart, SharedVault};
+use connect::{AttemptHandle, ConnectedSsh, Msg, Secrets};
 use ime::FieldInput;
 use serial_picker::{SerialPicker, SerialScanPhase};
 use text_field::TextField;
 
 /// A connected SSH session waiting to become a pane.
 pub struct PreparedLink {
-    pub parts: SessionParts,
+    pub parts: PendingParts,
     pub description: String,
 }
 
-pub type LinkSlot = Rc<RefCell<Option<PreparedLink>>>;
+pub struct Binding {
+    control: SshControl,
+    secrets: Secrets,
+}
+
+/// Only the latest reconnect of this exact pane may be published. An event is
+/// a one-shot; removing the pane or cancelling the attempt revokes it too.
+type OnceSlot<T> = Rc<RefCell<Option<T>>>;
+struct LatestDelivery<T>(Weak<RefCell<Option<T>>>);
+
+impl<T> LatestDelivery<T> {
+    fn new() -> Self { Self(Weak::new()) }
+
+    fn cancel(&mut self) {
+        if let Some(slot) = std::mem::take(&mut self.0).upgrade() {
+            slot.take();
+        }
+    }
+
+    fn offer(&mut self, value: T) -> OnceSlot<T> {
+        self.cancel();
+        let slot = Rc::new(RefCell::new(Some(value)));
+        self.0 = Rc::downgrade(&slot);
+        slot
+    }
+
+    fn claim(&mut self, slot: &OnceSlot<T>) -> Option<T> {
+        if !self.0.ptr_eq(&Rc::downgrade(slot)) { return None; }
+        self.0 = Weak::new();
+        slot.take()
+    }
+}
+
+impl<T> Drop for LatestDelivery<T> {
+    fn drop(&mut self) { self.cancel(); }
+}
 
 pub enum RemoteEvent {
-    /// Open a tab. With a filled slot the session is already connected.
-    /// `split`: open beside this pane instead of in a new tab. A direct
-    /// recent ticket is taken once by the workspace installing the new view.
-    Open { profile: Profile, link: LinkSlot, split: Option<u64>, recent: RefCell<Option<DirectRecent>> },
-    /// Replace a pane's dead session with a reconnected one.
-    Respawn { pane: u64, profile: Profile, link: LinkSlot },
+    /// Ordinary non-SSH launch; never used as fallback for an empty delivery.
+    Open { profile: Profile, split: Option<u64>, recent: RefCell<Option<DirectRecent>> },
+    /// Preconnected SSH and its own matching pane binding move together.
+    Connected { profile: Profile, delivery: RefCell<Option<(PreparedLink, Binding)>>, split: Option<u64> },
+    /// Replace a pane's dead session only if its matching reconnect is still current.
+    Respawn { pane: u64, profile: Profile, delivery: OnceSlot<(PreparedLink, SshControl)> },
     ConfigChanged(Config),
     /// The overlay closed; restore terminal focus.
     Dismissed,
@@ -318,6 +352,7 @@ pub struct LiveLink {
     pub attempt: Option<AttemptHandle>,
     pub secrets: Secrets,
     /// Last SSH ping round trip.
+    respawn: LatestDelivery<(PreparedLink, SshControl)>,
     pub rtt_ms: Option<u32>,
     pub ping_inflight: bool,
     pub last_ping: Option<Instant>,
@@ -368,8 +403,6 @@ pub struct RemoteHub {
     short_preview_scroll: Option<(Size<Pixels>, String, ScrollHandle)>,
     short_edit_scroll: ScrollHandle,
     pub links: HashMap<u64, LiveLink>,
-    /// Profile waiting for its pane id after `Open`.
-    pending_bind: Option<(Profile, SshControl, Secrets)>,
     epoch: Instant,
     _ticker: Task<()>,
     pub toast: Option<(String, Instant)>,
@@ -575,7 +608,6 @@ impl RemoteHub {
             short_preview_scroll: None,
             short_edit_scroll: ScrollHandle::new(),
             links: HashMap::new(),
-            pending_bind: None,
             epoch: Instant::now(),
             _ticker: ticker,
             toast: None,
@@ -860,7 +892,7 @@ impl RemoteHub {
             };
             self.hide(cx);
             let split = self.pending_split.take();
-            cx.emit(RemoteEvent::Open { profile, link: Rc::default(), split, recent: RefCell::new(recent) });
+            cx.emit(RemoteEvent::Open { profile, split, recent: RefCell::new(recent) });
             return;
         }
         let ProfileKind::Ssh(o) = &profile.kind else { unreachable!() };
@@ -964,7 +996,7 @@ impl RemoteHub {
         cx.notify();
     }
 
-    fn on_connected(&mut self, session: purrminal_ssh::SshSession, cx: &mut Context<Self>) {
+    fn on_connected(&mut self, session: ConnectedSsh, cx: &mut Context<Self>) {
         let Mode::Connect(card) = &mut self.mode else { return };
         let latency = card.started.elapsed().as_millis() as u32;
         // Store a typed password in the vault when it's unlocked and asked to.
@@ -983,34 +1015,44 @@ impl RemoteHub {
         for e in &session.forward_errors {
             self.toast = Some((self.translator().tf("forward failed: {}", &[&e]), Instant::now()));
         }
-        let control = session.control();
         let description = match &profile.kind {
             ProfileKind::Ssh(o) => format!("{}@{}:{}", o.user, o.host, o.port),
             _ => profile.name.clone(),
         };
-        let link = PreparedLink { parts: session.into_session_parts(), description };
+        let link = PreparedLink { parts: session.parts, description };
         self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, Some(latency)));
-        self.pending_bind = Some((profile.clone(), control, secrets));
+        let delivery = RefCell::new(Some((link, Binding { control: session.control, secrets })));
         self.open = false;
         self.mode = Mode::Browse;
         let split = self.pending_split.take();
-        cx.emit(RemoteEvent::Open { profile, link: Rc::new(RefCell::new(Some(link))), split, recent: RefCell::new(None) });
+        cx.emit(RemoteEvent::Connected { profile, delivery, split });
         cx.notify();
     }
 
-    /// Called by the workspace once the pane for the last `Open` exists.
-    pub fn bind_pane(&mut self, pane: u64) {
-        if let Some((profile, control, secrets)) = self.pending_bind.take() {
-            let mut flow = ConnectFlow::new("", "", false, ReconnectPolicy::default());
-            let now = self.now_ms();
-            flow.handle(FlowEvent::Start { now });
-            flow.handle(FlowEvent::Connected { now });
-            self.links.insert(pane, LiveLink { profile, control, flow, attempt: None, secrets, rtt_ms: None, ping_inflight: false, last_ping: None });
-        }
+    pub fn bind_pane(&mut self, pane: u64, profile: Profile, binding: Binding) {
+        let Binding { control, secrets } = binding;
+        let mut flow = ConnectFlow::new("", "", false, ReconnectPolicy::default());
+        let now = self.now_ms();
+        flow.handle(FlowEvent::Start { now });
+        flow.handle(FlowEvent::Connected { now });
+        self.links.insert(pane, LiveLink { profile, control, flow, attempt: None, secrets,
+            respawn: LatestDelivery::new(), rtt_ms: None, ping_inflight: false, last_ping: None });
+    }
+
+    pub fn claim_respawn(&mut self, pane: u64, delivery: &OnceSlot<(PreparedLink, SshControl)>) -> Option<PreparedLink> {
+        let now = self.now_ms();
+        let live = self.links.get_mut(&pane)?;
+        let (link, control) = live.respawn.claim(delivery)?;
+        live.control = control;
+        live.flow.handle(FlowEvent::Connected { now });
+        let name = live.profile.name.clone();
+        self.flash(self.translator().tf("{} reconnected", &[&name]));
+        Some(link)
     }
 
     pub fn unbind_pane(&mut self, pane: u64) {
-        self.links.remove(&pane);
+        self.links.remove(&pane); // drops pending attempts and invalidates unclaimed reconnects
+        self.last_traffic.remove(&pane);
     }
 
     pub fn link(&self, pane: u64) -> Option<&LiveLink> {
@@ -1041,6 +1083,7 @@ impl RemoteHub {
 
     pub fn stop_reconnect(&mut self, pane: u64, cx: &mut Context<Self>) {
         if let Some(l) = self.links.get_mut(&pane) {
+            l.respawn.cancel();
             l.flow.handle(FlowEvent::Cancel);
             l.attempt = None;
         }
@@ -1052,6 +1095,7 @@ impl RemoteHub {
         let Some(l) = self.links.get_mut(&pane) else { return };
         for c in l.flow.handle(ev) {
             if c == Command::Attempt {
+                l.respawn.cancel();
                 l.attempt = Some(connect::start(l.profile.clone(), config.clone(), vault.clone(), l.secrets.clone()));
             }
         }
@@ -1121,6 +1165,7 @@ impl RemoteHub {
             if matches!(l.flow.state, FlowState::Reconnecting { .. }) {
                 for c in l.flow.handle(FlowEvent::Tick { now }) {
                     if c == Command::Attempt {
+                        l.respawn.cancel();
                         l.attempt = Some(connect::start(l.profile.clone(), config.clone(), vault.clone(), l.secrets.clone()));
                     }
                 }
@@ -1137,11 +1182,8 @@ impl RemoteHub {
                     }
                     Msg::Done(Ok(sess)) => {
                         l.attempt = None;
-                        l.flow.handle(FlowEvent::Connected { now });
-                        l.control = sess.control();
-                        let description = l.profile.name.clone();
-                        let link = PreparedLink { parts: sess.into_session_parts(), description };
-                        respawn.push((pane, l.profile.clone(), link));
+                        let link = PreparedLink { parts: sess.parts, description: l.profile.name.clone() };
+                        respawn.push((pane, l.profile.clone(), l.respawn.offer((link, sess.control))));
                     }
                     Msg::Done(Err(e)) => {
                         l.attempt = None;
@@ -1150,9 +1192,8 @@ impl RemoteHub {
                 }
             }
         }
-        for (pane, profile, link) in respawn {
-            self.flash(self.translator().tf("{} reconnected", &[&profile.name]));
-            cx.emit(RemoteEvent::Respawn { pane, profile, link: Rc::new(RefCell::new(Some(link))) });
+        for (pane, profile, delivery) in respawn {
+            cx.emit(RemoteEvent::Respawn { pane, profile, delivery });
             dirty = true;
         }
         if dirty {

@@ -22,7 +22,7 @@ use crate::line_edit::{Entry, entry_run_at};
 use crate::session::SharedVault;
 use crate::panes::{Axis, Direction, PaneTree, divider_ratio};
 use crate::profile_picker::{ProfilePicker, RowMove};
-use crate::remote::{DirectRecent, RemoteEvent, RemoteHub, LinkSlot};
+use crate::remote::{DirectRecent, RemoteEvent, RemoteHub, PreparedLink};
 use crate::remote::sftp_panel::{SftpEvent, SftpPanel};
 use crate::tabs::TabModel;
 use crate::terminal_copy::CopyDrag;
@@ -89,6 +89,16 @@ impl Tab {
         self.focused = pane;
         self.maximized = false;
         Some(pane)
+    }
+}
+
+impl TabModel<Tab> {
+    /// A surviving window must not keep reconnect attempts for any pane in
+    /// its closed tab. Transferring a tab uses a different, live-ownership path.
+    fn close_and_unbind(&mut self, index: usize, mut unbind: impl FnMut(u64)) -> Option<Tab> {
+        let tab = self.close(index)?;
+        tab.panes.for_each_leaf(&mut unbind);
+        Some(tab)
     }
 }
 
@@ -583,60 +593,59 @@ impl Workspace {
         self.ix.subs.insert(id, sub);
     }
 
-    fn prepared_session(&self, link: &LinkSlot) -> Option<crate::session::Session> {
-        let prepared = link.borrow_mut().take()?;
+    fn prepared_session(&self, prepared: PreparedLink) -> crate::session::Session {
         let mut options = alacritty_terminal::term::Config {
             scrolling_history: self.config.terminal.effective_scrollback_lines() as usize,
             ..Default::default()
         };
         options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(&self.config);
-        let parts = prepared.parts;
-        Some(crate::session::Session::spawn_remote(
+        crate::session::Session::spawn_prepared_remote(
             prepared.description,
-            Box::new(move || Ok(parts)),
+            prepared.parts,
             crate::session::GridSize { cols: 80, rows: 24 },
             options,
-        ))
+        )
     }
 
     fn on_remote_event(&mut self, _hub: &Entity<RemoteHub>, ev: &RemoteEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            RemoteEvent::Open { profile, link, split, recent } => {
-                match self.prepared_session(link) {
-                    Some(session) => {
-                        let id = workspace_windows::alloc_id();
-                        self.install_session(id, session, profile, None, window, cx);
-                        let placed = split.filter(|t| self.has_active_pane(*t)).is_some_and(|target| {
-                            let tab = self.tabs.active_mut().expect("active tab checked");
-                            let ok = tab.panes.split(target, Axis::Horizontal, id);
-                            if ok {
-                                tab.focused = id;
-                                tab.maximized = false;
-                            }
-                            ok
-                        });
-                        if !placed {
-                            self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None, named_template: false });
-                        }
-                        self.remote.update(cx, |hub, _| hub.bind_pane(id));
-                    }
-                    None => {
-                        let recent = recent.borrow_mut().take();
-                        let ok = match split.filter(|t| self.has_active_pane(*t)) {
-                            Some(target) => self.split_profile(profile, Direction::Right, target, recent, window, cx),
-                            None => self.create_tab(profile, recent, window, cx),
-                        };
-                        self.workspace_launch_failed = !ok;
-                    }
-                }
+            RemoteEvent::Open { profile, split, recent } => {
+                let recent = recent.borrow_mut().take();
+                let ok = match split.filter(|t| self.has_active_pane(*t)) {
+                    Some(target) => self.split_profile(profile, Direction::Right, target, recent, window, cx),
+                    None => self.create_tab(profile, recent, window, cx),
+                };
+                self.workspace_launch_failed = !ok;
                 self.focus_active(window, cx);
                 cx.notify();
             }
-            RemoteEvent::Respawn { pane, profile, link } => {
+            RemoteEvent::Connected { profile, delivery, split } => {
+                let Some((link, binding)) = delivery.take() else { return };
+                let session = self.prepared_session(link);
+                let id = workspace_windows::alloc_id();
+                self.install_session(id, session, profile, None, window, cx);
+                let placed = split.filter(|t| self.has_active_pane(*t)).is_some_and(|target| {
+                    let tab = self.tabs.active_mut().expect("active tab checked");
+                    let ok = tab.panes.split(target, Axis::Horizontal, id);
+                    if ok {
+                        tab.focused = id;
+                        tab.maximized = false;
+                    }
+                    ok
+                });
+                if !placed {
+                    self.tabs.open(Tab { id, panes: PaneTree::Leaf(id), focused: id, maximized: false, name: None, named_template: false });
+                }
+                self.remote.update(cx, |hub, _| hub.bind_pane(id, profile.clone(), binding));
+                self.focus_active(window, cx);
+                cx.notify();
+            }
+            RemoteEvent::Respawn { pane, profile, delivery } => {
                 if !self.terminals.contains_key(pane) {
                     return;
                 }
-                if let Some(session) = self.prepared_session(link) {
+                if let Some(link) = self.remote.update(cx, |hub, _| hub.claim_respawn(*pane, delivery)) {
+                    let session = self.prepared_session(link);
                     self.install_session(*pane, session, profile, None, window, cx);
                     if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == *pane) {
                         self.sftp = None;
@@ -756,8 +765,7 @@ impl Workspace {
         true
     }
 
-    fn close_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.remote.update(cx, |hub, _| hub.unbind_pane(id));
+    fn release_closed_pane_view(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.sftp.as_ref().is_some_and(|p| p.read(cx).pane == id) {
             self.sftp = None;
             self._sftp_events = None;
@@ -767,6 +775,11 @@ impl Workspace {
         self.schemes.remove(&id);
         self.ix.subs.remove(&id);
         if self.ix.menu.as_ref().is_some_and(|m| m.pane == id) { self.ix.menu = None; }
+    }
+
+    fn close_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote.update(cx, |hub, _| hub.unbind_pane(id));
+        self.release_closed_pane_view(id, cx);
         let Some(i) = self.tabs.position(|t| t.panes.contains(id)) else { return };
         if self.tabs.get(i).is_some_and(|t| t.panes.leaves().len() == 1) {
             let tab = self.tabs.get(i).expect("tab exists");
@@ -800,14 +813,10 @@ impl Workspace {
         if self.ix.rename.as_ref().is_some_and(|r| self.tabs.get(i).is_some_and(|t| t.id == r.tab_id)) {
             self.ix.rename = None;
         }
-        if let Some(tab) = self.tabs.close(i) {
+        let tab = self.remote.update(cx, |hub, _| self.tabs.close_and_unbind(i, |id| hub.unbind_pane(id)));
+        if let Some(tab) = tab {
             self.remember_closed_tab(&tab);
-            for id in tab.panes.leaves() {
-                self.copy_drag.cancel_owner(id);
-                self.terminals.remove(&id);
-                self.schemes.remove(&id);
-                self.ix.subs.remove(&id);
-            }
+            tab.panes.for_each_leaf(&mut |id| self.release_closed_pane_view(id, cx));
         }
         if self.tabs.is_empty() {
             self.close_empty_window(window, cx);
@@ -3245,6 +3254,40 @@ impl Render for Workspace {
             }
             None => frame.into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_close_tests {
+    use super::{Axis, PaneTree, Tab, TabModel};
+    use crate::remote::connect::AttemptHandle;
+    use std::collections::HashMap;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+
+    #[test]
+    fn closing_a_whole_tab_unbinds_each_live_leaf_and_keeps_its_neighbor() {
+        let tab = |id, panes| Tab { id, panes, focused: id, maximized: false, name: None, named_template: false };
+        let mut tree = PaneTree::Leaf(7);
+        assert!(tree.split(7, Axis::Horizontal, 11));
+        assert!(tree.split(11, Axis::Vertical, 13));
+        let mut tabs = TabModel::new();
+        tabs.open(tab(7, tree));
+        tabs.open(tab(19, PaneTree::Leaf(19)));
+
+        let mut links = HashMap::new();
+        let mut flags = HashMap::new();
+        for id in [7, 11, 13, 19] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            flags.insert(id, cancelled.clone());
+            links.insert(id, AttemptHandle { rx: mpsc::channel().1, cancelled });
+        }
+        assert!(tabs.close_and_unbind(2, |_| panic!("no such tab")).is_none());
+        let closed = tabs.close_and_unbind(0, |id| assert!(links.remove(&id).is_some())).unwrap();
+        assert_eq!(closed.id, 7);
+        assert!([7, 11, 13].into_iter().all(|id| flags[&id].load(Ordering::Acquire)));
+        assert!(!flags[&19].load(Ordering::Acquire));
+        assert_eq!(links.len(), 1);
+        assert_eq!(tabs.active().unwrap().id, 19);
     }
 }
 
