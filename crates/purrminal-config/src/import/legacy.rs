@@ -2,7 +2,7 @@
 //! stored connection profiles in provider tables. Normalize a parsed copy only.
 //! Upstream:
 //! https://github.com/Eugeny/tabby/blob/v1.0.238/tabby-core/src/services/config.service.ts#L302-L373
-use super::{option_uint, ConfigError, Importer};
+use super::{option_uint, ConfigError, Importer, SourceTable};
 use serde_yaml::Value;
 
 mod ssh;
@@ -49,7 +49,7 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer) -> Result<(),
         ssh::normalize(root, importer, version, ssh)?;
     }
     if version < 3 && serial {
-        normalize_serial(root)?;
+        normalize_serial(root, importer)?;
     }
     Ok(())
 }
@@ -105,6 +105,7 @@ fn normalize_terminal(root: &mut Value, importer: &mut Importer) -> Result<(), C
         importer.warn("legacy terminal.environment is not applied; only per-profile environment settings are imported");
     }
     for (i, row) in rows.iter_mut().enumerate() {
+        importer.origins.capture(SourceTable::LegacyShells, i + 1, row);
         let fail = |reason| ConfigError::LegacyTabbyRow { row: i + 1, reason };
         let row = row.as_mapping_mut().ok_or_else(|| fail("expected a mapping"))?;
         if row.contains_key("<<") {
@@ -131,7 +132,7 @@ fn normalize_terminal(root: &mut Value, importer: &mut Importer) -> Result<(), C
     Ok(())
 }
 
-fn normalize_serial(root: &mut Value) -> Result<(), ConfigError> {
+fn normalize_serial(root: &mut Value, importer: &mut Importer) -> Result<(), ConfigError> {
     use ConfigError::LegacyTabbySource as Error;
     let source = root.get_mut("serial").and_then(Value::as_mapping_mut)
         .expect("connections on a provider imply a mapping");
@@ -144,7 +145,8 @@ fn normalize_serial(root: &mut Value) -> Result<(), ConfigError> {
     let profiles = &mut root["profiles"];
     if profiles.is_null() { *profiles = Value::Sequence(vec![]); }
     let profiles = profiles.as_sequence_mut().ok_or(Error("profiles must be a list when importing serial.connections"))?;
-    for row in connections {
+    for (i, row) in connections.into_iter().enumerate() {
+        importer.origins.capture(SourceTable::LegacySerial, i + 1, &row);
         let Value::Mapping(mut options) = row else {
             return Err(Error("serial.connections rows must be mappings"));
         };

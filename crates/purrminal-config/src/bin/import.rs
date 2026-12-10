@@ -5,7 +5,7 @@
 //! overwrite an existing output unless `--force` is given. The input YAML is
 //! never an output destination; `-` prints to stdout.
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -27,12 +27,71 @@ fn check_output_path(input: &Path, output: &Path) -> io::Result<()> {
     }
 }
 
+const ORIGIN_MODE: &str = "--inspect-profile-origins";
+const USAGE: &str = "usage: purrminal-config-import [--force] [TABBY_CONFIG_YAML] [OUT_TOML|-]
+       purrminal-config-import --inspect-profile-origins < TABBY_CONFIG_YAML";
+
+/// Separate, bounded stdin-only inspection. Never take the usual default
+/// input/output paths, echo raw config diagnostics, or save the config.
+fn inspect_origins() -> Result<(), &'static str> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    const MAX_ROWS: usize = 4096;
+    let mut data = Vec::new();
+    io::stdin().lock().take(MAX_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "cannot read YAML from stdin")?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err("source exceeds the 1 MiB inspection limit");
+    }
+    let text = std::str::from_utf8(&data).map_err(|_| "source is not UTF-8")?;
+    use purrminal_config::{import::TabbySourceError, ConfigError};
+    let report = purrminal_config::import::import_tabby_yaml(text).map_err(|e| match e {
+        ConfigError::DuplicateImportedProfileId { .. } => "duplicate profile IDs; no rows reported",
+        ConfigError::TabbySource(TabbySourceError::Encrypted) => "encrypted source; no rows reported",
+        _ => "cannot inspect this Tabby source; no rows reported",
+    })?;
+    let origins = report.profile_origins();
+    if origins.len() > MAX_ROWS {
+        return Err("source exceeds the 4096-row inspection limit");
+    }
+    let mut out = io::stdout().lock();
+    let write_failed = |_| "cannot write inspection to stdout";
+    writeln!(out, "source-table source-row source-type source-id-form output-row")
+        .map_err(write_failed)?;
+    if let Some(slot) = report.fallback_output_row() {
+        writeln!(out, "(generated-fallback) - - - {slot}").map_err(write_failed)?;
+    }
+    for row in origins {
+        write!(out, "{} {} {} {} ", row.table.path(), row.source_row,
+            row.source_type.label(), row.source_id.label()).map_err(write_failed)?;
+        if let Some(slot) = row.output_row {
+            writeln!(out, "{slot}").map_err(write_failed)?;
+        } else {
+            writeln!(out, "(skipped)").map_err(write_failed)?;
+        }
+    }
+    out.flush().map_err(write_failed)
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == ORIGIN_MODE) {
+        if args.len() != 1 {
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+        return match inspect_origins() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let force = args.iter().any(|a| a == "--force" || a == "-f");
     args.retain(|a| a != "--force" && a != "-f");
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("usage: purrminal-config-import [--force] [TABBY_CONFIG_YAML] [OUT_TOML|-]");
+        eprintln!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     let input = args

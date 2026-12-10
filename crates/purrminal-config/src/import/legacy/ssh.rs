@@ -50,7 +50,8 @@ pub(super) fn normalize(root: &mut Value, importer: &mut Importer, version: u32,
         *profiles = Value::Sequence(Vec::new());
     }
     let profiles = profiles.as_sequence_mut().ok_or(Invalid("profiles must be a list when importing legacy ssh routes"))?;
-    for row in connections {
+    for (i, row) in connections.into_iter().enumerate() {
+        importer.origins.capture(super::SourceTable::LegacySsh, i + 1, &row);
         let id = allocate_import_id(&mut reserved, format!("ssh:imported:{}", profiles.len()));
         profiles.push(profile(row, version, id, importer)?);
     }

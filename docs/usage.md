@@ -445,6 +445,26 @@ without writing to a config file, pass `-` as the output:
 ```sh
 cargo run --locked -p purrminal-config --bin purrminal-config-import -- ./config.yaml -
 ```
+To see where profile rows came from without printing their IDs or configuration
+values, inspect a **fresh YAML** on stdin. This mode reads no default file and
+never writes a configuration:
+
+```sh
+purrminal-config-import --inspect-profile-origins < ./config.yaml
+```
+
+Source and output row numbers are one-based. A skipped row has no output slot,
+and a generated fallback has no source row. The ID column reports the original
+YAML *form* (for example, text vs. number), not the ID itself. IDs in old
+`terminal.profiles`, `ssh.connections` and `serial.connections` are reminted
+even when the source ID was text. For flat SSH and serial connection lists,
+the provider comes from the table, not an option named `type`. Receipts apply
+only to this import; they cannot identify the same profile across files or devices. Limit: 1 MiB and
+4,096 source rows.
+
+可从标准输入只读查看各配置行的原始表、序号和 ID 的 YAML 类型；不显示 ID 内容，
+不读写默认配置。输出行号仅对本次导入有效，不能据此认定不同设备上的配置相同。
+
 If source profile IDs are repeated, import stops and identifies the two rows;
 correct the source first. It never assigns a missing ID to one already used
 by a saved profile, default connection, SSH jump, or per-profile shortcut.

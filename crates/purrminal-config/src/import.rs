@@ -13,9 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod color_scheme;
 mod legacy;
 mod local;
+mod origins;
 mod ssh_auth;
 mod ssh_route;
 mod split_layout;
+use origins::FreshProfileOrigins;
+pub use origins::{ProfileOrigin, SourceIdForm, SourceProvider, SourceTable};
 pub use split_layout::{local_split_source, LocalSplitImportError, LocalSplitNode, SplitLayoutReason};
 
 /// A skipped named layout; no recovery token or embedded pane data is retained.
@@ -138,6 +141,7 @@ pub struct SerialImportReview {
 
 #[derive(Debug, Clone)]
 pub struct ImportReport {
+    profile_origins: FreshProfileOrigins,
     pub config: Config,
     pub warnings: Vec<String>,
     /// Profiles with serial import warnings, keyed by the final imported ID.
@@ -152,6 +156,18 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    /// Anonymous source positions captured during this import, not inferred
+    /// from the mutable output config or its profile IDs.
+    pub fn profile_origins(&self) -> &[ProfileOrigin] {
+        self.profile_origins.rows()
+    }
+
+    /// One-based slot at the instant of conversion, if the importer added a
+    /// fallback. A generated fallback has no source row.
+    pub fn fallback_output_row(&self) -> Option<usize> {
+        self.profile_origins.fallback_output_row()
+    }
+
     /// Rows from the source in a fresh import report, with their output config indices.
     /// These are not YAML row numbers or persistent origin metadata.
     /// Excludes only the shell this conversion added. A source row with an allocated
@@ -203,6 +219,11 @@ pub fn import_tabby_yaml(text: &str) -> Result<ImportReport, ConfigError> {
     }
     require_clear_source(&root)?;
     let mut importer = Importer::default();
+    if let Some(rows) = get(&root, "profiles").and_then(Value::as_sequence) {
+        for (i, row) in rows.iter().enumerate() {
+            importer.origins.capture(SourceTable::Profiles, i + 1, row);
+        }
+    }
     legacy::normalize(&mut root, &mut importer)?;
     let reserved_ids = reserve_profile_ids(&root)?;
     importer.run(&root, reserved_ids)
@@ -439,6 +460,7 @@ impl<'a> ProfileOptionFields<'a> {
 
 #[derive(Default)]
 struct Importer {
+    origins: FreshProfileOrigins,
     warnings: Vec<String>,
     serial_reviews: BTreeMap<String, SerialImportReview>,
     split_layout_reviews: Vec<SplitLayoutReview>,
@@ -502,10 +524,12 @@ impl Importer {
             }
             let added = shell.id.clone();
             cfg.profiles.insert(0, shell);
+            self.origins.prepend_fallback();
             Some(added)
         };
         cfg.default_profile = selected;
         Ok(ImportReport {
+            profile_origins: self.origins,
             config: cfg,
             warnings: self.warnings,
             serial_reviews: self.serial_reviews,
@@ -924,6 +948,7 @@ impl Importer {
             prof.weight = f(p, "weight").map(|x| x as i32).unwrap_or(0);
             prof.color_scheme = profile_schemes.remove(&i);
             cfg.profiles.push(prof);
+            self.origins.converted(i, cfg.profiles.len());
         }
         ssh_route::check_inherited_jumps(&cfg.profiles, seq, &inherited_jumps)
     }
