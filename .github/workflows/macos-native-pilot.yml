@@ -4,7 +4,7 @@ name: macOS ARM64 native preview pilot
 on:
   push:
     branches: [dot/named-split-readiness]
-    paths: [.github/workflows/macos-native-pilot.yml]
+    paths: [.github/workflows/macos-native-pilot.yml, .github/native-qualification]
 
 permissions: {}
 

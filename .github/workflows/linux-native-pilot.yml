@@ -1,10 +1,10 @@
 name: Linux native workspace, SSH and X11 pilot
 
-# Only a deliberate workflow change on the development branch triggers this.
+# Source-only backups do not opt into this pilot.
 on:
   push:
     branches: [dot/named-split-readiness]
-    paths: [.github/workflows/linux-native-pilot.yml]
+    paths: [.github/workflows/linux-native-pilot.yml, .github/native-qualification]
 
 permissions: {}
 

@@ -1,8 +1,8 @@
 # Linux hosted workspace, SSH and X11 pilot
 
-The [workflow](../.github/workflows/linux-native-pilot.yml) runs only after
-a change to **that workflow file** is pushed to `dot/named-split-readiness`
-in the public `conefedu/purrminal` repository. Ordinary source backups do
+The [workflow](../.github/workflows/linux-native-pilot.yml) runs when a push to
+`dot/named-split-readiness` in the public `conefedu/purrminal` repository changes
+its own workflow file or the [shared qualification marker](native-qualification.md). Ordinary source backups do
 not trigger it. It uses a standard Ubuntu 24.04 x64 VM, which GitHub
 [provides free for public repositories](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job).
 It checks out the event commit anonymously, grants no token permissions,

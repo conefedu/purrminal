@@ -18,8 +18,8 @@ pwsh -NoProfile -File .\tools\build-windows-preview.ps1 -ExpectedCommit $commit 
 
 ## 云端构建核验 / Hosted build-only pilot
 
-[Windows 核验工作流](../.github/workflows/windows-preview-pilot.yml)仅在公开仓库的
-`dot/named-split-readiness` 分支推送**且该工作流文件自身被修改**时触发。
+公开仓库 `conefedu/purrminal` 的 `dot/named-split-readiness` 分支推送修改了
+[Windows 核验工作流](../.github/workflows/windows-preview-pilot.yml)本身或[共同验收标记](native-qualification.md)时触发。
 它使用标准 `windows-2025` x64 运行器，匿名检出本次推送的准确提交，运行上面的
 原生构建与 ConPTY 测试，再本地核验 ZIP；不缓存、不上传、不发布。
 结果只适用于对应源码 SHA；工作流启动不等于测试通过。

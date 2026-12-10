@@ -5,7 +5,7 @@ name: Windows native preview pilot
 on:
   push:
     branches: [dot/named-split-readiness]
-    paths: [.github/workflows/windows-preview-pilot.yml]
+    paths: [.github/workflows/windows-preview-pilot.yml, .github/native-qualification]
 
 permissions: {}
 

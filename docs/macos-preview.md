@@ -23,7 +23,7 @@ python3 tools/macos-preview.py build --commit "$commit" --output "$out"
 
 ## Apple Silicon 云端验收 / Hosted ARM64 pilot
 
-[该工作流](../.github/workflows/macos-native-pilot.yml)只响应公开仓库 `conefedu/purrminal` 的 `dot/named-split-readiness` 分支上对**此工作流文件本身**的推送。使用[公共仓库免费的标准 GitHub 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories) `macos-15`，不启用较大型号。运行器以匿名 Git 精确取回事件提交，使用镜像上的 Xcode 16.4，不请求令牌权限、不上传产物、不持久化缓存、不更改仓库设置。锁定依赖取回后离线构建，测试状态和预览包均只保存在一次性机器上。
+公开仓库 `conefedu/purrminal` 的 `dot/named-split-readiness` 分支推送修改了[该工作流](../.github/workflows/macos-native-pilot.yml)本身或[共同验收标记](native-qualification.md)时触发。使用[公共仓库免费的标准 GitHub 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories) `macos-15`，不启用较大型号。运行器以匿名 Git 精确取回事件提交，使用镜像上的 Xcode 16.4，不请求令牌权限、不上传产物、不持久化缓存、不更改仓库设置。锁定依赖取回后离线构建，测试状态和预览包均只保存在一次性机器上。
 
 日志分别记录原生 release 构建、三个指定 PTY 测试、工作区测试命令、解包后的签名与 CLI 验证、最终 ZIP 摘要。只把实际出现的成功记录算作对应提交的证据；这不证明每个可选 OpenSSH / 串口用例都实际运行。即使全部通过，也不是 Intel 机器、Finder 启动、图形界面、输入法、正式签名或公证的验收。
 
