@@ -3,6 +3,8 @@
 use super::*;
 use crate::line_edit::Entry;
 
+const PREVIEW_TABBY: &str = "Preview Tabby YAML";
+
 const GROUPS: &[(Section, &[(&str, &str)])] = &[
     (Section::Appearance, &[("Font", "family typeface monospace 字体"), ("Font size", "字号 zoom"),
         ("Window opacity", "alpha transparency 透明度"), ("Cursor motion", "blink caret glide 光标"),
@@ -12,7 +14,7 @@ const GROUPS: &[(Section, &[(&str, &str)])] = &[
         ("Copy on select", "selection clipboard 复制 剪贴板"), ("Scrollback", "history buffer lines 滚动历史")]),
     (Section::ColorScheme, &[("Mode", "ansi dark light theme palette 配色方案 主题 深色 浅色")]),
     (Section::Profiles, &[("Add local profile", "shell command 环境 本地 shell"),
-        ("Default profile", "ssh serial telnet connections 新建标签 连接 默认"), ("Preview Tabby YAML", "import migrate 导入 迁移")]),
+        ("Default profile", "ssh serial telnet connections 新建标签 连接 默认"), (PREVIEW_TABBY, "import migrate 导入 迁移")]),
     (Section::Hotkeys, &[("Keybindings", "shortcut record conflicts 快捷键 冲突 录制")]),
     (Section::Windows, &[("Restore session", "recover tabs folders startup 恢复 会话"),
         ("Dropdown terminal hotkey", "quake global shortcut 下拉 全局 快捷键")]),
@@ -22,6 +24,17 @@ const GROUPS: &[(Section, &[(&str, &str)])] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hit { section: Section, label: Option<&'static str> }
+
+impl Hit {
+    fn landing(self) -> SettingsControl {
+        if self.section == Section::Profiles && self.label == Some(PREVIEW_TABBY) {
+            SettingsControl::ChoosePreview
+        } else {
+            SettingsControl::Section(Section::ALL.iter().position(|s| *s == self.section)
+                .expect("finder groups are Settings sections"))
+        }
+    }
+}
 
 fn find(query: &str) -> Vec<Hit> {
     let query = query.to_lowercase();
@@ -72,11 +85,11 @@ impl Finder {
         let n = self.hits.len();
         if n > 0 { self.selected = if back { (self.selected+n-1)%n } else { (self.selected+1)%n }; }
     }
-    fn destination(&self, wanted: Option<Section>) -> Option<Section> {
+    fn destination(&self, wanted: Option<Section>) -> Option<Hit> {
         if self.entry.composition.active() { return None; }
         match wanted {
-            Some(s) => self.hits.iter().any(|hit| hit.section == s).then_some(s),
-            None => self.hits.get(self.selected).map(|hit| hit.section),
+            Some(s) => self.hits.iter().copied().find(|hit| hit.section == s),
+            None => self.hits.get(self.selected).copied(),
         }
     }
 }
@@ -96,11 +109,14 @@ impl SettingsView {
         window.focus(&self.finder_input);
         cx.notify();
     }
-    fn finish_finder(&mut self, choice: Option<Section>, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_finder(&mut self, choice: Option<Hit>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(finder) = self.finder.take() else { return; };
-        let focus = if let Some(section) = choice {
-            self.set_section(section, cx);
-            Section::ALL.iter().position(|s| *s == section).map(SettingsControl::Section)
+        let focus = if let Some(hit) = choice {
+            self.set_section(hit.section, cx);
+            Some(hit.landing())
+        } else if finder.return_to == Some(SettingsControl::ClearPreview) && !self.preview.can_clear() {
+            // A chooser can finish empty while the finder is open.
+            Some(SettingsControl::ChoosePreview)
         } else { finder.return_to };
         if let Some(control) = focus { window.focus(self.control_focus(control)); }
         else { window.focus(&self.settings_focus); }
@@ -191,7 +207,7 @@ mod tests {
         assert_eq!(find("   ").iter().map(|h| h.section).collect::<Vec<_>>(), Section::ALL);
         for section in Section::ALL {
             let m = Finder::new(section, None);
-            assert_eq!(m.destination(None), Some(section));
+            assert_eq!(m.destination(None).map(|h| h.section), Some(section));
             assert_eq!(find(section.label())[0].section, section);
             assert_eq!(find(Locale::SimplifiedChinese.text(section.label()))[0].section, section);
         }
@@ -208,10 +224,27 @@ mod tests {
         assert!(find("nonesuch").is_empty());
     }
     #[test]
+    fn explicit_preview_match_focuses_choose_without_starting_it() {
+        for q in ["Tabby YAML", "导入", "迁移", "profiles import"] {
+            let mut f = Finder::new(Section::Appearance, None);
+            assert!(f.entry.insert(q));
+            f.changed();
+            for wanted in [None, Some(Section::Profiles)] {
+                assert_eq!(f.destination(wanted).map(|h| h.landing()), Some(SettingsControl::ChoosePreview), "{q}");
+            }
+            f.entry.composition.mark("中", Some(0..1));
+            assert_eq!(f.destination(None), None);
+            assert_eq!(f.destination(Some(Section::Profiles)), None);
+        }
+        for q in ["", "Profiles", "连接", "Default profile"] {
+            assert!(find(q).iter().all(|hit| hit.landing() != SettingsControl::ChoosePreview), "{q}");
+        }
+    }
+    #[test]
     fn stale_rows_no_matches_and_preedit_do_not_open_sections() {
         let mut m = Finder::new(Section::Appearance, Some(SettingsControl::Font));
         m.step(true);
-        assert_eq!(m.destination(None), Some(Section::Language));
+        assert_eq!(m.destination(None).map(|h| h.section), Some(Section::Language));
         assert!(m.entry.insert("clipboard")); m.changed();
         assert_eq!(m.destination(Some(Section::Language)), None);
         m.entry.composition.mark("剪", Some(0..1));

@@ -95,6 +95,8 @@ enum SettingsControl {
     Section(usize),
     Language(usize),
     HotkeysSearch,
+    ChoosePreview,
+    ClearPreview,
     Finder,
     Font,
     Save,
@@ -104,17 +106,19 @@ const LANGUAGES: [(Locale, &str); 2] = [
     (Locale::English, "English"), (Locale::SimplifiedChinese, "简体中文"),
 ];
 
-fn settings_controls(section: Section, can_save: bool, can_find: bool) -> impl DoubleEndedIterator<Item = SettingsControl> {
+fn settings_controls(section: Section, can_save: bool, can_find: bool, has_preview: bool) -> impl DoubleEndedIterator<Item = SettingsControl> {
     (0..Section::ALL.len()).map(SettingsControl::Section)
         .chain((0..if section == Section::Language { LANGUAGES.len() } else { 0 })
             .map(SettingsControl::Language))
         .chain((section == Section::Hotkeys).then_some(SettingsControl::HotkeysSearch))
         .chain((section == Section::Appearance).then_some(SettingsControl::Font))
+        .chain((section == Section::Profiles).then_some(SettingsControl::ChoosePreview))
+        .chain((section == Section::Profiles && has_preview).then_some(SettingsControl::ClearPreview))
         .chain(can_save.then_some(SettingsControl::Save))
         .chain(can_find.then_some(SettingsControl::Finder))
 }
 
-fn step_settings_focus(section: Section, can_save: bool, can_find: bool, focused: Option<SettingsControl>, back: bool) -> SettingsControl {
+fn step_settings_focus(section: Section, can_save: bool, can_find: bool, has_preview: bool, focused: Option<SettingsControl>, back: bool) -> SettingsControl {
     fn step(mut ordered: impl Iterator<Item = SettingsControl>, focused: Option<SettingsControl>) -> SettingsControl {
         let first = ordered.next().expect("settings has section controls");
         match focused {
@@ -123,7 +127,7 @@ fn step_settings_focus(section: Section, can_save: bool, can_find: bool, focused
             None => first,
         }
     }
-    let ordered = settings_controls(section, can_save, can_find);
+    let ordered = settings_controls(section, can_save, can_find, has_preview);
     if back { step(ordered.rev(), focused) } else { step(ordered, focused) }
 }
 
@@ -192,6 +196,8 @@ pub struct SettingsView {
     scheme_scroll: ScrollHandle,
     problems_scroll: ScrollHandle,
     preview: preview::State,
+    preview_focus: [FocusHandle; 2],
+    profiles_scroll: ScrollHandle,
     local_draft: Option<Draft>,
     local_scroll: ScrollHandle,
     reveal_local: bool,
@@ -358,6 +364,8 @@ impl SettingsView {
             scheme_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             preview: preview::State::default(),
+            preview_focus: std::array::from_fn(|_| cx.focus_handle()),
+            profiles_scroll: ScrollHandle::new(),
             local_draft: None,
             local_scroll: ScrollHandle::new(),
             reveal_local: false,
@@ -653,6 +661,8 @@ impl SettingsView {
             SettingsControl::Section(index) => &self.nav_focus[index],
             SettingsControl::Language(index) => &self.language_focus[index],
             SettingsControl::HotkeysSearch => &self.search_focus,
+            SettingsControl::ChoosePreview => &self.preview_focus[0],
+            SettingsControl::ClearPreview => &self.preview_focus[1],
             SettingsControl::Finder => &self.finder_button,
             SettingsControl::Font => &self.font_focus,
             SettingsControl::Save => &self.save_focus,
@@ -660,7 +670,7 @@ impl SettingsView {
     }
 
     fn focused_control(&self, window: &Window) -> Option<SettingsControl> {
-        settings_controls(self.section, self.can_save(), self.can_find_section())
+        settings_controls(self.section, self.can_save(), self.can_find_section(), self.preview.can_clear())
             .find(|control| self.control_focus(*control).is_focused(window))
     }
 
@@ -670,7 +680,7 @@ impl SettingsView {
         let focused = self.focused_control(window);
         if key == "tab" {
             if !held {
-                let next = step_settings_focus(self.section, self.can_save(), self.can_find_section(), focused, shift);
+                let next = step_settings_focus(self.section, self.can_save(), self.can_find_section(), self.preview.can_clear(), focused, shift);
                 window.focus(self.control_focus(next));
                 self.reveal_control = true;
                 cx.notify();
@@ -700,6 +710,13 @@ impl SettingsView {
                 if locale != Locale::for_config(&self.config) {
                     self.edit(cx, |config| config.appearance.language = Some(locale.tag().into()));
                 }
+            }
+            SettingsControl::ChoosePreview if self.section == Section::Profiles => self.choose_preview_file(cx),
+            SettingsControl::ClearPreview if self.section == Section::Profiles && self.preview.can_clear() => {
+                self.clear_preview(cx);
+                // This button disappears. Keep the next keyboard action in the preview.
+                window.focus(self.control_focus(SettingsControl::ChoosePreview));
+                self.reveal_control = true;
             }
             SettingsControl::Font if self.section == Section::Appearance => self.open_font_picker(window, cx),
             SettingsControl::Save if self.can_save() => self.save(cx),
@@ -1328,18 +1345,31 @@ impl SettingsView {
         }
     }
 
-    fn import_preview_panel(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn import_preview_panel(&self, compact: bool, reveal: Option<usize>, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let controls = div().flex().flex_shrink_0().items_center().gap_2()
             .when(compact, |bar| bar.w_full().min_w_0().flex_wrap())
-            .child(self.button(
-                "choose-tabby-yaml",
-                "Choose YAML",
-                self.preview.activity.is_none(),
-                cx,
-                |t, cx| t.choose_preview_file(cx),
-            ))
-            .when(self.preview.outcome.is_some() || self.preview.activity.is_some(), |bar| {
-                bar.child(self.button("clear-tabby-preview", "Clear", false, cx, |t, cx| t.clear_preview(cx)))
+            .child(self.control_button(SettingsControl::ChoosePreview, "choose-tabby-yaml",
+                "Choose YAML", self.preview.activity.is_none(), window, cx))
+            .when(self.preview.can_clear(), |bar| {
+                bar.child(self.control_button(SettingsControl::ClearPreview, "clear-tabby-preview",
+                    "Clear", false, window, cx))
+            })
+            .when_some(reveal, |bar, index| {
+                let scroll = self.profiles_scroll.clone();
+                // The bilingual hint and the buttons can wrap independently. Reveal
+                // the focused button, not the entire (potentially very long) preview.
+                bar.on_children_prepainted(move |buttons, window, _| {
+                    let Some(button) = buttons.get(index) else { return; };
+                    let view = scroll.bounds();
+                    let offset = scroll.offset();
+                    if let Some(y) = draft_reveal_y(view.top()..view.bottom(),
+                        (button.top() - offset.y)..(button.bottom() - offset.y),
+                        offset.y, scroll.max_offset().height)
+                    {
+                        scroll.set_offset(point(offset.x, y));
+                        window.request_animation_frame();
+                    }
+                })
             });
         let mut panel = div().id("tabby-yaml-preview").w_full().min_w_0()
             .flex().flex_col().gap_3().p_4().rounded_md()
@@ -1548,15 +1578,16 @@ impl SettingsView {
         groups
     }
 
-    fn profiles(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn profiles(&self, compact: bool, reveal: Option<usize>, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let writable = self.file.save_blocker().is_none();
         let locale = Locale::for_config(&self.config);
         let mut out = div().id("profiles").flex().flex_col().gap_2().size_full().min_w_0().overflow_y_scroll()
+            .track_scroll(&self.profiles_scroll)
             .when(writable, |p| p.child(div().flex().child(self.action_button(
                 "add-local-profile", "Add local profile", false, cx,
                 |view, window, cx| view.open_local_draft(None, window, cx),
             ))))
-            .child(self.import_preview_panel(compact, cx));
+            .child(self.import_preview_panel(compact, reveal, window, cx));
         let default_id = self.config.default_profile().id;
         let mut idx = 0usize;
         let mut rows = ProfileRows::new(&self.config.profiles);
@@ -2192,16 +2223,21 @@ impl Render for SettingsView {
             // Find is near the top of the first panel; do not try to fit the
             // whole panel into a viewport shorter than the panel itself.
             Some(SettingsControl::HotkeysSearch) => self.hotkeys_scroll.scroll_to_top_of_item(0),
-            None => {}
+            Some(SettingsControl::ChoosePreview | SettingsControl::ClearPreview) | None => {}
         }
 
+        let reveal_preview = match reveal {
+            Some(SettingsControl::ChoosePreview) => Some(0),
+            Some(SettingsControl::ClearPreview) => Some(1),
+            _ => None,
+        };
         let reveal_local = std::mem::take(&mut self.reveal_local);
         let body: AnyElement = match self.section {
             Section::Appearance => self.appearance(window, cx).into_any_element(),
             Section::ColorScheme => self.color_schemes(window.viewport_size().width < px(840.), cx).into_any_element(),
             Section::Profiles => match &self.local_draft {
                 Some(draft) => self.local_editor(draft, profiles_compact, reveal_local, cx).into_any_element(),
-                None => self.profiles(profiles_compact, cx).into_any_element(),
+                None => self.profiles(profiles_compact, reveal_preview, window, cx).into_any_element(),
             },
             Section::Hotkeys => self.hotkeys(hotkeys_compact, window, cx).into_any_element(),
             Section::Windows => self.windows_section(cx).into_any_element(),
@@ -2273,17 +2309,40 @@ mod tests {
 
 
     #[test]
+    fn profiles_preview_is_a_real_keyboard_stop_without_write_permission() {
+        use SettingsControl::{ChoosePreview, ClearPreview, Finder, Save, Section as Nav};
+        for (can_save, following) in [(true, Save), (false, Finder)] {
+            for has_preview in [false, true] {
+                let step = |from, back| step_settings_focus(Section::Profiles, can_save, true, has_preview, Some(from), back);
+                assert_eq!(step(Nav(7), false), ChoosePreview);
+                assert_eq!(step(ChoosePreview, true), Nav(7));
+                let last = if has_preview { ClearPreview } else { ChoosePreview };
+                assert_eq!(step(last, false), following);
+                assert_eq!(step(following, true), last);
+                if has_preview {
+                    assert_eq!(step(ChoosePreview, false), ClearPreview);
+                    assert_eq!(step(ClearPreview, true), ChoosePreview);
+                }
+                for section in Section::ALL.into_iter().filter(|s| *s != Section::Profiles) {
+                    assert!(!super::settings_controls(section, can_save, true, has_preview)
+                        .any(|control| matches!(control, ChoosePreview | ClearPreview)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finder_stop_disappears_while_an_editor_owns_input() {
         use SettingsControl::{Finder, Font, Section as Nav};
-        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Font), false), Finder);
-        assert_eq!(step_settings_focus(Section::Appearance, false, false, Some(Font), false), Nav(0));
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, false, Some(Font), false), Finder);
+        assert_eq!(step_settings_focus(Section::Appearance, false, false, false, Some(Font), false), Nav(0));
     }
 
     #[test]
     fn language_focus_order_and_wrap_are_reversible() {
         use SettingsControl::{Finder, Language, Save, Section as Nav};
         let order = [Nav(0), Nav(1), Nav(2), Nav(3), Nav(4), Nav(5), Nav(6), Nav(7), Language(0), Language(1), Save, Finder];
-        let step = |current, back| step_settings_focus(Section::Language, true, true, current, back);
+        let step = |current, back| step_settings_focus(Section::Language, true, true, false, current, back);
         assert_eq!(step(None, false), order[0]);
         assert_eq!(step(None, true), *order.last().unwrap());
         for (index, here) in order.into_iter().enumerate() {
@@ -2341,26 +2400,26 @@ mod tests {
         use SettingsControl::{HotkeysSearch as Find, Save, Section as Nav};
 
         for (can_save, following) in [(true, Save), (false, SettingsControl::Finder)] {
-            let step = |current, back| step_settings_focus(Section::Hotkeys, can_save, true, current, back);
+            let step = |current, back| step_settings_focus(Section::Hotkeys, can_save, true, false, current, back);
             assert_eq!(step(Some(Nav(7)), false), Find);
             assert_eq!(step(Some(Find), false), following);
             assert_eq!(step(Some(following), true), Find);
             assert_eq!(step(Some(Find), true), Nav(7));
-            assert_ne!(step_settings_focus(Section::Appearance, can_save, true, Some(Nav(7)), false), Find);
+            assert_ne!(step_settings_focus(Section::Appearance, can_save, true, false, Some(Nav(7)), false), Find);
         }
     }
 
     #[test]
     fn focus_skips_hidden_options_and_unavailable_save() {
         use SettingsControl::{Language, Save, Section as Nav};
-        assert_eq!(step_settings_focus(Section::Language, false, true, Some(Language(1)), false), SettingsControl::Finder);
-        assert_eq!(step_settings_focus(Section::Language, false, true, Some(SettingsControl::Finder), true), Language(1));
+        assert_eq!(step_settings_focus(Section::Language, false, true, false, Some(Language(1)), false), SettingsControl::Finder);
+        assert_eq!(step_settings_focus(Section::Language, false, true, false, Some(SettingsControl::Finder), true), Language(1));
         use SettingsControl::Font;
-        assert_eq!(step_settings_focus(Section::Appearance, true, true, Some(Nav(7)), false), Font);
-        assert_eq!(step_settings_focus(Section::Appearance, true, true, Some(Font), false), Save);
-        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Font), false), SettingsControl::Finder);
-        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(SettingsControl::Finder), true), Font);
-        assert_eq!(step_settings_focus(Section::Appearance, false, true, Some(Language(1)), true), SettingsControl::Finder);
+        assert_eq!(step_settings_focus(Section::Appearance, true, true, false, Some(Nav(7)), false), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, true, true, false, Some(Font), false), Save);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, false, Some(Font), false), SettingsControl::Finder);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, false, Some(SettingsControl::Finder), true), Font);
+        assert_eq!(step_settings_focus(Section::Appearance, false, true, false, Some(Language(1)), true), SettingsControl::Finder);
     }
 
     #[test]

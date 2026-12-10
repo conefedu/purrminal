@@ -23,6 +23,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn can_clear(&self) -> bool {
+        self.activity.is_some() || self.outcome.is_some()
+    }
+
     pub(super) fn start(&mut self, activity: Activity) -> u64 {
         self.ticket = self.ticket.wrapping_add(1);
         self.activity = Some(activity);
@@ -69,15 +73,19 @@ mod tests {
         let good = || Ok(read_preview(&path).unwrap());
         let error = Error::Read(ReadError::InvalidYaml);
         let mut view = State::default();
+        assert!(!view.can_clear());
         let slow = view.start(Activity::Reading);
+        assert!(view.can_clear());
         let selected = view.start(Activity::Reading);
         assert!(view.finish(selected, Some(Err(error))));
         assert!(!view.finish(slow, Some(good())));
         assert!(!view.finish(selected, Some(good()))); // same callback twice
         assert_eq!(view.outcome.as_ref().unwrap().as_ref().err(), Some(&error));
+        assert!(view.can_clear());
         let abandoned = view.start(Activity::Reading);
         assert!(view.outcome.is_none());
         view.clear();
+        assert!(!view.can_clear());
         assert!(!view.finish(abandoned, Some(good())));
         assert!(view.outcome.is_none() && view.activity.is_none());
     }
