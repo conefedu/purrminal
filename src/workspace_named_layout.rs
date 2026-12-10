@@ -443,22 +443,27 @@ impl Workspace {
         if let Err(e) = mixed::review(&self.config, true, &record) { self.named_warning(e, cx); return; }
         let Some(source) = self.tabs.active().map(|t| (t.id, t.focused)) else { return; };
         let generation = self.config_generation;
-        let invalidations = self.named_layout_catalog.invalidations;
+        let revision = (source.0, source.1, generation, self.named_layout_catalog.invalidations);
         self.named_layout_busy = true;
         let check = cx.background_executor().spawn(async move {
             verify_record(&path, &record)?;
-            mixed::preflight_disk(&path, &record)?;
-            Ok::<_, StageError>(record)
+            let prepared = mixed::prepare_disk(&path, &record, revision)?;
+            Ok::<_, StageError>((record, prepared))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = check.await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.named_layout_busy = false;
                 if let Err(StageError::Catalog(e)) = &result { ws.apply_named_layout_read(Err(*e), cx); }
-                if !window.is_window_active() || ws.config_generation != generation
-                    || ws.tabs.active().map(|t| (t.id, t.focused)) != Some(source) { return; }
+                let Some(current) = ws.tabs.active().map(|t| (t.id, t.focused)) else { return; };
+                if !window.is_window_active() || ws.config_generation != generation || current != source { return; }
                 match result {
-                    Ok(r) if ws.named_layout_catalog.invalidations == invalidations => {
+                    Ok((r, prepared)) => {
+                        let observed = (current.0, current.1, ws.config_generation, ws.named_layout_catalog.invalidations);
+                        if prepared.confirm(&observed).is_err() {
+                            ws.named_warning(STORE_UNAVAILABLE, cx);
+                            return;
+                        }
                         let outline = mixed::outline(&r, ws.tr("Local"));
                         // A nested pane outline needs more reading time than an ordinary status.
                         ws.toast_for(ws.tr(mixed::REVIEWED).to_owned(), Some(outline), ToastTone::Accent, 10_000, cx)

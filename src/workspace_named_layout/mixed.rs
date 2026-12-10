@@ -1,4 +1,7 @@
 //! Review-only saved references; no sessions, credential lookup or networking.
+#[path = "mixed/slots.rs"]
+mod slots;
+
 use super::{Config, LocalOptions, Node, Profile, ProfileKind, Record, saved};
 use purrminal_config::{SshAuth, SshOptions};
 use sha2::{Digest, Sha256};
@@ -108,64 +111,97 @@ pub(super) fn capture_ssh(config: &Config, captured: &Profile) -> Result<Node, &
     Ok(Node::SshRef { profile_ref: profile_ref(&captured.id), fingerprint: witness })
 }
 
-// Bind local programs to their actual verified witnesses, and keep every
-// occurrence's own directory. No Profile, command line or SSH connection state
-// is retained. Resolve *all* references before checking any filesystem path.
-fn reviewed_locals<'r>(config: &Config, declared: bool, record: &'r Record) -> Result<Vec<(String, &'r str)>, &'static str> {
+// A read-only review uses the same ownership rule as a future preparation:
+// one private result per leaf occurrence. The live UI receives only a receipt
+// to *discard*, never a session, profile, connection or authorization to open.
+pub(super) struct Prepared<R, L>(slots::Batch<R, L, ()>);
+
+impl<R: PartialEq, L> Prepared<R, L> {
+    pub(super) fn confirm(self, current: &R) -> Result<(), &'static str> {
+        self.0.finish(current).map(drop).map_err(|_| CHANGED)
+    }
+}
+
+fn prepare_references<R: PartialEq, L>(config: &Config, declared: bool, record: &Record,
+    revision: R, mut check_local: impl FnMut(&str, &str) -> Result<L, &'static str>,
+) -> Result<Prepared<R, L>, &'static str> {
+    use slots::Leaf;
     use std::collections::BTreeMap;
-    // Gather only requested references. Repeated panes do not trigger extra
-    // scans or hashes of the settings catalog.
-    fn collect<'a>(config: &Config, node: &'a Node, wanted: &mut BTreeMap<&'a str, &'a str>,
-        locals: &mut Vec<(String, &'a str)>) -> Result<(), &'static str> {
+    type Request<'a> = Leaf<(String, &'a str), (&'a str, &'a str)>;
+    fn collect<'a>(config: &Config, node: &'a Node, out: &mut Vec<Request<'a>>) -> Result<(), &'static str> {
         match node {
             Node::Leaf { profile, fingerprint, cwd } => {
                 let program = verified_local_program(config, profile.as_deref(), fingerprint.as_deref())?;
-                locals.push((program, cwd));
-                Ok(())
+                out.push(Leaf::Local((program, cwd)));
             }
-            Node::SshRef { profile_ref, fingerprint } => {
-                if wanted.insert(profile_ref, fingerprint).is_some_and(|prior| prior != fingerprint) { return Err(CHANGED); }
-                Ok(())
-            }
-            Node::Split { first, second, .. } => { collect(config, first, wanted, locals)?; collect(config, second, wanted, locals) }
+            Node::SshRef { profile_ref, fingerprint } => out.push(Leaf::Ssh((profile_ref, fingerprint))),
+            Node::Split { first, second, .. } => { collect(config, first, out)?; collect(config, second, out)?; }
         }
+        Ok(())
     }
+
     record.validate().map_err(|_| CHANGED)?;
     if !declared || !record.is_mixed_recipe() { return Err(CHANGED); }
-    let mut wanted = BTreeMap::new();
+    let mut leaves = Vec::new();
+    collect(config, &record.root, &mut leaves)?;
+    let (mut batch, tickets) = slots::Batch::new(revision, leaves.iter().map(Leaf::kind));
     let mut locals = Vec::new();
-    collect(config, &record.root, &mut wanted, &mut locals)?;
+    let mut wanted = BTreeMap::new();
+    for (leaf, ticket) in leaves.into_iter().zip(tickets) {
+        match leaf {
+            Leaf::Local(selector) => locals.push((ticket, selector)),
+            Leaf::Ssh((key, witness)) => {
+                let (first_witness, occurrences) = wanted.entry(key).or_insert_with(|| (witness, Vec::new()));
+                if *first_witness != witness { return Err(CHANGED); }
+                occurrences.push(ticket);
+            }
+        }
+    }
+    // Resolve every identity before inspecting any filesystem path. A repeated
+    // SSH reference is matched once, then fills each distinct saved occurrence.
     for p in &config.profiles {
         let ProfileKind::Ssh(o) = &p.kind else { continue };
         if p.id.len() > 1024 { continue; }
         let key = profile_ref(&p.id);
-        if let Some(witness) = wanted.remove(key.as_str()) {
-            // The typed model's unique lookup also catches a local/SSH ID collision.
+        if let Some((witness, occurrences)) = wanted.remove(key.as_str()) {
             if config.profile(&p.id).is_none() || ssh_witness(o).as_deref() != Some(witness) { return Err(CHANGED); }
-            if wanted.is_empty() { return Ok(locals); }
+            for ticket in occurrences {
+                batch.deliver(&ticket, Leaf::Ssh(())).map_err(|_| CHANGED)?;
+            }
+            if wanted.is_empty() { break; }
         }
     }
-    Err(CHANGED)
+    if !wanted.is_empty() { return Err(CHANGED); }
+    for (ticket, (program, cwd)) in locals {
+        let local = check_local(&program, cwd)?;
+        batch.deliver(&ticket, Leaf::Local(local)).map_err(|_| CHANGED)?;
+    }
+    Ok(Prepared(batch))
 }
 
 pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result<(), &'static str> {
-    reviewed_locals(config, declared, record).map(drop)
+    prepare_references(config, declared, record, (), |_, _| Ok(()))?.confirm(&())
 }
 
-/// Metadata-only readiness at the moment of review, not a launch grant. Any
-/// future launch still needs fresh identity, directory and executable checks.
+/// Keep bounded directory handles private until the UI confirms its own source
+/// revision. This metadata snapshot is not proof of a future program/peer's
+/// liveness. A launch would still require fresh disk, trust and readiness checks.
 #[cfg(target_os = "linux")]
-pub(super) fn preflight_disk(path: &std::path::Path, record: &Record) -> Result<(), &'static str> {
+pub(super) fn prepare_disk<R: PartialEq>(path: &std::path::Path, record: &Record, revision: R)
+    -> Result<Prepared<R, crate::session::StrictCwd>, &'static str> {
     use crate::session::StrictCwd;
     use std::path::Path;
     let (config, declared) = super::read_disk_config(path, false)?;
-    for (program, cwd) in reviewed_locals(&config, declared, record)? {
+    prepare_references(&config, declared, record, revision, |program, cwd| {
         let dir = StrictCwd::open(Path::new(cwd)).map_err(|_| super::CWD_MISSING)?;
-        // witnessed_program permits only literal absolute program paths. Unlike
-        // PTY staging, review does not build a command or inherit the environment.
-        if !dir.executable_file(Path::new(&program)) { return Err(PROGRAM_UNAVAILABLE); }
-    }
-    Ok(())
+        if !dir.executable_file(Path::new(program)) { return Err(PROGRAM_UNAVAILABLE); }
+        Ok(dir)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn preflight_disk(path: &std::path::Path, record: &Record) -> Result<(), &'static str> {
+    prepare_disk(path, record, ())?.confirm(&())
 }
 
 /// A read-only snapshot of the pane tree. Labels contain only pane kind,
@@ -261,6 +297,38 @@ mod tests {
         assert_eq!(review(&altered, true, &rec), Err(CHANGED));
         altered.profiles.pop();
         assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+    }
+
+    #[test]
+    fn mixed_preparation_binds_catalog_matches_to_occurrences_before_any_local_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, mut rec) = fixture(tmp.path());
+        let Node::Split { first, second, .. } = &mut rec.root else { unreachable!() };
+        let later = first.clone();
+        *second = Box::new(Node::Split {
+            vertical: false, ratio: 0.5, first: second.clone(), second: Box::new(Node::Split {
+                vertical: true, ratio: 0.5, first: later, second: second.clone(),
+            }),
+        });
+        let stamp = (11, 17, 23, 29); // tab, pane, config and catalog
+        let mut checked = 0;
+        let ready = prepare_references(&cfg, true, &rec, stamp, |_, cwd| {
+            assert_eq!(cwd, tmp.path().to_str().unwrap());
+            checked += 1;
+            Ok(checked)
+        }).unwrap();
+        assert_eq!(checked, 2);
+        let leaves = ready.0.finish(&stamp).unwrap();
+        assert!(matches!(leaves.as_slice(), [slots::Leaf::Local(1), slots::Leaf::Ssh(()), slots::Leaf::Local(2), slots::Leaf::Ssh(())]));
+        let mut missing = cfg.clone();
+        missing.profiles.remove(1);
+        assert!(matches!(prepare_references(&missing, true, &rec, stamp, |_, _| -> Result<(), _> {
+            panic!("touched local paths before all SSH references matched");
+        }), Err(CHANGED)));
+        for changed in [(12,17,23,29), (11,18,23,29), (11,17,24,29), (11,17,23,30)] {
+            let ready = prepare_references(&cfg, true, &rec, stamp, |_, _| Ok(())).unwrap();
+            assert_eq!(ready.confirm(&changed), Err(CHANGED));
+        }
     }
 
     #[test]
