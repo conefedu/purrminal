@@ -10,7 +10,9 @@ and does not upload artifacts, persist build caches or publish a package.
 
 * **Stock workspace:** a separate, unfiltered, locked, default-feature
   `cargo test --workspace --no-fail-fast` runs on the checked-out revision,
-  before the X11-specific GPUI patches. The pilot checks the Cargo exit
+  without the preview build override. Starting with R24, the normal build
+  includes the reviewed GPUI focus-reset change; the separately built
+  preview also includes the key-repeat change. The pilot checks the Cargo exit
   code, inventory of binary/integration/doc-test targets from workspace
   metadata, each outer harness summary and absence of optional fixture skip
   messages. Nested tests launched by a test are not counted twice.
@@ -37,7 +39,9 @@ and does not upload artifacts, persist build caches or publish a package.
   via shortcut and palette, the surviving source shell and an unchanged
   session checkpoint. It uses only the fresh-window subset of the broader
   interaction script; a pass does not certify all Settings UI flows.
-  This is not a Wayland, IME, hardware GPU, installer or release test.
+  These resize/window checks are not IME evidence. The Pinyin gate below
+  exercises both binaries separately. Neither covers Wayland, a hardware GPU,
+  a system installer or a release package.
 
 For parser-only regression checks, run
 `python3 tools/linux-ssh-pilot.py --self-test` and
@@ -108,3 +112,30 @@ also checked. The stock workspace passed 827 tests with no failures and 24
 ignored (the nested child is not counted twice); the preceding OpenSSH and X11
 checks also passed. Nothing was uploaded. A passing preview does not qualify
 the default build, Wayland, another input method or another platform.
+
+## R24: installed default and preview Pinyin
+
+[Ubuntu 24.04 x64, attempt 1](https://github.com/conefedu/purrminal/actions/runs/48552530874)
+passed on [`e8d27bf`](https://github.com/conefedu/purrminal/commit/e8d27bfc6e4efea0032aa2a1817d8c39eb911ec6).
+With Fcitx 5 Pinyin on X11, both builds cancelled a held `你好` at both
+focus changes. Each recorded 16 ordered snapshots from two separate PTY
+children. In the table, the bytes are **increments** after Space, not the
+children's cumulative buffers. No bytes arrived during the focus transfer.
+
+| Executable from this commit | Mouse, left to right | Keyboard, right to left |
+|---|---|---|
+| Ordinary dev-profile `cargo install --path . --locked --offline --debug`, default features, vendored GPUI focus fix | Right: `20`; left unchanged | Left: `20`; right unchanged |
+| Separately staged dev preview, GPUI focus and key-repeat fixes | Right: `20`; left unchanged | Left: `20`; right unchanged |
+
+The installed binary's SHA-256 was
+`2c95676b944dd5f087cd91282425d3bf33583d8751a2cdf81ab1612b53012cc5`;
+the preview's was
+`14b6cd5194c655a2df29f425cec0285b5d2d24cd3f2150af204eb7939b0088c8`.
+Fresh `你好` and `中国` commits, Escape cancellation and plain input also
+passed. The default workspace recorded 827 passed, 0 failed and 24 ignored.
+The dedicated real OpenSSH suites passed 10/10 and 15/15 (already in that
+workspace total); the separate preview checks for split resizing, input
+routing, Duplicate tab and fresh windows also passed. No artifacts were
+uploaded. This closes the R23 failure for this installed **X11, Fcitx 5
+Pinyin, dev-profile** combination, not for an optimized release build,
+Wayland, other IMEs, Windows or macOS.

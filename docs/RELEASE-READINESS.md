@@ -2,11 +2,17 @@
 
 **当前：开发版，未达到正式发布门槛。** 本页管理面向用户的功能验收；[早期移植对照](PARITY.md)仍可用于查找架构来源，但其空白状态不代表功能缺失或已经通过。
 
+## 第二十四轮：普通 Linux 安装版不再把拼音候选词送入新窗格
+
+[Ubuntu 24.04 x64 原生验收](https://github.com/conefedu/purrminal/actions/runs/48552530874)在[提交 `e8d27bf`](https://github.com/conefedu/purrminal/commit/e8d27bfc6e4efea0032aa2a1817d8c39eb911ec6)首次通过。用 Fcitx 5 输入拼音、保留“你好”候选，再用鼠标或键盘切换窗格并按空格，目标窗格的终端子进程都只收到一个空格。正常提交“你好”和“中国”、按 Esc 取消和普通按键输入也通过。默认功能的开发配置安装版与独立的双补丁预览版分别记录了 16 组双窗格字节快照。
+
+这关闭了上一轮在 X11/Fcitx 5 拼音上复现的串窗格问题。完整 Ubuntu 工作区 827 项通过、0 失败、24 忽略。结果不覆盖 Wayland、其他输入法、Windows、macOS 或优化后的正式安装包；V1.0.0 仍未达到发布门槛。详见[安装版和预览版的独立结果](linux-native-pilot.md#r24-installed-default-and-preview-pinyin)。
+
 ## 第二十三轮：默认 Linux 构建的跨窗格中文输入阻塞
 
 [Ubuntu 24.04 x64 首次验收](https://github.com/conefedu/purrminal/actions/runs/48531944149)在[候选提交 `df98bf4`](https://github.com/conefedu/purrminal/commit/df98bf401485a0e495d9b02aaff1de14cd590df5)失败。用 Fcitx 5 拼音输入“你好”但不确认，用鼠标或键盘切到另一窗格，再按空格，默认构建会把“你好”写入新窗格的终端子进程。带固定 GPUI 补丁的预览构建在相同两种切换下都只输入空格。默认构建的完整工作区测试通过 827 项、0 失败、24 忽略，但不能替代这项真实输入验收。
 
-这是 Linux X11 默认构建上的发布阻塞；不能据此判断 Wayland、其他输入法或其他平台。参见[两个构建的 PTY 字节与测试范围](linux-native-pilot.md#r23-real-pinyin-across-split-panes)。
+这是该提交上复现的 Linux X11 默认构建发布阻塞；不能据此判断 Wayland、其他输入法或其他平台。参见[两个构建的 PTY 字节与测试范围](linux-native-pilot.md#r23-real-pinyin-across-split-panes)。
 
 ## 第二十二轮：Windows 原生窗口尺寸与关闭
 
