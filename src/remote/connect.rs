@@ -248,6 +248,28 @@ mod tests {
     }
 
     #[test]
+    fn queued_first_connection_keeps_its_own_split_and_transport() {
+        use super::super::{OpenRequest, PreparedLink};
+        use std::sync::atomic::AtomicUsize;
+        let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let completed = |request: OpenRequest, count: &Arc<_>| {
+            let (tx, rx) = mpsc::channel();
+            deliver(&tx, &AtomicBool::new(false), pending(count));
+            request.complete(PreparedLink { parts: rx.try_recv().unwrap(), description: "fixture".into() })
+        };
+        let (split_a, abandoned) = completed(OpenRequest::routed(Some(17)), &a);
+        let (split_b, claimed) = completed(OpenRequest::default(), &b);
+        assert_eq!((split_a, split_b), (Some(17), None));
+        let link = claimed.take().unwrap();
+        assert!(claimed.take().is_none());
+        drop((abandoned, claimed));
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 0);
+        drop(link);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn stale_reconnect_or_lost_pane_closes_only_its_delivery() {
         use super::super::{LatestDelivery, PreparedLink};
         use std::sync::atomic::AtomicUsize;
@@ -261,7 +283,8 @@ mod tests {
         assert!(pane.claim(&stale).is_none());
         assert_eq!(new.load(Ordering::SeqCst), 0);
         drop(pane); // unbound before the current callback was dispatched
-        assert!(current.take().is_none());
+        assert_eq!(new.load(Ordering::SeqCst), 1);
+        drop(current); // an event cannot take a reconnect without its matching pane
         assert_eq!(new.load(Ordering::SeqCst), 1);
     }
 

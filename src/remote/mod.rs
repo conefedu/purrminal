@@ -11,6 +11,7 @@ pub mod sftp_panel;
 pub mod status;
 pub mod style;
 pub mod text_field;
+mod handoff;
 mod ime;
 mod serial_picker;
 mod view;
@@ -18,7 +19,7 @@ mod view;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -32,6 +33,7 @@ use purrminal_ssh::{HostKeyDecision, SshControl};
 use crate::config_file::{ConfigFile, SaveFailure};
 use crate::session::{PendingParts, RemoteStart, SharedVault};
 use connect::{AttemptHandle, ConnectedSsh, Msg, Secrets};
+use handoff::{LatestDelivery, OpenDelivery, OpenRequest, RespawnDelivery};
 use ime::FieldInput;
 use serial_picker::{SerialPicker, SerialScanPhase};
 use text_field::TextField;
@@ -47,45 +49,13 @@ pub struct Binding {
     secrets: Secrets,
 }
 
-/// Only the latest reconnect of this exact pane may be published. An event is
-/// a one-shot; removing the pane or cancelling the attempt revokes it too.
-type OnceSlot<T> = Rc<RefCell<Option<T>>>;
-struct LatestDelivery<T>(Weak<RefCell<Option<T>>>);
-
-impl<T> LatestDelivery<T> {
-    fn new() -> Self { Self(Weak::new()) }
-
-    fn cancel(&mut self) {
-        if let Some(slot) = std::mem::take(&mut self.0).upgrade() {
-            slot.take();
-        }
-    }
-
-    fn offer(&mut self, value: T) -> OnceSlot<T> {
-        self.cancel();
-        let slot = Rc::new(RefCell::new(Some(value)));
-        self.0 = Rc::downgrade(&slot);
-        slot
-    }
-
-    fn claim(&mut self, slot: &OnceSlot<T>) -> Option<T> {
-        if !self.0.ptr_eq(&Rc::downgrade(slot)) { return None; }
-        self.0 = Weak::new();
-        slot.take()
-    }
-}
-
-impl<T> Drop for LatestDelivery<T> {
-    fn drop(&mut self) { self.cancel(); }
-}
-
 pub enum RemoteEvent {
     /// Ordinary non-SSH launch; never used as fallback for an empty delivery.
     Open { profile: Profile, split: Option<u64>, recent: RefCell<Option<DirectRecent>> },
     /// Preconnected SSH and its own matching pane binding move together.
-    Connected { profile: Profile, delivery: RefCell<Option<(PreparedLink, Binding)>>, split: Option<u64> },
+    Connected { profile: Profile, delivery: OpenDelivery<(PreparedLink, Binding)>, split: Option<u64> },
     /// Replace a pane's dead session only if its matching reconnect is still current.
-    Respawn { pane: u64, profile: Profile, delivery: OnceSlot<(PreparedLink, SshControl)> },
+    Respawn { pane: u64, profile: Profile, delivery: RespawnDelivery<(PreparedLink, SshControl)> },
     ConfigChanged(Config),
     /// The overlay closed; restore terminal focus.
     Dismissed,
@@ -161,6 +131,8 @@ pub struct EditState {
     pub field: usize,
     pub errors: Vec<FieldError>,
     save_error: Option<SaveFailure>,
+    /// Only Save & connect on this same failed profile may continue its requested split.
+    retry_split: Option<u64>,
     /// Text fields mirror the draft while editing.
     buffer: FieldInput,
     // Owned by this draft: replacing or closing the edit invalidates its scan.
@@ -224,6 +196,7 @@ mod profile_write_tests {
             field: 0,
             errors: vec![],
             save_error: None,
+            retry_split: None,
             buffer: FieldInput::draft(Field::Name, new_name),
             serial_picker: None, serial_escape_latched: false,
         }
@@ -335,7 +308,7 @@ pub struct ConnectCard {
     pub banner: Option<String>,
     /// Opened from outside the manager (profile picker, palette): cancelling
     /// closes the overlay instead of returning to the list.
-    pub routed: bool,
+    request: OpenRequest,
 }
 
 pub enum Mode {
@@ -412,7 +385,6 @@ pub struct RemoteHub {
     /// Hosts from `~/.ssh/config` not saved as profiles yet.
     pub imports: Vec<Profile>,
     pub agent: AgentView,
-    pending_split: Option<u64>,
     last_traffic: HashMap<u64, (u64, u64)>,
 }
 
@@ -615,7 +587,6 @@ impl RemoteHub {
             delete_error: None,
             imports: vec![],
             agent: AgentView::default(),
-            pending_split: None,
             last_traffic: HashMap::new(),
         };
         hub.refresh_rows();
@@ -734,16 +705,12 @@ impl RemoteHub {
     /// A profile picked outside the manager (picker, palette, welcome):
     /// SSH runs through the connect card; others open directly.
     pub fn open_profile(&mut self, profile: Profile, split: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_split = split;
         let ssh = matches!(profile.kind, ProfileKind::Ssh(_));
         if ssh {
             self.open = true;
             window.focus(&self.focus);
         }
-        self.connect(profile, window, cx);
-        if let Mode::Connect(card) = &mut self.mode {
-            card.routed = true;
-        }
+        self.connect_for(profile, OpenRequest::routed(split), cx);
     }
 
     /// Status-bar numbers for `pane`, when it is a hub-opened SSH link.
@@ -882,6 +849,10 @@ impl RemoteHub {
 
     /// SSH goes through the connect card; serial and telnet open directly.
     pub fn connect(&mut self, profile: Profile, _window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_for(profile, OpenRequest::default(), cx);
+    }
+
+    fn connect_for(&mut self, profile: Profile, request: OpenRequest, cx: &mut Context<Self>) {
         self.reset_ime_target();
         if !matches!(profile.kind, ProfileKind::Ssh(_)) {
             let recent = if matches!(profile.kind, ProfileKind::Serial(_) | ProfileKind::Telnet(_)) {
@@ -891,7 +862,7 @@ impl RemoteHub {
                 None
             };
             self.hide(cx);
-            let split = self.pending_split.take();
+            let split = request.split();
             cx.emit(RemoteEvent::Open { profile, split, recent: RefCell::new(recent) });
             return;
         }
@@ -908,7 +879,7 @@ impl RemoteHub {
             remember: true,
             started: Instant::now(),
             banner: None,
-            routed: false,
+            request,
         };
         for c in flow.handle(FlowEvent::Start { now }) {
             if c == Command::Attempt {
@@ -979,7 +950,7 @@ impl RemoteHub {
 
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         self.reset_ime_target();
-        let routed = matches!(&self.mode, Mode::Connect(c) if c.routed);
+        let routed = matches!(&self.mode, Mode::Connect(c) if c.request.is_routed());
         if let Mode::Connect(card) = &mut self.mode {
             card.flow.handle(FlowEvent::Cancel);
             if let Some(tx) = card.hostkey_reply.take() {
@@ -988,7 +959,6 @@ impl RemoteHub {
             card.attempt = None;
         }
         self.mode = Mode::Browse;
-        self.pending_split = None;
         self.refresh_rows();
         if routed {
             self.hide(cx);
@@ -1012,6 +982,7 @@ impl RemoteHub {
         }
         let profile = card.profile.clone();
         let secrets = card.secrets.clone();
+        let request = std::mem::take(&mut card.request);
         for e in &session.forward_errors {
             self.toast = Some((self.translator().tf("forward failed: {}", &[&e]), Instant::now()));
         }
@@ -1021,10 +992,9 @@ impl RemoteHub {
         };
         let link = PreparedLink { parts: session.parts, description };
         self.history.edit(true, |recent| recent.record(&profile.id, unix_now(), Outcome::Connected, Some(latency)));
-        let delivery = RefCell::new(Some((link, Binding { control: session.control, secrets })));
+        let (split, delivery) = request.complete((link, Binding { control: session.control, secrets }));
         self.open = false;
         self.mode = Mode::Browse;
-        let split = self.pending_split.take();
         cx.emit(RemoteEvent::Connected { profile, delivery, split });
         cx.notify();
     }
@@ -1039,7 +1009,7 @@ impl RemoteHub {
             respawn: LatestDelivery::new(), rtt_ms: None, ping_inflight: false, last_ping: None });
     }
 
-    pub fn claim_respawn(&mut self, pane: u64, delivery: &OnceSlot<(PreparedLink, SshControl)>) -> Option<PreparedLink> {
+    pub fn claim_respawn(&mut self, pane: u64, delivery: &RespawnDelivery<(PreparedLink, SshControl)>) -> Option<PreparedLink> {
         let now = self.now_ms();
         let live = self.links.get_mut(&pane)?;
         let (link, control) = live.respawn.claim(delivery)?;
@@ -1207,8 +1177,12 @@ impl RemoteHub {
         self.reset_ime_target();
         let draft = id.and_then(|id| self.config.profile(id)).and_then(Draft::from_profile).unwrap_or_else(|| Draft::new(kind));
         let buffer = FieldInput::draft(Field::Name, draft.text(Field::Name).unwrap_or(""));
+        let retry_split = match &self.mode {
+            Mode::Connect(card) => card.request.split_for_edit(&card.profile.id, draft.id.as_deref()),
+            _ => None,
+        };
         self.delete_error = None;
-        self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, buffer, serial_picker: None, serial_escape_latched: false }));
+        self.mode = Mode::Edit(Box::new(EditState { draft, field: 0, errors: vec![], save_error: None, retry_split, buffer, serial_picker: None, serial_escape_latched: false }));
         self.short_edit_scroll = ScrollHandle::new();
         self.open = true;
         cx.notify();
@@ -1296,7 +1270,7 @@ impl RemoteHub {
         cx.notify();
     }
 
-    pub fn save_draft(&mut self, connect_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_draft(&mut self, connect_after: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if self.serial_picker().is_some() { return; }
         // Some backends cancel preedit on click before dispatch (X11),
         // but never save or connect while a mark is still live here.
@@ -1312,6 +1286,7 @@ impl RemoteHub {
             cx.notify();
             return;
         };
+        let retry_split = edit.retry_split;
         self.publish_config(next, cx);
         self.mode = Mode::Browse;
         self.query.clear();
@@ -1322,7 +1297,7 @@ impl RemoteHub {
         }
         self.flash(self.translator().tf("{} saved", &[&profile.name]));
         if connect_after {
-            self.connect(profile, window, cx);
+            self.connect_for(profile, OpenRequest::from_editor(retry_split), cx);
         }
         cx.notify();
     }

@@ -246,7 +246,7 @@ mod tests {
     fn editor(kind: DraftKind) -> EditState {
         let mut draft = Draft::new(kind);
         draft.serial_port = "/manual/alias".into();
-        EditState { draft, field: 0, errors: Vec::new(), save_error: None,
+        EditState { draft, field: 0, errors: Vec::new(), save_error: None, retry_split: None,
             buffer: FieldInput::draft(Field::Name, "測試 Fixture"), serial_picker: None, serial_escape_latched: false }
     }
 
