@@ -45,6 +45,7 @@ pub enum TerminalEvent {
     LinkOpened { target: String, ok: bool },
 }
 
+mod event_batch;
 mod hover_links;
 #[cfg(test)]
 mod paint_scan_tests;
@@ -313,21 +314,13 @@ impl TerminalView {
         let title = profile.name.clone();
         let rx = session.events.clone();
         let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while let Ok(first) = rx.recv_async().await {
-                let mut batch = vec![first];
-                batch.extend(rx.try_iter());
-                let ended = batch.iter().any(|ev| matches!(ev, SessionEvent::Exited));
-                let alive = this.update(cx, |view, cx| {
-                    let mut last_bell: Option<Instant> = None;
-                    if batch.iter().any(|ev| matches!(ev, SessionEvent::Wakeup)) {
+            event_batch::dispatch(&rx, |events, output, last_bell| {
+                this.update(cx, |view, cx| {
+                    if output {
                         cx.emit(TerminalEvent::Output);
                     }
-                    for ev in batch {
-                        if let SessionEvent::Bell(at) = ev {
-                            last_bell = Some(last_bell.map_or(at, |old| old.max(at)));
-                        } else {
-                            view.handle_session_event(ev, cx);
-                        }
+                    for ev in events {
+                        view.handle_session_event(ev, cx);
                     }
                     if last_bell.is_some() && !view.exited {
                         cx.emit(TerminalEvent::BellRang);
@@ -338,11 +331,8 @@ impl TerminalView {
                         cx.emit(TerminalEvent::VisualBell(at));
                     }
                     cx.notify();
-                });
-                if ended || alive.is_err() {
-                    break;
-                }
-            }
+                }).is_ok()
+            }).await;
         });
         Self {
             session,
