@@ -1,0 +1,17 @@
+format = "purrminal-theme-pack-v1"
+id = "studio.ocean"
+name = "Ocean 夜色"
+version = "1.0.0"
+
+[[themes]]
+id = "twilight"
+name = "Twilight 海岸"
+foreground = "#c3d5df"
+background = "#0b1b2a"
+cursor = "#eecb8f"
+colors = [
+  "#0b1b2a", "#be6369", "#75a995", "#d9b674",
+  "#538ac0", "#9275b3", "#54a4a5", "#c3d5df",
+  "#40576b", "#ed858b", "#98c9ae", "#f0cf92",
+  "#76aee2", "#ba99d3", "#7ac5c2", "#eef5fa",
+]

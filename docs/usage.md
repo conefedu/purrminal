@@ -269,6 +269,31 @@ profile-specific scheme. It does not change the application chrome. Choose
 **Save changes** to keep the choice after restart.
 **Auto** currently uses the configured Dark palette and does not follow system appearance.
 
+**Preview a local theme pack / 只读预览本地主题包 (Linux CLI).** From the source tree run:
+
+```sh
+cargo run --locked -p purrminal-config --bin purrminal-theme-preview -- ./my-pack.toml
+```
+
+Try the [complete example](../crates/purrminal-config/tests/fixtures/theme-pack.toml).
+The command shows local IDs, version, exact file SHA-256, foreground, background,
+cursor and all 16 ANSI colors. Sharing a name with a bundled theme never makes a
+local theme bundled. The hash is not a publisher signature. No settings are read
+or changed; nothing is installed, selected or executed. This isn't a Tabby plugin
+loader or a Settings UI. Linux 5.6+ with procfs is required for the file reader.
+
+Use one regular UTF-8 TOML file (32 KiB max, no symlinks in its path); no
+archives, scripts, network catalogs, external palettes or unknown fields.
+The format is `purrminal-theme-pack-v1`. Pack IDs are up to 64 ASCII bytes:
+two or more dot-separated slugs; each starts with a lowercase letter, then
+lowercase letters/digits or single interior hyphens. Use three unsigned
+32-bit decimal version parts without leading zeros (except zero itself).
+Include 1–16 `[[themes]]` entries, each with its own distinct slug ID
+(up to 48 bytes), name, foreground, background, cursor and exactly 16
+`#RRGGBB` colors. Pack and theme names are trimmed, up to 96 UTF-8 bytes,
+and must include a letter or number; spaces, hyphens, underscores, dots and
+parentheses are also allowed. A single invalid theme rejects the whole pack.
+
 On the ordinary terminal screen, a paste containing line breaks asks for
 confirmation before sending. Esc cancels; choose **Paste** or use
 `Ctrl-Enter` to send the captured text to the same pane. Fullscreen

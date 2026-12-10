@@ -9,6 +9,7 @@
 //! * [`import`] converts an existing Tabby `config.yaml`.
 
 pub mod import;
+pub mod theme_pack;
 mod model;
 mod validate;
 
