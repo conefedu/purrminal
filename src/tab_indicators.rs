@@ -3,6 +3,20 @@
 use crate::panes::PaneTree;
 use std::collections::HashSet;
 
+/// Compact horizontal pins rely on their ordinal for identification. If the
+/// user hides ordinals, keep the tab's title and normal width instead.
+pub(super) struct StripLabel {
+    pub(super) ordinal: Option<String>,
+    pub(super) compact_pin: bool,
+}
+
+pub(super) fn strip_label(index: usize, hide_index: bool, pinned: bool, side: bool, renaming: bool) -> StripLabel {
+    StripLabel {
+        ordinal: (!hide_index).then(|| format!("{:02}", index + 1)),
+        compact_pin: !hide_index && pinned && !side && !renaming,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TabIndicators {
     pub(super) count: usize,
@@ -50,6 +64,24 @@ pub(super) fn pane_positions(tree: &PaneTree, focused: u64, bell: Option<u64>) -
 mod tests {
     use super::*;
     use crate::panes::Axis;
+
+    #[test]
+    fn strip_ordinals_can_be_hidden_without_losing_pinned_titles() {
+        for (index, text) in [(0, "01"), (9, "10"), (100, "101")] {
+            for pinned in [false, true] {
+                for side in [false, true] {
+                    for renaming in [false, true] {
+                        let shown = strip_label(index, false, pinned, side, renaming);
+                        assert_eq!(shown.ordinal.as_deref(), Some(text));
+                        assert_eq!(shown.compact_pin, pinned && !side && !renaming);
+                        let hidden = strip_label(index, true, pinned, side, renaming);
+                        assert_eq!(hidden.ordinal, None);
+                        assert!(!hidden.compact_pin, "a hidden ordinal must not collapse the title");
+                    }
+                }
+            }
+        }
+    }
 
     // Reference: tab strip separately collected leaves for the count and for
     // the two marker sets (only inactive tabs show marks).

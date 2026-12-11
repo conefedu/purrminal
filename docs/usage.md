@@ -228,6 +228,11 @@ other tabs keep their own proportions; dragging does not change terminal focus.
 Run `tools/check-split-resize.sh [OUT_DIR]` for the native Linux/X11 check.
 
 When tabs overflow, scroll the tab strip with the mouse wheel or trackpad.
+To hide the numbered badge in each tab header, set `appearance.hide_tab_index = true`
+(the importer reads Tabby’s `terminal.hideTabIndex`). Pinned tabs keep their titles
+when the numbers are hidden. Numbered tab shortcuts still use the same positions.
+设置 `appearance.hide_tab_index = true` 可隐藏标签页编号；固定标签页仍显示标题，
+按位置切换标签页的快捷键不受影响。
 Selection and window resizing bring the active tab into view, while New Tab,
 Open Profile and Settings stay visible on the right.
 Use `tools/check-tab-strip.sh [OUT_DIR]` for native Linux/X11 verification.

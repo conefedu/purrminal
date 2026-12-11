@@ -2016,7 +2016,9 @@ impl Workspace {
             let tab_indicators::TabIndicators { count: panes, activity, bell } =
                 tab_indicators::tab_indicators(&tab.panes, is_active, &self.ix.activity, &self.ix.bells);
             let broadcasting = self.ix.broadcast.contains(&tab_id) && panes > 1;
-            let compact_pin = pinned && !side && !renaming;
+            let tab_indicators::StripLabel { ordinal, compact_pin } = tab_indicators::strip_label(
+                i, self.config.appearance.hide_tab_index, pinned, side, renaming,
+            );
             let title_el = if renaming {
                 self.render_rename_field(cx)
             } else if compact_pin {
@@ -2041,14 +2043,14 @@ impl Workspace {
                 .px(px(if compact || compact_pin { 6. } else { 9. }))
                 .when(compact_pin, |row| row.justify_center())
                 .when(side, |row| row.min_w_0())
-                .child(
+                .when_some(ordinal, |row, label| row.child(
                     crate::design::components::text_style(div(), crate::design::tokens::typ::MICRO)
                         .flex_shrink_0()
                         .px(px(4.))
                         .bg(rgb(if is_active { vector::TAG_ACTIVE() } else { vector::TAG_IDLE() }))
                         .text_color(rgb(if is_active { vector::ACCENT() } else { vector::DIM() }))
-                        .child(format!("{:02}", i + 1)),
-                )
+                        .child(label),
+                ))
                 .when(pinned, |d| d.child(div().flex_shrink_0().text_size(px(9.))
                     .text_color(rgb(if is_active { vector::ACCENT() } else { vector::DIM() })).child("▲")))
                 .child(title_el)
