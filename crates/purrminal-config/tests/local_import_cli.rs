@@ -14,6 +14,7 @@ fn convert_selection(yaml: &str) -> (Config, Option<String>, String) {
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(result.status.success(), "{stderr}");
     assert!(!stderr.contains("FIXTURE_COMMAND"));
+    assert_eq!(fs::read(dir.path().join("in.yaml")).unwrap(), yaml.as_bytes());
     let cfg = Config::from_toml_str(&fs::read_to_string(dir.path().join("out.toml")).unwrap()).unwrap();
     let report = purrminal_config::import::import_tabby_yaml(yaml).unwrap();
     assert_eq!(cfg, report.config);
@@ -304,5 +305,58 @@ fn local_tab_end_behavior_warns_only_if_the_effective_setting_is_unusable() {
         assert_eq!(stderr.contains("behaviorOnSessionEnd"), warning, "{stderr}");
         assert!(!stderr.contains("PRIVATE_VALUE"));
         assert!(!cfg.to_toml_string().unwrap().contains("PRIVATE_VALUE"));
+    }
+}
+
+#[test]
+fn local_old_group_names_cannot_select_a_discarded_groups_shell_or_tab_defaults() {
+    use purrminal_config::SessionEndBehavior::{Auto, Close, Keep};
+    let yaml = r#"profileDefaults:
+  local:
+    disableDynamicTitle: false
+    behaviorOnSessionEnd: keep
+    options: {command: global-fixture, args: [global], env: {BASE: global}}
+groups:
+  - id: lab
+    name: Unrelated
+    defaults:
+      local:
+        disableDynamicTitle: true
+        behaviorOnSessionEnd: close
+        options: {command: discarded-fixture, args: [group], cwd: group-dir, env: {GROUP: group}, pauseAfterExit: true}
+profiles:
+  - {id: inherited, name: Inherited, type: local, group: lab}
+  - {id: explicit, name: Explicit, type: local, group: lab, disableDynamicTitle: false, behaviorOnSessionEnd: auto, options: {command: explicit-fixture, args: [], cwd: null, env: {}, pauseAfterExit: false}}
+"#;
+    // Versionless modern fragments retain the current import contract, but
+    // actual legacy terminal.profiles also identifies a pre-v5 source.
+    let legacy = yaml.replace("\nprofiles:\n", "\nterminal:\n  profiles:\n")
+        .replace("\n  - {id:", "\n    - {id:");
+    for (text, has_group) in [
+        (format!("version: 4\n{yaml}"), false),
+        (legacy, false),
+        (format!("version: 5\n{yaml}"), true),
+        (yaml.to_owned(), true),
+    ] {
+        let (cfg, _, _) = convert_selection(&text);
+        let inherited = cfg.profiles.iter().find(|p| p.name == "Inherited").unwrap();
+        let (command, arg, environment, on_end) = if has_group {
+            ("discarded-fixture", "group", env([("BASE", "global"), ("GROUP", "group")]), Close)
+        } else {
+            ("global-fixture", "global", env([("BASE", "global")]), Keep)
+        };
+        assert_eq!(inherited.kind, ProfileKind::Local(LocalOptions {
+            command: command.into(), args: vec![arg.into()], env: environment,
+            cwd: has_group.then(|| "group-dir".into()), pause_after_exit: has_group,
+        }), "{text}");
+        assert_eq!(inherited.disable_dynamic_title, has_group);
+        assert_eq!(inherited.behavior_on_session_end, on_end);
+        let explicit = cfg.profiles.iter().find(|p| p.name == "Explicit").unwrap();
+        assert_eq!(explicit.kind, ProfileKind::Local(LocalOptions {
+            command: "explicit-fixture".into(), ..LocalOptions::default()
+        }));
+        assert!(!explicit.disable_dynamic_title);
+        assert_eq!(explicit.behavior_on_session_end, Auto);
+        assert_eq!(cfg.default_profile().kind, ProfileKind::Local(LocalOptions::default()));
     }
 }

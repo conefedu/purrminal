@@ -27,17 +27,20 @@ shell is unaffected. If the effective flag is malformed or hidden by a YAML
 merge, the importer warns and keeps the profile title; set a boolean explicitly
 in a copy to choose otherwise. See Tabby's [profile default layers](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L405-L413)
 and [tab creation](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/profiles.service.ts#L183-L191).
-Before version 5, [Tabby rebuilt groups from profile names](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/config.service.ts#L406-L436)
-and discarded their defaults. Serial and Telnet titles therefore use only the
-profile and global flags in these files. A versionless fragment with only modern
-rows still uses the modern group rule.
+Before version 5, [Tabby rebuilt groups from the group names on profiles](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-core/src/services/config.service.ts#L406-L436)
+and discarded their defaults. In those files, local, serial and Telnet titles
+use only the profile and global flags. The same rule applies to local shell
+launch options and exit behavior: matching an old name to a discarded group ID
+must not select a different program or close the tab. A versionless fragment
+with only modern rows still uses the modern group rule.
 
 导入本地、串口或 Telnet 配置时，标签标题优先采用配置自身的设置，其次是直属
 分组中该类型的设置，最后是该类型的全局设置。`true` 固定显示配置名称；
 显式填写 `false` 或 `null` 则允许会话更新标题。父分组和其他连接类型的设置
 不会生效，自动生成的默认 Shell 也不受影响。
-版本 5 以前的 Tabby 会按名称重建分组。导入旧配置时，串口和 Telnet 的标题
-只采用配置自身或全局设置，不读取已废弃分组的标题设置。
+版本 5 以前的 Tabby 会按名称重建分组。导入旧配置时，本地、串口和 Telnet
+标签标题只采用配置自身或全局设置。本地 Shell 的启动选项和退出行为也不会
+继承废弃分组的设置，即使旧分组名恰好与该分组的 ID 相同。
 
 ## Keeping local tabs after the shell exits / 本地 Shell 退出后保留标签页
 

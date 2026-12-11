@@ -845,7 +845,7 @@ impl Importer {
         // Pre-v5 Tabby rebuilt groups from profile names, discarding the old
         // declarations and their defaults. A versionless modern fragment stays
         // modern; actual normalized legacy rows identify an old source.
-        let old_title_groups = match root.get("version") {
+        let groups_rebuilt_by_name = match root.get("version") {
             None | Some(Value::Null) => self.origins.rows().iter()
                 .any(|row| row.table != SourceTable::Profiles),
             Some(v) => option_uint(v).is_some_and(|v| v < 5),
@@ -857,9 +857,14 @@ impl Importer {
             self.source_owns_shell_id |= id.as_deref() == Some("local:default");
             let name = s(p, "name").unwrap_or_else(|| format!("Profile {}", i + 1));
             let mut serial_review = None;
+            // A pre-v5 profile's group is a display name, even when its text
+            // collides with a discarded group's ID. Never inherit that group's
+            // command/arguments/environment or its tab preferences.
+            let defaults_group_id = p.get("group").and_then(Value::as_str)
+                .filter(|id| !groups_rebuilt_by_name && !id.is_empty());
             let kind = match ty.as_str() {
                 "local" => {
-                    let group = defaults("local", p.get("group").and_then(Value::as_str));
+                    let group = defaults("local", defaults_group_id);
                     let layers = [Some(p), group, global.and_then(|g| g.get("local"))]
                         .map(|layer| layer.and_then(|l| l.get("options")));
                     ProfileKind::Local(ProfileOptionFields {
@@ -932,12 +937,10 @@ impl Importer {
                 prof.group = Some(Self::resolve_group(cfg, &g, declared_count, &mut group_ids));
             }
             let remote_title = matches!(ty.as_str(), "serial" | "telnet");
-            let group_id = p.get("group").and_then(Value::as_str)
-                .filter(|id| !id.is_empty() && !(old_title_groups && remote_title));
-            let direct_group = group_id.and_then(|id| source_groups.get(id)).copied();
+            let direct_group = defaults_group_id.and_then(|id| source_groups.get(id)).copied();
             // Do not relax the existing local-shell ambiguity policy: its
             // session-end fallback keeps the scrollback on an uncertain match.
-            let uncertain_group = group_id.is_some() && if remote_title {
+            let uncertain_group = defaults_group_id.is_some() && if remote_title {
                 direct_group.map_or(merge_hidden_group_id, |(_, hidden_before)| hidden_before)
             } else {
                 merge_hidden_group_id
