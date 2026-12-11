@@ -731,9 +731,14 @@ pub fn list_row_rich(id: impl Into<ElementId>, glyph: impl AsRef<str>, title: im
                 .flex()
                 .flex_col()
                 .child(title)
-                .child(text_style(div(), typ::SMALL).truncate().text_color(rgb(c.text_faint)).line_height(px(15.)).child(subtitle)),
+                .child(list_row_subtitle(c, subtitle)),
         )
         .child(trailing)
+}
+
+/// The second line carries information needed to distinguish actions and profiles.
+fn list_row_subtitle(c: super::tokens::Colors, subtitle: SharedString) -> Div {
+    text_style(div(), typ::SMALL).truncate().text_color(rgb(c.text_muted)).line_height(px(15.)).child(subtitle)
 }
 
 /// Section header: index code, caps title, hairline rule, trailing meta, accent tick.
@@ -868,6 +873,26 @@ mod tests {
             ] {
                 assert_eq!(element.downcast_mut::<Div>().is_some(), reduce);
                 assert_eq!(element.downcast_mut::<AnimationElement<Div>>().is_some(), !reduce);
+            }
+        }
+    }
+
+    #[test]
+    fn list_row_subtitles_remain_readable_in_every_state() {
+        use gpui::Styled as _;
+        use super::super::{UiTheme, tokens::contrast};
+
+        for theme in UiTheme::ALL {
+            let c = theme.tokens().c;
+            let mut subtitle = super::list_row_subtitle(c, "Profile detail".into());
+            let ink = subtitle.style().text.as_ref().and_then(|style| style.color).unwrap().to_rgb();
+            assert_eq!(ink.a, 1.0);
+            let channel = |v: f32| (255.0 * v).round() as u32;
+            let fg = channel(ink.r) << 16 | channel(ink.g) << 8 | channel(ink.b);
+            for (state, bg) in [("normal", c.surface), ("hover", c.hover),
+                                ("selected", c.accent_wash), ("pressed", c.pressed)] {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{} {state} subtitle: {ratio:.2}:1", theme.name());
             }
         }
     }
