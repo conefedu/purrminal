@@ -34,6 +34,13 @@ launch options and exit behavior: matching an old name to a discarded group ID
 must not select a different program or close the tab. A versionless fragment
 with only modern rows still uses the modern group rule.
 
+For a pre-v5 local shell, the group written into the profile list is a
+flat group with the original display name. A stale declared ID or matching
+declared label can't supply a different label, parent or icon. Repeated exact
+names share a group; whitespace-only names leave the shell ungrouped.
+Declared groups are retained for other profiles; this is not a full migration
+of the old group catalog or a change to any connection settings.
+
 导入本地、串口或 Telnet 配置时，标签标题优先采用配置自身的设置，其次是直属
 分组中该类型的设置，最后是该类型的全局设置。`true` 固定显示配置名称；
 显式填写 `false` 或 `null` 则允许会话更新标题。父分组和其他连接类型的设置
@@ -41,6 +48,8 @@ with only modern rows still uses the modern group rule.
 版本 5 以前的 Tabby 会按名称重建分组。导入旧配置时，本地、串口和 Telnet
 标签标题只采用配置自身或全局设置。本地 Shell 的启动选项和退出行为也不会
 继承废弃分组的设置，即使旧分组名恰好与该分组的 ID 相同。
+旧版本地 Shell 的分组按原名平铺展示，纯空白表示未分组；不会因为同名的旧
+分组 ID 而显示到另一个名称或父分组下。其他配置的分组和连接设置不变。
 
 ## Keeping local tabs after the shell exits / 本地 Shell 退出后保留标签页
 

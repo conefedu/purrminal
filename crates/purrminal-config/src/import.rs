@@ -780,14 +780,19 @@ impl Importer {
         raw: &str,
         declared_count: usize,
         reserved_ids: &mut BTreeSet<String>,
+        legacy_local_name: bool,
     ) -> String {
-        // Only IDs present in the source can resolve a raw ID reference.
-        if cfg.groups[..declared_count].iter().any(|g| g.id == raw) {
-            return raw.into();
-        }
-        // Pre-v5 Tabby stored group names on profiles. Declared groups come
-        // first; an earlier generated group only matches its exact source name.
-        if let Some(g) = cfg.groups.iter().find(|g| g.name == raw) {
+        // A pre-v5 local group name denotes a flat group, not a stale declared
+        // identity. Other profiles keep their ID/parent lookups.
+        let by_name = if legacy_local_name {
+            &cfg.groups[declared_count..]
+        } else {
+            if cfg.groups[..declared_count].iter().any(|g| g.id == raw) {
+                return raw.into();
+            }
+            &cfg.groups[..]
+        };
+        if let Some(g) = by_name.iter().find(|g| g.name == raw) {
             return g.id.clone();
         }
         let base = format!(
@@ -933,8 +938,13 @@ impl Importer {
             let mut prof = Profile::new(&id, &name, kind);
             prof.icon = s(p, "icon");
             prof.color = s(p, "color");
-            if let Some(g) = s(p, "group").filter(|g| !g.is_empty()) {
-                prof.group = Some(Self::resolve_group(cfg, &g, declared_count, &mut group_ids));
+            let legacy_local_name = ty == "local" && groups_rebuilt_by_name;
+            if let Some(g) = s(p, "group").filter(|g| {
+                !g.is_empty() && (!legacy_local_name || !g.trim().is_empty())
+            }) {
+                prof.group = Some(Self::resolve_group(
+                    cfg, &g, declared_count, &mut group_ids, legacy_local_name,
+                ));
             }
             let serial_or_telnet = matches!(ty.as_str(), "serial" | "telnet");
             let direct_group = defaults_group_id.and_then(|id| source_groups.get(id)).copied();

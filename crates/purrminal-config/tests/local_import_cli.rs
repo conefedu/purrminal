@@ -360,3 +360,62 @@ profiles:
         assert_eq!(cfg.default_profile().kind, ProfileKind::Local(LocalOptions::default()));
     }
 }
+
+#[test]
+fn pre_v5_local_group_names_remain_flat_and_do_not_bind_stale_ids() {
+    // Exercise the importer that writes users' TOML. No session is launched.
+    let declarations = r#"groups:
+  - {id: old, name: 'Wrong label', parentGroupId: parent-id, icon: stale-icon}
+  - {id: parent-id, name: Parent}
+  - {id: named, name: 'Matching name', parentGroupId: parent-id}
+  - {id: 'imported:old', name: Collision guard}
+"#;
+    let rows = r#"profiles:
+  - {id: one, name: First, type: local, group: old}
+  - {id: two, name: Second, type: local, group: old}
+  - {id: by-name, name: Named, type: local, group: 'Matching name'}
+  - {id: blank, name: Blank, type: local, group: '   '}
+  - {id: spelling, name: Spelling, type: local, group: ' old '}
+  - {id: stock, name: NoGroup, type: local}
+  - {id: remote, name: Inert, type: telnet, group: old, options: {host: 'fixture.invalid'}}
+"#;
+    // Real versionless old shell rows are normalized and their IDs regenerated.
+    let old_rows = rows.replace("profiles:", "terminal:\n  profiles:")
+        .lines().filter(|l| !l.contains("type: telnet")).map(|l| {
+            if l.starts_with("  -") { format!("  {l}") } else { l.to_owned() }
+        }).collect::<Vec<_>>().join("\n");
+    for source in [
+        format!("version: 4\n{declarations}{rows}"),
+        format!("{declarations}{old_rows}\n"),
+    ] {
+        let (cfg, _, _) = convert_selection(&source);
+        let profile = |name: &str| cfg.profiles.iter().find(|p| p.name == name).unwrap();
+        let group = |name: &str| {
+            let id = profile(name).group.as_ref().unwrap();
+            cfg.groups.iter().find(|g| &g.id == id).unwrap()
+        };
+        assert_eq!(group("First").name, "old");
+        assert_eq!(group("First"), group("Second"));
+        assert_ne!(group("First").id, "old");
+        assert_ne!(group("First").id, "imported:old");
+        assert_eq!(group("Named").name, "Matching name");
+        assert_ne!(group("Named").id, "named");
+        for name in ["First", "Named", "Spelling"] {
+            assert_eq!(group(name).parent_group_id, None);
+            assert_eq!(group(name).icon, None);
+        }
+        assert_eq!(group("Spelling").name, " old ");
+        assert!(profile("Blank").group.is_none());
+        assert!(profile("NoGroup").group.is_none());
+        assert!(cfg.default_profile().group.is_none());
+        if let Some(remote) = cfg.profile("remote") {
+            assert_eq!(remote.group.as_deref(), Some("old"));
+        }
+    }
+    for version in ["version: 5\n", ""] {
+        let (cfg, _, _) = convert_selection(&format!("{version}{declarations}{rows}"));
+        assert_eq!(cfg.profile("one").unwrap().group.as_deref(), Some("old"));
+        assert_eq!(cfg.profile("two").unwrap().group.as_deref(), Some("old"));
+        assert_eq!(cfg.profile("by-name").unwrap().group.as_deref(), Some("named"));
+    }
+}
