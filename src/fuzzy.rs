@@ -33,23 +33,53 @@ fn fold(c: char) -> char {
     if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
+fn word_start(prev: Option<char>, c: char) -> bool {
+    let Some(prev) = prev else { return true };
+    is_separator(prev)
+        || (prev.is_lowercase() && c.is_uppercase())
+        || (!prev.is_alphanumeric() && c.is_alphanumeric())
+        // CJK ideographs: every glyph is a word.
+        || (c as u32) >= 0x2E80
+}
+
 /// Word-start bonus for every candidate position.
 fn boundaries(chars: &[char]) -> Vec<bool> {
-    chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if i == 0 {
-                return true;
+    chars.iter().enumerate().map(|(i, &c)| {
+        word_start(i.checked_sub(1).map(|k| chars[k]), c)
+    }).collect()
+}
+
+/// The first row of the alignment has no predecessor or gap cost.
+fn initial_score(i: usize, word: bool) -> i32 {
+    let boundary = if word { WORD_START } else { 0 };
+    let leading = if i == 0 { FIRST_CHAR } else { -(i as i32).min(LEADING_MAX) };
+    MATCH + boundary + leading
+}
+
+fn length_penalty(candidate_len: usize, query_len: usize) -> i32 {
+    (candidate_len - query_len).min(24) as i32 / 4
+}
+
+/// For one query scalar the best terminal column is the entire alignment.
+/// Score only matching cells, retaining the earliest tie; no DP or traceback.
+fn single_scalar(q: char, candidate: &str) -> Option<FuzzyMatch> {
+    let mut best = None;
+    let mut prev = None;
+    let mut len = 0;
+    for c in candidate.chars().take(MAX_CANDIDATE) {
+        if fold(c) == q {
+            let score = initial_score(len, word_start(prev, c));
+            if best.is_none_or(|(old, _)| score > old) {
+                best = Some((score, len));
             }
-            let prev = chars[i - 1];
-            is_separator(prev)
-                || (prev.is_lowercase() && c.is_uppercase())
-                || (!prev.is_alphanumeric() && c.is_alphanumeric())
-                // CJK ideographs: every glyph is a word.
-                || (c as u32) >= 0x2E80
-        })
-        .collect()
+        }
+        prev = Some(c);
+        len += 1;
+    }
+    best.map(|(score, i)| FuzzyMatch {
+        score: score - length_penalty(len, 1),
+        positions: vec![i],
+    })
 }
 
 fn is_subsequence(query: &str, candidate: impl Iterator<Item = char>) -> bool {
@@ -73,6 +103,9 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     if !is_subsequence(query, candidate.chars()) {
         return None;
     }
+    if let Some(first) = query.chars().next().filter(|ch| ch.len_utf8() == query.len()) {
+        return single_scalar(fold(first), candidate);
+    }
     let q: Vec<char> = query.chars().map(fold).collect();
     let raw: Vec<char> = candidate.chars().take(MAX_CANDIDATE).collect();
     let c: Vec<char> = raw.iter().copied().map(fold).collect();
@@ -85,10 +118,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     let mut from = vec![0_u8; (n - 1) * m];
     for j in 0..m {
         if c[j] == q[0] {
-            let mut s = MATCH;
-            if word[j] { s += WORD_START; }
-            if j == 0 { s += FIRST_CHAR; }
-            prev[j] = s - (j as i32).min(LEADING_MAX);
+            prev[j] = initial_score(j, word[j]);
         }
     }
     let mut next = if n > 1 { vec![NONE; m] } else { Vec::new() };
@@ -137,7 +167,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         }
     }
     // Shorter candidates win ties: "Copy" over "Copy current path" for "copy".
-    let score = score - (m as i32 - n as i32).min(24) / 4;
+    let score = score - length_penalty(m, n);
     Some(FuzzyMatch { score, positions })
 }
 
@@ -314,6 +344,20 @@ mod tests {
             for query in ["Aa", "aab", "a界", "界a界", "aA界", "xyz"] {
                 assert_eq!(fuzzy_match(query, &candidate), exhaustive(query, &candidate),
                     "{query:?} against gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_scalar_matches_exhaustive_across_unicode_ties_and_cap() {
+        for candidate in [
+            "late Alpha beta-A / aA Kİ ß 中国 中国 🧭",
+            &format!("{}界a界", ".".repeat(MAX_CANDIDATE - 2)),
+            &format!("{}界", ".".repeat(MAX_CANDIDATE)),
+        ] {
+            for q in ["a", "A", "b", "k", "i", "ß", "界", "ü", "🧭", "中", "."] {
+                assert_eq!(fuzzy_match(q, candidate), exhaustive(q, candidate),
+                    "{q:?} in {candidate:?}");
             }
         }
     }
