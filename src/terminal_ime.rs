@@ -25,10 +25,8 @@ impl Composition {
     }
 
     pub fn text_for_range(&self, range: Range<usize>) -> Option<(String, Range<usize>)> {
-        let adjusted = valid_range(&self.marked, range);
-        let start = byte_at_utf16(&self.marked, adjusted.start).0;
-        let end = byte_at_utf16(&self.marked, adjusted.end).0;
-        Some((self.marked.get(start..end)?.to_owned(), adjusted))
+        let (bytes, adjusted) = mapped_range(&self.marked, range);
+        Some((self.marked.get(bytes)?.to_owned(), adjusted))
     }
 
     pub fn mark(&mut self, text: &str, selected: Option<Range<usize>>) {
@@ -38,8 +36,13 @@ impl Composition {
         }
         self.marked.clear();
         self.marked.push_str(text);
-        let length = text.encode_utf16().count();
-        self.selection = valid_range(text, selected.unwrap_or(length..length));
+        self.selection = match selected {
+            Some(range) => valid_range(text, range),
+            None => {
+                let end = text.encode_utf16().count();
+                end..end
+            }
+        };
     }
 
     pub fn clear(&mut self) -> bool {
@@ -66,10 +69,17 @@ pub(crate) fn byte_at_utf16(text: &str, index: usize) -> (usize, usize) {
     (text.len(), units)
 }
 
+/// Convert both endpoints without scanning the prefix twice. The end is
+/// measured from the snapped start, not the requested start: an index inside
+/// a surrogate pair must round down, and a reversed range must stay empty.
+fn mapped_range(text: &str, range: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let (byte, unit) = byte_at_utf16(text, range.start);
+    let (more_bytes, more_units) = byte_at_utf16(&text[byte..], range.end.saturating_sub(unit));
+    (byte..byte + more_bytes, unit..unit + more_units)
+}
+
 pub(crate) fn valid_range(text: &str, range: Range<usize>) -> Range<usize> {
-    let (_, start) = byte_at_utf16(text, range.start);
-    let (_, end) = byte_at_utf16(text, range.end);
-    start..start.max(end)
+    mapped_range(text, range).1
 }
 
 /// Windows GPUI produces WM_CHAR / IME updates only for unhandled keys.
@@ -116,6 +126,36 @@ mod tests {
         assert_eq!(c.marked_range(), Some(0..4));
         assert_eq!(c.selection(), 1..4);
         assert_eq!(c.text_for_range(2..3), Some(("🙂".into(), 1..3)));
+    }
+
+    #[test]
+    fn marked_reads_and_selections_agree_with_scalar_boundaries() {
+        for text in ["", "ni", "中文", "🙂a🚀", "e\u{301}中", "👩🏽‍💻"] {
+            // Enumerate valid byte / UTF-16 offsets independently of the lookup.
+            let mut bounds = vec![(0, 0)];
+            for ch in text.chars() {
+                let &(byte, unit) = bounds.last().unwrap();
+                bounds.push((byte + ch.len_utf8(), unit + ch.len_utf16()));
+            }
+            let total = bounds.last().unwrap().1;
+            let indices: Vec<_> = (0..=total + 2).chain([usize::MAX]).collect();
+            let mut c = Composition::default();
+            c.mark(text, None);
+            assert_eq!(c.selection(), total..total);
+            for &start in &indices {
+                for &end in &indices {
+                    let snap = |index| *bounds.iter().rev().find(|(_, unit)| *unit <= index).unwrap();
+                    let (first_byte, first_unit) = snap(start);
+                    let (last_byte, last_unit) = snap(end.max(start));
+                    let expected = first_unit..last_unit;
+                    let range = start..end;
+                    c.mark(text, Some(range.clone()));
+                    assert_eq!(c.selection(), expected);
+                    assert_eq!(c.text_for_range(range),
+                        Some((text[first_byte..last_byte].to_owned(), expected)));
+                }
+            }
+        }
     }
 
     #[test]
