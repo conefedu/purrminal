@@ -119,7 +119,21 @@ fn visible_match<T>(term: &Term<T>, hit: &Match) -> bool {
 
 fn search_visible<T>(term: &Term<T>, re: &mut RegexSearch, origin: Point, dir: Direction) -> Option<Match> {
     let side = dir.opposite();
-    let hit = term.search_next(re, origin, dir, side, None)?;
+    let hit = if term.expand_wide(origin, dir) == origin {
+        term.search_next(re, origin, dir, side, None)?
+    } else {
+        // search_next expands its cursor to the far edge of a wide glyph.
+        // Compare that edge first, without admitting a hit that straddles
+        // the requested inclusive boundary (it may overlap the prior hit).
+        let hit = term.search_next(re, origin, dir, dir, None)?;
+        if (dir == Direction::Right && *hit.start() < origin && *hit.end() >= origin)
+            || (dir == Direction::Left && *hit.end() > origin && *hit.start() <= origin)
+        {
+            term.search_next(re, origin, dir, side, None)?
+        } else {
+            hit
+        }
+    };
     if visible_match(term, &hit) { return Some(hit); }
 
     // Skip concealed cells without repeatedly scanning the whole buffer for
@@ -847,6 +861,34 @@ mod tests {
             cold.sort_by(f64::total_cmp);
             warm.sort_by(f64::total_cmp);
             println!("{label}: cold median {:.3} µs, warm median {:.3} µs, {:.2}×", cold[3], warm[3], cold[3] / warm[3]);
+        }
+    }
+
+    #[test]
+    fn wide_literal_navigation_keeps_the_inclusive_edge_in_both_directions() {
+        let cases = [
+            (8, "界界界", "界", [(0, 0), (0, 2), (0, 4), (0, 0)], [(0, 4), (0, 2), (0, 0), (0, 4)]),
+            // A leading wide spacer at the right margin belongs to the first hit.
+            (4, "abc界界", "界", [(0, 3), (1, 2), (0, 3), (1, 2)], [(1, 2), (0, 3), (1, 2), (0, 3)]),
+            (8, "\x1b[8m界\x1b[0m界界", "界", [(0, 2), (0, 4), (0, 2), (0, 4)], [(0, 4), (0, 2), (0, 4), (0, 2)]),
+            // Do not admit a longer match straddling the previous hit's edge.
+            (8, "界界界", "界界", [(0, 0); 4], [(0, 2); 4]),
+        ];
+        for (width, input, needle, forward, backward) in cases {
+            for (direction, expected) in [(Direction::Right, forward), (Direction::Left, backward)] {
+                let mut term = Term::new(Default::default(), &TermSize::new(width, 3), VoidListener);
+                let mut parser: Processor = Processor::new();
+                parser.advance(&mut term, input.as_bytes());
+                let mut query = Query::default();
+                query.update(needle);
+                let stamp = GridId::fresh().at(0);
+                let mut result = ResultState::Idle;
+                for (line, column) in expected {
+                    result = query.find_for_stamp(&mut term, result.hit(), direction, stamp);
+                    let span = result.hit().and_then(|hit| hit.validated_range(&term)).unwrap();
+                    assert_eq!(*span.start(), Point::new(Line(line), Column(column)), "{input:?} {direction:?}");
+                }
+            }
         }
     }
 
