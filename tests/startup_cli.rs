@@ -80,3 +80,40 @@ fn cwd_errors_exit_before_opening_a_window_or_using_a_saved_session() {
         assert_eq!(std::fs::read(&session).unwrap(), b"untouched checkpoint");
     }
 }
+
+#[test]
+fn standalone_version_skips_config_and_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[unterminated").unwrap();
+    assert!(Config::load(&path).is_err());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_purrminal"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("PURRMINAL_CONFIG", &path)
+            .env("PURRMINAL_SESSION", dir.path().join("session.json"))
+            .env("RUST_LOG", "warn")
+            .env_remove("PURRMINAL_VAULT_PASSPHRASE")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap()
+    };
+    let expected = format!("purrminal {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let output = run(&[flag]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flag}: {stderr}");
+        assert_eq!(output.stdout.as_slice(), expected.as_bytes(), "{flag}");
+        assert!(stderr.is_empty(), "{flag}: {stderr}");
+    }
+
+    // A version flag elsewhere does not replace the existing first-argument rules.
+    let mixed = run(&["--version", "--help"]);
+    assert_eq!(mixed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("Unexpected startup argument"));
+    let help = run(&["--help", "-V"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("usage: purrminal"));
+}

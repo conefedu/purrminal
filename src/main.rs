@@ -69,6 +69,10 @@ fn open_vault() -> Option<purrminal_vault::UnlockedVault> {
 
 fn main() {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.len() == 1 && args.peek().is_some_and(|arg| arg == "--version" || arg == "-V") {
+        println!("purrminal {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let config_path = std::env::var_os("PURRMINAL_CONFIG")
         .map(std::path::PathBuf::from)
         .or_else(purrminal_config::default_config_path);
