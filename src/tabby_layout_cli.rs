@@ -191,9 +191,8 @@ mod linux {
         record.validate().map_err(|_| "Use a valid layout name and a tree within the layout limits.")?;
 
         check_config(&destination)?;
-        // Refuse a broken catalog before even creating a writer lock. The
-        // storage layer repeats validation under the lock to fence races.
-        saved::load(&destination).map_err(store_error)?;
+        // Check the current name and capacity without writing a lock or sidecar.
+        saved::check_new_name(&destination, &record.name).map_err(store_error)?;
         if request.expected.is_some() {
             // The catalog is read and validated again under the writer lock.
             saved::save_new(&destination, &record).map_err(store_error)?;
@@ -205,7 +204,7 @@ mod linux {
                 record.name, request.row, destination, shell,
             );
             describe(&record.root, 0, &mut summary)?;
-            let _ = writeln!(summary, "Plan SHA-256: {token}\nNothing was saved. Re-run with --save {token} to save this plan.");
+            let _ = writeln!(summary, "Plan SHA-256: {token}\nNothing was saved. The name and space are not reserved. Re-run with --save {token} to save this plan.");
             std::io::stdout().lock().write_all(summary.as_bytes())
                 .map_err(|_| "Could not print the read-only plan.")?;
         }

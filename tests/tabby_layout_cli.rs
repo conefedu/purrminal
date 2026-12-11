@@ -68,6 +68,11 @@ fn reviewed_local_layout_is_saved_only_after_confirmation() {
     assert_eq!(nodes[1]["cwd"].as_str(), Some("/"));
     assert_eq!(nodes[2]["cwd"].as_str(), Some("/tmp"));
 
+    let conflict = run(" work ", None);
+    assert!(!conflict.status.success(), "preview offered to save an occupied name");
+    assert!(conflict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("already exists"));
+
     let again = run("Work", Some(token));
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
@@ -141,4 +146,63 @@ fn reviewed_multiway_import_keeps_order_proportions_and_nested_axis() {
     }
     assert_eq!(fs::read_to_string(source).unwrap(), yaml);
     assert!(!path.join("config.toml").exists());
+}
+
+#[test]
+fn preview_checks_mixed_names_and_available_space_without_writing() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source.yaml");
+    let config = root.join("config.toml");
+    let catalog = root.join("config.toml.named-layouts");
+    let yaml = r#"profiles:
+  - type: split-layout
+    options:
+      recoveryToken:
+        type: app:split-tab
+        orientation: h
+        ratios: [1, 1]
+        children:
+          - {type: app:local-tab, profile: {type: local, options: {cwd: /}}}
+          - {type: app:local-tab, profile: {type: local, options: {cwd: /}}}
+"#;
+    fs::write(&source, yaml).unwrap();
+    fs::create_dir(&catalog).unwrap();
+    let mixed_file = catalog.join(format!("{:x}.mixed", Sha256::digest(b"purrminal:layout-name:v1\0ops mix")));
+    let mixed = format!(
+        "version=2\nname='Ops Mix'\nfocus=1\n[[nodes]]\nkind='split'\nvertical=false\nratio=0.5\n\
+         [[nodes]]\nkind='leaf'\ncwd='/'\nfingerprint='{}'\n[[nodes]]\nkind='ssh'\nprofile_ref='{}'\nfingerprint='{}'\n",
+        "a".repeat(64), "b".repeat(64), "c".repeat(64)
+    );
+    fs::write(&mixed_file, &mixed).unwrap();
+    let run = |name: &str, token: Option<&str>| run_fixture(root, "1", name, token);
+    let refuses = |output: Output, why: &str| {
+        assert!(!output.status.success(), "unexpected plan: {}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(why), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+
+    refuses(run(" OPS   mix ", None), "already exists");
+    // A mixed recipe counts as one physical entry. At 126 entries there
+    // is still room for a staging name and the final name.
+    for i in 0..125 {
+        fs::write(catalog.join(format!("unrelated-{i}")), []).unwrap();
+    }
+    let allowed = run("Other", None);
+    assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
+    let token = std::str::from_utf8(&allowed.stdout).unwrap().lines()
+        .find_map(|line| line.strip_prefix("Plan SHA-256: ")).unwrap();
+    assert_eq!(fs::read_dir(&catalog).unwrap().count(), 126);
+    assert!(!catalog.join(".lock").exists());
+
+    fs::write(catalog.join("last-marker"), b"keep").unwrap();
+    refuses(run("Other", None), "catalog is full");
+    refuses(run("Other", Some(token)), "catalog is full");
+    assert_eq!(fs::read_dir(&catalog).unwrap().count(), 127);
+    assert!(!catalog.join(".lock").exists());
+    assert_eq!(fs::read(catalog.join("last-marker")).unwrap(), b"keep");
+    assert_eq!(fs::read_to_string(&mixed_file).unwrap(), mixed);
+    assert_eq!(fs::read_to_string(source).unwrap(), yaml);
+    assert!(!config.exists());
 }

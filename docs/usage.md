@@ -444,6 +444,9 @@ If those bounds cannot represent the original layout, or any pane has saved
 state, an unsupported type or a missing directory, the whole import is refused.
 
 The plan checks the YAML bytes, row, name, destination config path and shell.
+It also checks whether the name is free across local layouts and mixed recipes,
+and whether the catalog has room. Preview reserves neither the name nor a slot;
+saving checks them again.
 If something changes, run the preview command again. The YAML and any existing
 destination config must be regular, non-symlink files. Use the same
 `PURRMINAL_CONFIG` in both runs and when you open
@@ -451,7 +454,8 @@ Purrminal. Saving adds only a named layout and never overwrites another one.
 Open it later by name in the command palette.
 
 Linux 下可按 YAML 预览中的原始行号导入本地分屏。先预览，用输出的 SHA-256
-确认后再保存；所有窗格使用 Purrminal 的内置本地外壳，不会执行或复制 Tabby
+确认后再保存。预览会检查名称和剩余容量，但不会预留名称或名额。
+所有窗格使用 Purrminal 的内置本地外壳，不会执行或复制 Tabby
 中的命令。同一行或列的多个窗格可按原顺序、方向和比例拆成二叉分屏；最多
 16 个窗格、8 层分屏，每条分隔线的比例为 5% 至 95%。无法在这些限制内保留
 比例，或任何窗格为远程会话、含恢复状态或缺少目录时，整个布局不会保存。

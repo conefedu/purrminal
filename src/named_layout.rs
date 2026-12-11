@@ -312,6 +312,23 @@ impl Drop for CatalogLock {
     }
 }
 
+/// Read-only snapshot, not a reservation. The writer repeats the same check
+/// under its lock immediately before inserting.
+pub(crate) fn check_new_name(config: &Path, name: &str) -> Result<(), Error> {
+    check_available(&sidecar(config)?, &name_key(name)?)
+}
+
+fn check_available(dir: &Path, key: &str) -> Result<(), Error> {
+    let (records, entries) = read_catalog(dir)?;
+    if records.iter().any(|r| name_key(&r.name).as_deref() == Ok(key)) { return Err(Error::Exists); }
+    // Some platforms publish by linking before removing the temporary name.
+    // Leave room for both names so this write cannot exceed the reader's budget.
+    if records.len() >= MAX_RECORDS || entries > MAX_CATALOG_ENTRIES - 2 {
+        return Err(Error::CatalogFull);
+    }
+    Ok(())
+}
+
 /// Insert only; no layout, settings or session file is ever replaced. A
 /// stable advisory writer lock bounds the catalog even across simultaneous
 /// inserts with different names.
@@ -340,13 +357,7 @@ pub(crate) fn save_new(config: &Path, record: &Record) -> Result<(), Error> {
         std::fs::TryLockError::Error(_) => Error::Io,
     })?;
     let _lock = CatalogLock(lock);
-    let (records, entries) = read_catalog(&dir)?;
-    if records.iter().any(|r| name_key(&r.name).as_ref() == Ok(&key)) { return Err(Error::Exists); }
-    // Some platforms publish by linking before removing the temporary name.
-    // Leave room for both names so this write cannot exceed the reader's budget.
-    if records.len() >= MAX_RECORDS || entries > MAX_CATALOG_ENTRIES - 2 {
-        return Err(Error::CatalogFull);
-    }
+    check_available(&dir, &key)?;
     let mut staged = tempfile::Builder::new().prefix(".stage-").tempfile_in(&dir).map_err(|_| Error::Io)?;
     staged.write_all(text.as_bytes()).map_err(|_| Error::Io)?;
     staged.as_file().sync_all().map_err(|_| Error::Io)?;
@@ -681,6 +692,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cfg.toml");
         for i in 0..MAX_RECORDS { save_new(&path, &record(&format!("r{i}"), tmp.path())).unwrap(); }
+        assert_eq!(check_new_name(&path, "excess"), Err(Error::CatalogFull));
+        assert_eq!(check_new_name(&path, " R0 "), Err(Error::Exists));
         assert_eq!(save_new(&path, &record("excess", tmp.path())), Err(Error::CatalogFull));
         assert_eq!(load(&path).unwrap().len(), MAX_RECORDS);
     }
