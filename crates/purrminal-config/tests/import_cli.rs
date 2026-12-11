@@ -545,3 +545,40 @@ fn ssh_terminal_type_resets_without_coercion_or_leaking_an_invalid_value() {
         assert_eq!(o.term, term, "{field}");
     }
 }
+
+#[test]
+fn extra_positionals_never_select_a_partial_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let yaml = b"language: zh-CN\n";
+    fs::write(&source, yaml).unwrap();
+    let invoke = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path()).args(args).output().unwrap();
+
+    // Simulate an unquoted output path after shell tokenization. Even --force
+    // must not interpret only the first part as a valid destination.
+    fs::write(temp.path().join("my"), b"unrelated fixture").unwrap();
+    for args in [
+        &["--force", "source.yaml", "my", "settings.toml"][..],
+        &["source.yaml", "missing/partial", "settings.toml"],
+        &["source.yaml", "-", "extra"],
+        &["no-such-input", "unused", "extra"],
+    ] {
+        let out = invoke(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: purrminal-config-import"));
+        assert_eq!(fs::read(&source).unwrap(), yaml);
+        assert_eq!(fs::read(temp.path().join("my")).unwrap(), b"unrelated fixture");
+        // No output parent, lock, or other side effect.
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    // Quoting a path with spaces supplies it as one argument and still works.
+    let printed = invoke(&["source.yaml", "-"]);
+    assert!(printed.status.success());
+    let saved = invoke(&["source.yaml", "my settings.toml"]);
+    assert!(saved.status.success());
+    assert_eq!(fs::read(temp.path().join("my settings.toml")).unwrap(), printed.stdout);
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+}

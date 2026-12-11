@@ -465,6 +465,10 @@ without writing to a config file, pass `-` as the output:
 ```sh
 cargo run --locked -p purrminal-config --bin purrminal-config-import -- ./config.yaml -
 ```
+
+Quote paths that contain spaces, for example `purrminal-config-import ./config.yaml "my settings.toml"`.
+The importer rejects extra path arguments before reading or writing, even with `--force`.
+
 To see where profile rows came from without printing their IDs or configuration
 values, inspect a **fresh YAML** on stdin. This mode reads no default file and
 never writes a configuration:

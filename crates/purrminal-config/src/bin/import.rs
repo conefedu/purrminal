@@ -94,6 +94,10 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    if args.len() > 2 {
+        eprintln!("error: too many positional arguments; quote paths containing spaces\n{USAGE}");
+        return ExitCode::FAILURE;
+    }
     let input = args
         .first()
         .map(PathBuf::from)
