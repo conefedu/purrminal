@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::terminal_ime::Composition;
 use purrminal_config::{Config, Profile};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 #[derive(PartialEq, Eq)]
 enum GroupFilter {
@@ -137,9 +138,11 @@ impl ProfilePicker {
     }
 
     pub fn delete_query(&mut self, clear: bool) -> bool {
-        if clear && !self.can_clear_query() { return false; }
-        let Some((start, _)) = self.query.char_indices().last() else { return false };
-        self.replace_query(if clear { 0 } else { start }..self.query.len(), "")
+        if clear {
+            return self.can_clear_query() && self.replace_query(0..self.query.len(), "");
+        }
+        let Some((start, _)) = self.query.grapheme_indices(true).next_back() else { return false };
+        self.replace_query(start..self.query.len(), "")
     }
 
     pub fn select_row(&mut self, row: usize) {
@@ -272,6 +275,37 @@ mod tests {
         assert!(picker.can_clear_query());
         assert!(picker.delete_query(true));
         assert_eq!(picker.count(), 3);
+    }
+
+    #[test]
+    fn backspace_removes_one_visible_search_character_and_keeps_the_selected_profile() {
+        // Include adjacent flags: their boundaries depend on the preceding indicators.
+        for (prefix, last) in [("lab", "e\u{301}"), ("lab", "👩🏽‍💻"), ("lab🇨🇳", "🇯🇵"),
+            ("lab", "1\u{fe0f}\u{20e3}"), ("lab", "한"), ("lab", "中")] {
+            let mut config = Config::default();
+            config.profiles = [("other", format!("{prefix} desk"), "blue"),
+                ("target", format!("{prefix}{last}"), "blue"),
+                ("hidden", format!("{prefix}{last}"), "red")].into_iter().map(|(id, name, group)| {
+                    let mut p = Profile::new(id, &name, ProfileKind::Local(LocalOptions::default()));
+                    p.group = Some(group.into());
+                    p
+                }).collect();
+            config.default_profile = Some("other".into());
+            let mut picker = ProfilePicker::new(&config);
+            picker.change_filter(Some(true));
+            let query = format!("type:local {prefix}");
+            assert!(picker.append_query(&query));
+            assert!(picker.append_query(last));
+            assert_eq!(picker.visible, [1]);
+            assert!(picker.delete_query(false));
+            assert_eq!(picker.query(), query, "{last:?}");
+            assert_eq!(picker.visible, [0, 1]);
+            assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "target");
+            assert_eq!(picker.filter_id(), Some("blue"));
+            assert_eq!(config.default_profile().id, "other");
+            assert!(picker.delete_query(true));
+            assert!(!picker.delete_query(false));
+        }
     }
 
     #[test]
