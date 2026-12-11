@@ -46,17 +46,18 @@ impl TabPreferences<'_> {
         }
     }
 
-    pub(super) fn local_session_end(&self) -> Result<SessionEndBehavior, ()> {
+    pub(super) fn session_end(&self) -> Result<SessionEndBehavior, ()> {
         use SessionEndBehavior::*;
         match self.field("behaviorOnSessionEnd")? {
             None => Ok(Auto),
-            // A local Tabby tab closes on 'close' or 'auto', not on null.
+            // Null masks an inherited close/reconnect and does not close a Tabby tab.
             Some(Value::Null) => Ok(Keep),
             Some(v) => match v.as_str() {
                 Some("auto") => Ok(Auto),
                 Some("close") => Ok(Close),
                 Some("keep") => Ok(Keep),
-                // Reconnect is offered for connectable profiles, not local shells.
+                Some("reconnect") if matches!(self.provider, "serial" | "telnet") => Ok(Reconnect),
+                // Reconnect is not a local-shell behavior.
                 // Never silently discard the ended shell's scrollback.
                 _ => Err(()),
             },

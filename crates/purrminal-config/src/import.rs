@@ -936,11 +936,11 @@ impl Importer {
             if let Some(g) = s(p, "group").filter(|g| !g.is_empty()) {
                 prof.group = Some(Self::resolve_group(cfg, &g, declared_count, &mut group_ids));
             }
-            let remote_title = matches!(ty.as_str(), "serial" | "telnet");
+            let serial_or_telnet = matches!(ty.as_str(), "serial" | "telnet");
             let direct_group = defaults_group_id.and_then(|id| source_groups.get(id)).copied();
             // Do not relax the existing local-shell ambiguity policy: its
             // session-end fallback keeps the scrollback on an uncertain match.
-            let uncertain_group = defaults_group_id.is_some() && if remote_title {
+            let uncertain_group = defaults_group_id.is_some() && if serial_or_telnet {
                 direct_group.map_or(merge_hidden_group_id, |(_, hidden_before)| hidden_before)
             } else {
                 merge_hidden_group_id
@@ -952,7 +952,7 @@ impl Importer {
                 globals: global,
                 uncertain_group,
             };
-            if ty == "local" || remote_title {
+            if ty == "local" || serial_or_telnet {
                 prof.disable_dynamic_title = preferences.fixed_title().unwrap_or_else(|()| {
                     self.warn(format!("{ty} profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
                     true
@@ -961,8 +961,13 @@ impl Importer {
                 prof.disable_dynamic_title = x;
             }
             if ty == "local" {
-                prof.behavior_on_session_end = preferences.local_session_end().unwrap_or_else(|()| {
+                prof.behavior_on_session_end = preferences.session_end().unwrap_or_else(|()| {
                     self.warn(format!("local profile at source row {}: behaviorOnSessionEnd is unreadable or unsupported for a local shell; keeping the ended tab open. Set auto, keep or close explicitly in a copy of the YAML", i + 1));
+                    SessionEndBehavior::Keep
+                });
+            } else if serial_or_telnet {
+                prof.behavior_on_session_end = preferences.session_end().unwrap_or_else(|()| {
+                    self.warn(format!("{ty} profile at source row {}: behaviorOnSessionEnd could not be read; keeping the ended tab open. Set auto, keep, close or reconnect explicitly in a copy of the YAML", i + 1));
                     SessionEndBehavior::Keep
                 });
             } else {

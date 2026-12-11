@@ -59,7 +59,7 @@ profiles:
 }
 
 #[test]
-fn only_unreadable_effective_title_settings_warn() {
+fn only_unreadable_effective_tab_settings_warn() {
     let (cfg, stderr) = import(r#"version: 8
 profileDefaults:
   serial: {disableDynamicTitle: UNREADABLE_FIXTURE, options: {port: fixture-device, baudrate: 9600}}
@@ -81,8 +81,12 @@ profiles:
     ] {
         assert_eq!(cfg.profile(id).unwrap().disable_dynamic_title, fixed, "{id}");
     }
-    assert_eq!(stderr.lines().count(), 2, "{stderr}");
-    for expected in ["serial profile at source row 1: disableDynamicTitle", "telnet profile at source row 3: disableDynamicTitle"] {
+    // An explicit title masks that leaf only, not an unreadable exit policy.
+    assert_eq!(stderr.lines().count(), 4, "{stderr}");
+    for expected in [
+        "serial profile at source row 1: disableDynamicTitle", "telnet profile at source row 3: disableDynamicTitle",
+        "telnet profile at source row 3: behaviorOnSessionEnd", "telnet profile at source row 4: behaviorOnSessionEnd",
+    ] {
         assert!(stderr.contains(expected), "{stderr}");
     }
 }
@@ -135,9 +139,12 @@ profiles:
     ] {
         assert_eq!(cfg.profile(id).unwrap().disable_dynamic_title, fixed, "{id}");
     }
-    assert_eq!(stderr.lines().count(), 3, "{stderr}");
+    assert_eq!(stderr.lines().count(), 6, "{stderr}");
     for expected in [
         r#"group "Unknown" has no id; skipped"#,
+        "telnet profile at source row 1: behaviorOnSessionEnd",
+        "serial profile at source row 2: behaviorOnSessionEnd",
+        "telnet profile at source row 3: behaviorOnSessionEnd",
         "telnet profile at source row 1: disableDynamicTitle",
         "serial profile at source row 2: disableDynamicTitle",
     ] {
@@ -213,5 +220,78 @@ profiles:
         "local profile at source row 1: behaviorOnSessionEnd",
     ] {
         assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn serial_telnet_exit_preferences_follow_only_eligible_provider_layers() {
+    use SessionEndBehavior::{Auto, Close, Keep, Reconnect};
+    let body = r#"profileDefaults:
+  serial: {behaviorOnSessionEnd: keep}
+  telnet: {behaviorOnSessionEnd: close}
+groups:
+  - id: lab
+    name: Display
+    defaults:
+      serial: {behaviorOnSessionEnd: close}
+      telnet: {behaviorOnSessionEnd: reconnect}
+  - {id: child, parentGroupId: lab}
+profiles:
+  - {id: s, type: serial, group: lab, options: {port: fixture-device, baudrate: 9600}}
+  - {id: t, type: telnet, group: lab, options: {host: terminal.example.invalid}}
+  - {id: child, type: serial, group: child, options: {port: fixture-device, baudrate: 9600}}
+  - {id: display, type: telnet, group: Display, options: {host: terminal.example.invalid}}
+  - {id: explicit, type: serial, group: lab, behaviorOnSessionEnd: auto, options: {port: fixture-device, baudrate: 9600}}
+  - {id: cleared, type: telnet, group: lab, behaviorOnSessionEnd: null, options: {host: terminal.example.invalid}}
+"#;
+    for (prefix, has_group) in [("version: 4\n", false), ("version: 5\n", true), ("", true)] {
+        let (cfg, warnings) = import(&format!("{prefix}{body}"));
+        assert!(warnings.is_empty(), "{warnings}");
+        for (id, expected) in [
+            ("s", if has_group { Close } else { Keep }),
+            ("t", if has_group { Reconnect } else { Close }),
+            ("child", Keep), ("display", Close), ("explicit", Auto),
+            ("cleared", Keep), ("local:default", Auto),
+        ] {
+            assert_eq!(cfg.profile(id).unwrap().behavior_on_session_end, expected, "{prefix} {id}");
+        }
+        assert_eq!(cfg.profile("s").unwrap().kind, cfg.profile("child").unwrap().kind);
+        assert_eq!(cfg.profile("t").unwrap().kind, cfg.profile("display").unwrap().kind);
+    }
+    // Versionless files with normalized legacy rows do not keep old group defaults.
+    let (cfg, warnings) = import(&format!("{body}\nserial: {{connections: [{{name: Legacy, group: lab, port: fixture-device, baudrate: 9600}}]}}\n"));
+    assert!(warnings.is_empty(), "{warnings}");
+    let legacy = cfg.profiles.iter().find(|p| p.name == "Legacy").unwrap();
+    assert_eq!(legacy.behavior_on_session_end, Keep);
+    assert_eq!(cfg.profile("t").unwrap().behavior_on_session_end, Close);
+}
+
+#[test]
+fn unreadable_remote_exit_behavior_keeps_scrollback_without_disclosing_the_value() {
+    use SessionEndBehavior::{Auto, Close, Keep, Reconnect};
+    let (cfg, warnings) = import(r#"version: 8
+profileDefaults:
+  serial: {behaviorOnSessionEnd: UNREADABLE_FIXTURE, options: {port: fixture-device, baudrate: 9600}}
+  telnet: {options: {host: terminal.example.invalid}}
+groups:
+  - {id: exact, defaults: {serial: {behaviorOnSessionEnd: null}, telnet: {behaviorOnSessionEnd: keep}}}
+  - {id: hidden, defaults: {telnet: {<<: {behaviorOnSessionEnd: close}}}}
+profiles:
+  - {id: bad, type: serial}
+  - {id: group-null, type: serial, group: exact}
+  - {id: explicit, type: serial, behaviorOnSessionEnd: close}
+  - {id: fallback, type: telnet}
+  - {id: hidden, type: telnet, group: hidden, disableDynamicTitle: false}
+  - {id: overridden, type: telnet, group: hidden, disableDynamicTitle: false, behaviorOnSessionEnd: reconnect}
+"#);
+    for (id, expected) in [
+        ("bad", Keep), ("group-null", Keep), ("explicit", Close), ("fallback", Auto),
+        ("hidden", Keep), ("overridden", Reconnect),
+    ] {
+        assert_eq!(cfg.profile(id).unwrap().behavior_on_session_end, expected, "{id}");
+    }
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    for expected in ["serial profile at source row 1: behaviorOnSessionEnd", "telnet profile at source row 5: behaviorOnSessionEnd"] {
+        assert!(warnings.contains(expected), "{warnings}");
     }
 }

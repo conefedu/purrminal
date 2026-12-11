@@ -58,6 +58,23 @@ does not relaunch anything or affect remote profiles or the generated shell.
 Shell 退出不会清掉标签页和输出；显式 `null` 同样保留。无法识别的值
 会提示并保留标签页，不会自动重启程序。
 
+## Serial and Telnet session end / 串口和 Telnet 会话结束
+
+The importer now retains serial and Telnet `behaviorOnSessionEnd` from the
+profile, its direct group's defaults for that provider (schema v5 or later),
+or its global provider defaults, in that order. Pre-v5 groups are discarded;
+a modern versionless fragment still uses direct group IDs. `keep` keeps the
+ended pane and scrollback; an explicit null masks any inherited value and
+also keeps the pane. A missing value uses `auto`. If the effective setting
+is unreadable, the importer warns without printing it and keeps the pane.
+`close`, `auto`, and `reconnect` are retained in the native configuration.
+Import does not open a connection or implement Tabby's [reconnection
+or manual-disconnect behavior](https://github.com/Eugeny/tabby/blob/54869e108aaa336fdd01bc4de5b160fd8feccf7b/tabby-terminal/src/api/connectableTerminalTab.component.ts#L65-L103).
+
+导入串口和 Telnet 时，会依次查找配置自身、直属分组和该类型的全局“会话结束时”
+设置。版本 5 以前不使用旧分组的默认值。显式 `null` 会覆盖继承值并保留输出；
+无法识别的设置会提示并保留输出。记录 `reconnect` 不代表实现了自动重连。
+
 ## SSH profiles
 
 `purrminal-config-import` refuses to convert a profile with an active
