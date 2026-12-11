@@ -2830,7 +2830,7 @@ impl Workspace {
         match tree {
             PaneTree::Leaf(id) => {
                 let Some(view) = self.terminals.get(id) else { return div().into_any_element() };
-                let ended = view.read(cx).exited;
+                let ended = view.read(cx).ended_banner();
                 let broadcasting = multi && view.read(cx).broadcast;
                 let (border, width) = self.pane_border(*id, *id == focused, broadcasting, Instant::now(), window);
                 // Split chrome: every leaf keeps a 4px gutter so the design
@@ -2845,9 +2845,9 @@ impl Workspace {
                     .flex_col()
                     .when(multi && width <= 1.5, |d| d.border_1().border_color(rgb(border)))
                     .when(multi && width > 1.5, |d| d.border_2().border_color(rgb(border)))
-                    .when(ended, |d| d.child(div().flex_shrink_0().px_2().py_1()
+                    .when_some(ended, |d, message| d.child(div().flex_shrink_0().px_2().py_1()
                         .text_xs().bg(rgb(crate::design::components::Tone::Warning.wash(crate::design::tk().c.chrome))).text_color(rgb(crate::design::tk().c.warning))
-                        .child(self.tr("Session ended · Read-only"))))
+                        .child(self.tr(message))))
                     .child(div().flex_1().min_h_0().w_full().child(view.clone()));
                 if !multi {
                     return leaf.into_any_element();

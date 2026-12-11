@@ -14,7 +14,7 @@ use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor}
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 
-use purrminal_config::{Bell, Config, CursorShape as CursorPreference, Profile, SessionEndBehavior};
+use purrminal_config::{Bell, Config, CursorShape as CursorPreference, Profile};
 use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
 use crate::remote::DirectRecent;
@@ -46,6 +46,8 @@ pub enum TerminalEvent {
 }
 
 mod event_batch;
+mod exit_policy;
+use exit_policy::ExitPolicy;
 mod hover_links;
 #[cfg(test)]
 mod paint_scan_tests;
@@ -228,7 +230,7 @@ pub struct TerminalView {
     default_title: String,
     fixed_title: bool,
     pub exited: bool,
-    keep_on_exit: bool,
+    exit_policy: ExitPolicy,
     palette: Palette,
     font_family: SharedString,
     pub font_size: f32,
@@ -342,7 +344,7 @@ impl TerminalView {
             default_title: title,
             fixed_title: profile.disable_dynamic_title,
             exited: false,
-            keep_on_exit: profile.behavior_on_session_end == SessionEndBehavior::Keep,
+            exit_policy: ExitPolicy::for_profile(profile),
             palette: terminal_palette(config, profile.color_scheme.as_deref()),
             font_family: config.appearance.font.clone().into(),
             font_size,
@@ -432,7 +434,7 @@ impl TerminalView {
                 self.mouse_reports = [None; 3];
                 self.clear_preedit();
                 self.input_notice = None;
-                let keep = self.keep_on_exit || self.input_failed;
+                let keep = self.exit_policy.retain(self.input_failed);
                 if keep {
                     self.session.retire_after_eof();
                 }
@@ -440,6 +442,10 @@ impl TerminalView {
             }
             SessionEvent::Exited => {}
         }
+    }
+
+    pub(crate) fn ended_banner(&self) -> Option<&'static str> {
+        self.exited.then(|| self.exit_policy.banner())
     }
 
     pub fn apply_config(&mut self, profile_scheme: Option<&str>, config: &Config) {

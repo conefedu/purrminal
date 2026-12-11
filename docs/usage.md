@@ -333,8 +333,15 @@ a pending IME composition before clicking away. Use
 
 For a profile with `behavior_on_session_end = "keep"`, an ended pane
 keeps its output and scrollback read-only. Select or copy text as usual,
-and close the pane manually when done. Other end behaviors are unchanged.
-Run `tools/check-keep-ended-pane.sh [OUT_DIR]` for the Linux/X11 check.
+and close the pane manually when done. A serial or Telnet profile set to
+`reconnect` also keeps the ended pane. It does not retry in the background
+or treat a keystroke as permission to connect. To start a separate session,
+choose the saved profile again in **Open profile**. The old output remains
+until you close its pane. SSH's connection manager is unchanged.
+
+串口或 Telnet 配置设为 `reconnect` 时，会话结束后保留输出，不会自动重连。
+需要新会话时，在「打开配置」中重新选择该配置；原窗格仍可复制或关闭。
+Run `tools/check-keep-ended-pane.sh [OUT_DIR]` for the Linux/X11 local-shell keep check.
 
 Under **Settings → Profiles & connections**, **Add local profile** creates a
 named local terminal with the platform shell or an executable you enter.

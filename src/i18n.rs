@@ -609,6 +609,8 @@ impl Locale {
             "No auto-connect" => "不会自动连接",
             "Open selected" => "打开所选配置",
             "Session ended · Read-only" => "会话已结束 · 只读",
+            "Session ended · Read-only. Use Open profile to start a new session." =>
+                "会话已结束，只读。可用「打开配置」开始新会话。",
             "Could not start the profile. Use Open profile to choose another." => "无法启动此配置，可从「打开配置」选择其他项。",
             "Dismiss" => "关闭提示",
             "Default profile ID is duplicated. New tabs and splits use the built-in local shell." => "默认配置的 ID 重复。新标签页和分屏将使用内置本地 shell。",
