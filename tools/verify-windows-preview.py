@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -90,7 +91,22 @@ def check_receipts(builder, metadata, minimum):
     raise ValueError("unrecognized acceptance format in reviewed Windows builder")
 
 
-def verify(path, commit, sha256, minimum="io"):
+def check_installed_exe(path, size, expected_hash):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise ValueError("installed EXE is not a regular file") from None
+    if (not stat.S_ISREG(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("installed EXE is not a regular file")
+    if info.st_size == size:
+        with path.open("rb") as image:
+            if digest(image) == expected_hash:
+                return
+    raise ValueError("installed EXE differs from the verified ZIP")
+
+
+def verify(path, commit, sha256, minimum="io", *, installed_exe=None):
     if not re.fullmatch("[0-9a-f]{40}", commit) or not re.fullmatch("[0-9a-f]{64}", sha256):
         raise ValueError("provide a full reviewed commit and independently trusted ZIP SHA-256")
     if git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip() != commit:
@@ -126,6 +142,9 @@ def verify(path, commit, sha256, minimum="io"):
                 crlf = lf.replace(b"\n", b"\r\n")
                 if z.getinfo(name).file_size > max(len(blob), len(crlf)) or z.read(name) not in (blob, lf, crlf):
                     raise ValueError(f"{name} differs from the reviewed commit")
+            # Compare the optional local file only after the entire ZIP passed.
+            if installed_exe is not None:
+                check_installed_exe(installed_exe, z.getinfo("purrminal.exe").file_size, exe_hash)
             return receipt
 
 
@@ -136,14 +155,19 @@ def main():
     parser.add_argument("--sha256", required=True, help="trusted digest obtained independently of the ZIP")
     parser.add_argument("--require-receipt", choices=[name for name, _ in FORMATS], default="io",
                         help="minimum builder record: child I/O, plus geometry, or also staged release CLI")
+    parser.add_argument("--installed-exe", type=Path, metavar="PATH",
+                        help="also compare a regular local EXE with the verified ZIP, without running it")
     args = parser.parse_args()
     try:
-        receipt = verify(args.zip, args.commit.lower(), args.sha256.lower(), args.require_receipt)
+        receipt = verify(args.zip, args.commit.lower(), args.sha256.lower(), args.require_receipt,
+                         installed_exe=args.installed_exe)
     except (OSError, ValueError, RuntimeError, struct.error, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
         print(f"Windows preview verification failed: {e}", file=sys.stderr)
         return 1
     print(f"Windows x64 preview package checks passed for {args.commit.lower()}; "
           f"pinned builder receipt level: {receipt} (not a native run).")
+    if args.installed_exe is not None:
+        print("Installed EXE matches the verified ZIP (bytes only; no files installed or executed).")
     return 0
 
 

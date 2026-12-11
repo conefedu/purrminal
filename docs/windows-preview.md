@@ -155,6 +155,11 @@ python tools/verify-windows-preview.py 'C:\Downloads\purrminal-preview.zip' --co
 
 For an older ZIP, use its own pinned commit and independently trusted digest. Request only the receipt level supported by that commit, and leave the bundled guide unchanged. Replacing it with the latest guide invalidates the archive digest and the guide's match to the pinned source.
 
+用本版本的核验工具检查已经解压或回滚的便携副本时，可在上一条核验命令末尾追加
+`--installed-exe 'C:\Portable Apps\Purrminal\purrminal.exe'`。工具先按指定提交、摘要和回执级别核验整个 ZIP，
+再只读比较本地 EXE 的字节。相符才会显示 `Installed EXE matches`；缺失或不符会返回非零。
+这不核验安装目录中的其他文件，也不安装、替换或运行程序。
+
 ## 实机输入验收（只用本地分屏）
 
 1. 解压后，在**专用的临时 PowerShell 终端**中运行下列命令，从空的测试配置启动。测试期间不启用密码库，不使用 SSH、串口、Telnet 或真实账号。

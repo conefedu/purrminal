@@ -72,7 +72,7 @@ class PreviewChecks(unittest.TestCase):
                 f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n"
                 + "\r\n".join(self.receipts if receipts is None else receipts) + "\r\n").encode("utf-8")
 
-    def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io"):
+    def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io", installed_exe=None):
         with zipfile.ZipFile(self.path, "w", zipfile.ZIP_DEFLATED) as z:
             for name, data in self.files.items():
                 z.writestr(name, data)
@@ -80,16 +80,20 @@ class PreviewChecks(unittest.TestCase):
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
                     z.writestr("build-info.txt", self.files["build-info.txt"])
-        result = subprocess.run([sys.executable, CHECK, self.path, "--commit", self.commit,
-                                 "--sha256", archive_hash or sha(self.path.read_bytes()),
-                                 "--require-receipt", minimum],
+        args = [sys.executable, CHECK, self.path, "--commit", self.commit,
+                "--sha256", archive_hash or sha(self.path.read_bytes()), "--require-receipt", minimum]
+        if installed_exe is not None:
+            args.extend(["--installed-exe", str(installed_exe)])
+        result = subprocess.run(args,
                                 cwd=self.tmp.name, capture_output=True, text=True)
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
+            self.assertNotIn("Installed EXE matches", result.stdout)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("not a native run", result.stdout)
+            self.assertEqual("Installed EXE matches" in result.stdout, installed_exe is not None)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     def test_matching_bundle_with_lf_or_windows_checkout(self):
@@ -97,6 +101,30 @@ class PreviewChecks(unittest.TestCase):
         for name in self.source:
             self.files[name] = self.files[name].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         self.run_check()
+
+    def test_recipient_checks_an_existing_exe_without_running_or_replacing_it(self):
+        with tempfile.TemporaryDirectory(prefix="Portable preview ") as folder:
+            path = Path(folder) / "purrminal.exe"
+            packed = self.files["purrminal.exe"]
+            path.write_bytes(packed)
+            self.run_check(installed_exe=path)
+            self.assertEqual(path.read_bytes(), packed)
+            # A same-sized EXE from a different preview still has a plausible PE header.
+            for data in (packed[:-1] + b"X", packed[:-1]):
+                with self.subTest(length=len(data)):
+                    path.write_bytes(data)
+                    self.run_check("installed EXE differs", installed_exe=path)
+                    self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_missing_or_nonfile_install_and_archive_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / "purrminal.exe"
+            self.run_check("installed EXE is not a regular file", installed_exe=missing)
+            self.run_check("installed EXE is not a regular file", installed_exe=Path(folder))
+            # Never treat a matching local file as a substitute for a trusted ZIP.
+            self.run_check("ZIP SHA-256", installed_exe=missing, archive_hash="0" * 64)
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_wrong_trusted_digest(self):
         self.run_check("ZIP SHA-256", archive_hash="0" * 64)
