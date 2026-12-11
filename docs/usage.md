@@ -367,7 +367,9 @@ imports nor launches named layouts. If one was the Tabby default, the converted 
 generated local shell, not another saved command. Existing per-profile shortcuts
 are not rebound.
 
-On Linux, you can save and reopen a **Purrminal** split layout independently of
+### Named split layouts and mixed recipes (Linux)
+
+You can save and reopen a **local-only** Purrminal split layout independently of
 automatic session restore. Rename a tab with two or more local panes, open the
 command palette, and choose **Save named split layout**. To reopen it, search
 for the name in the palette and select the result marked **Open saved split
@@ -390,11 +392,22 @@ split levels each. To back up the templates, keep the
 `<config-file>.named-layouts` directory with its configuration file.
 Templates are opened deliberately,
 not by startup session recovery or Reopen Closed Tab. Saving another layout
-under the same name does not replace the first. Remote panes are not eligible.
+under the same name does not replace the first.
 If the palette reports that saved layouts could not be read, back up and check
 the named-layout directory. Restoring under another config filename also
 requires renaming the directory to match that filename. Leave the files inside
 the directory unchanged.
+
+**Mixed local/SSH tabs can be saved for review, not reopened.** For a renamed
+split tab with plain local shells (no custom arguments or environment) and
+direct, uniquely identified saved SSH profiles, choose **Save mixed split
+recipe** instead. SSH profiles with custom key files, jump hosts, proxies or
+forwarding are not eligible. Neither are serial or Telnet panes.
+
+To inspect the recipe, search for its name in the palette. Click the row marked
+**Review mixed split recipe (no launch)** or press Ctrl+F2 on that row. The
+outline shows the split proportions and marks the saved focus with a star. It
+doesn't open panes, run local programs or connect to SSH.
 
 ### Import a Tabby local split as a Purrminal layout (Linux)
 
