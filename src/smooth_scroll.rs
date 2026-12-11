@@ -49,6 +49,11 @@ impl SmoothScroll {
             *self = Self::default();
             return;
         }
+        // No scroll frames run at rest. Start the new glide's clock at this
+        // input, but keep the elapsed frame interval of a glide already moving.
+        if self.last_tick.is_none() || !self.animating() {
+            self.last_tick = Some(now);
+        }
         self.coasting = false;
         self.coast_acc = 0.0;
         self.applied(applied);
@@ -65,7 +70,6 @@ impl SmoothScroll {
             self.last_input = Some(now);
         }
         self.released = ended;
-        self.last_tick.get_or_insert(now);
     }
 
     /// `n` whole lines were scrolled (by input or a coast hop). Positive `n`
@@ -180,6 +184,47 @@ mod tests {
         }
         assert_eq!(s.shift(), 0.0);
         assert!(!s.animating());
+    }
+
+    #[test]
+    fn first_glide_after_idle_matches_a_fresh_pane_in_both_directions() {
+        let t = Instant::now();
+        for n in [-3, 3] {
+            let mut rested = SmoothScroll::default();
+            rested.input(2.0, 2, false, t, true);
+            let mut frame_ms = 0;
+            // TerminalView requests scroll frames only while the model animates.
+            while rested.animating() {
+                frame_ms += 16;
+                assert!(frame_ms < 1000);
+                assert_eq!(rested.tick(ms(t, frame_ms)), 0);
+            }
+            assert_eq!(rested.shift(), 0.0);
+            let restart = ms(t, frame_ms + 1100);
+            let mut fresh = SmoothScroll::default();
+            fresh.input(n as f32, n, false, restart, true);
+            rested.input(n as f32, n, false, restart, true);
+            // The inactivity before the new notch must not age its first frame.
+            for elapsed in [0, 8, 16, 48, 96, 160, 210] {
+                let now = ms(restart, elapsed);
+                assert_eq!(rested.tick(now), fresh.tick(now));
+                assert_eq!((rested.shift(), rested.spill(), rested.animating()),
+                           (fresh.shift(), fresh.spill(), fresh.animating()));
+            }
+        }
+    }
+
+    #[test]
+    fn input_during_a_glide_keeps_the_pending_frame_interval() {
+        let t = Instant::now();
+        let mut moving = SmoothScroll::default();
+        moving.input(1.0, 1, false, t, true);
+        assert_eq!(moving.tick(ms(t, 8)), 0);
+        let before = moving.shift();
+        moving.input(1.0, 1, false, ms(t, 12), true);
+        assert_eq!(moving.tick(ms(t, 24)), 0);
+        let expected = (before - 1.0) * (-0.016 / TAU).exp();
+        assert!((moving.shift() - expected).abs() < 0.00001);
     }
 
     #[test]
