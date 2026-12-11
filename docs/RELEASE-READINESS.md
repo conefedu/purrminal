@@ -138,10 +138,19 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 `tools/build-linux-focus-preview.sh /path/to/empty-output` 构建该提交，不包含未提交改动。
 提交不符时立即停止。脚本先运行应用测试，再生成使用两项 GPUI 补丁的开发版。
 
-在输出目录运行 `sha256sum --strict --check SHA256SUMS`，三项均须通过：
-可执行文件 `purrminal`、含源码提交、目标三元组、锁文件摘要和工具链的 `build-info.txt`，
-以及含项目双许可证和仓库已记录的第三方声明的 `notices.tar`（用 `tar -tf notices.tar` 查看）。
-与预期提交独立核对；同目录里的摘要不等于可信签名。实际补丁版可另生成并核对[与预览包绑定的离线依赖清单](cargo-notices.md#为实际-linux-x11-预览包生成核对配套清单)：在 1b15480 的 Linux 包上，两次生成的 ZIP 相同，655 个包、427 份原文仍有 10 个包待审。该清单不是默认构建清单的替身，也不证明全部传递依赖许可已审完，
+接收者无需安装或启动预览程序。在 Linux x86-64 上，以普通用户从可信源码目录运行以下命令。
+从独立的构建记录取得完整提交和 **`SHA256SUMS` 文件本身的 SHA-256**，不要从待查目录取期望值：
+
+```sh
+python3 -IB tools/linux-preview-prefix.py verify --package "$preview_dir" \
+  --commit "$reviewed_commit" --manifest-sha256 "$trusted_manifest_sha256"
+```
+
+通过表示四文件预览包的字节匹配该回执，构建记录中的提交、来源、目标与开发预览类型一致，ELF 头标识为 x86-64。
+该命令不创建安装目录、不运行程序，也不审查声明归档的内容。单独运行 `sha256sum --check SHA256SUMS` 只证明目录内自洽；
+`--version` 只显示 Cargo 包版本号，不能识别这次构建。以上检查不验证签名，也不证明普通优化包、程序启动或窗口交互已经过验收。
+
+实际补丁版可另生成并核对[与预览包绑定的离线依赖清单](cargo-notices.md#为实际-linux-x11-预览包生成核对配套清单)：在 1b15480 的 Linux 包上，两次生成的 ZIP 相同，655 个包、427 份原文仍有 10 个包待审。该清单不是默认构建清单的替身，也不证明全部传递依赖许可已审完，
 也不证明启动、X11 输入法、Wayland、安装升级或回滚已通过。
 
 仅检查打包逻辑时，可运行 `tools/check-linux-preview-package.sh /path/to/gpui-0.2.2.crate`。

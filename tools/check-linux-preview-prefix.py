@@ -74,13 +74,15 @@ def exercise(root, a, b, *, real):
     exe = prefix / "current" / "purrminal"
 
     def tool(action, package=None, expected=0, where=prefix):
-        args = [sys.executable, str(TOOL), action, "--prefix", str(where)]
+        args = [sys.executable, str(TOOL), action]
+        if action != "verify":
+            args.extend(["--prefix", str(where)])
         if package:
             path, commit, digest = package
             args.extend(["--commit", commit, "--manifest-sha256", digest])
-            if action == "install":
+            if action in ("verify", "install"):
                 args.extend(["--package", str(path)])
-        run(args, env, expected)
+        return run(args, env, expected)
 
     def assert_current(package):
         _, commit, digest = package
@@ -89,6 +91,20 @@ def exercise(root, a, b, *, real):
             check(b"--import-tabby-layout" in run([str(exe), "--help"], env).stdout, "help not observed")
             check(b"Unknown profile" in run([str(exe), "--profile", "test:absent"], env, 2).stderr,
                   "incorrect missing-profile diagnostic")
+
+    if not real:
+        # Capture the disposable package and the user's empty deployment area.
+        # This fixture ELF is not executable. Verification must not need a prefix.
+        def snapshot():
+            return {p.relative_to(root): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for p in root.rglob("*")}
+        before = snapshot()
+        verified = tool("verify", a)
+        check(a[1].encode() in verified.stdout and a[2].encode() in verified.stdout,
+              "verification did not identify the checked receipt")
+        tool("verify", (a[0], "0" * 40, a[2]), 2)
+        tool("verify", (a[0], a[1], "0" * 64), 2)
+        check(snapshot() == before, "verify changed a package, the prefix, or saved data")
 
     tool("init")
     tool("init", expected=2)
@@ -132,6 +148,7 @@ def exercise(root, a, b, *, real):
                 (bad / "purrminal").symlink_to(a[0] / "purrminal")
             else:
                 (bad / "extra").touch()
+            tool("verify", (bad, a[1], a[2]), 2)
             tool("install", (bad, a[1], a[2]), 2)
             assert_current(b)
         # A valid manifest alone is not a matching Linux build. Independently
@@ -152,7 +169,9 @@ def exercise(root, a, b, *, real):
             manifest = "".join(hashlib.sha256((bad / n).read_bytes()).hexdigest() + "  " + n + "\n"
                                for n in ("purrminal", "build-info.txt", "notices.tar")).encode()
             (bad / "SHA256SUMS").write_bytes(manifest)
-            tool("install", (bad, a[1], hashlib.sha256(manifest).hexdigest()), 2)
+            receipt = (bad, a[1], hashlib.sha256(manifest).hexdigest())
+            tool("verify", receipt, 2)
+            tool("install", receipt, 2)
             assert_current(b)
         check(len(list((prefix / "versions").iterdir())) == 2, "failed update left an installed version")
         alien = root / "foreign directory"
@@ -196,6 +215,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="purrminal-prefix-fixture-") as temp:
         root = Path(temp)
         exercise(root, fixture(root / "v1", "a" * 40), fixture(root / "v2", "b" * 40), real=False)
+    print("PASS: receipt-pinned read-only check (no prefix or execution)")
     print("PASS: synthetic activation, failed upgrade, rollback and guarded removal (no fake ELF executed)")
     if a.old:
         with tempfile.TemporaryDirectory(prefix="purrminal-prefix-real-") as temp:

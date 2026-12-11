@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in private prefix for Purrminal Linux x64 previews. Never downloads, runs
+"""Verify Linux x64 preview files or manage a private prefix. Never downloads, runs
 an ELF, changes PATH or writes settings. Requires an independently trusted
 source commit and SHA-256 of the package's SHA256SUMS."""
 import argparse
@@ -73,7 +73,7 @@ def active(prefix):
 
 
 def validate(source, commit, digest, stage=None):
-    """Hash the bytes actually copied. Do not extract notices or run executables."""
+    """Hash the package files, copying the checked bytes only when staging."""
     require(stat.S_ISDIR(source.lstat().st_mode), "package must be a directory, not a link")
     require({p.name for p in source.iterdir()} == set(FILES) | {MANIFEST}, "unexpected package contents")
     manifest = small(source / MANIFEST, 1024)
@@ -120,9 +120,21 @@ def validate(source, commit, digest, stage=None):
         (stage / MANIFEST).chmod(0o400)
 
 
+def receipt(args):
+    commit, digest = args.commit, args.manifest_sha256
+    require(re.fullmatch(r"[a-f0-9]{40}", commit) and re.fullmatch(r"[a-f0-9]{64}", digest),
+            "expected lowercase, full commit and manifest SHA-256")
+    return commit, digest
+
+
 def operate(args):
     require(sys.platform == "linux" and os.uname().machine == "x86_64" and os.geteuid() != 0,
             "requires non-root Linux x86-64")
+    if args.action == "verify":
+        commit, digest = receipt(args)
+        validate(args.package, commit, digest)
+        print(f"Verified Linux x86-64 X11 focus preview bytes: commit={commit} manifest-sha256={digest}")
+        return
     prefix = args.prefix.absolute()
     if args.action == "init":
         prefix.mkdir(mode=0o700)  # No existing directories, not even empty ones.
@@ -139,9 +151,7 @@ def operate(args):
             (prefix / MARKER).unlink()
             prefix.rmdir()
             return
-        commit, digest = args.commit, args.manifest_sha256
-        require(re.fullmatch(r"[a-f0-9]{40}", commit) and re.fullmatch(r"[a-f0-9]{64}", digest),
-                "expected lowercase, full commit and manifest SHA-256")
+        commit, digest = receipt(args)
         target = f"versions/{commit}-{digest}"
         directory = prefix / target
         if args.action == "deactivate":
@@ -175,13 +185,14 @@ def operate(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
-    for action in ("init", "install", "activate", "deactivate", "remove", "deinit"):
+    for action in ("verify", "init", "install", "activate", "deactivate", "remove", "deinit"):
         cmd = sub.add_parser(action)
-        cmd.add_argument("--prefix", type=Path, required=True, help="dedicated private prefix (new for init)")
+        if action != "verify":
+            cmd.add_argument("--prefix", type=Path, required=True, help="dedicated private prefix (new for init)")
         if action not in ("init", "deinit"):
             cmd.add_argument("--commit", required=True)
             cmd.add_argument("--manifest-sha256", required=True, help="independently trusted SHA256SUMS digest")
-        if action == "install":
+        if action in ("verify", "install"):
             cmd.add_argument("--package", type=Path, required=True, help="directory with exactly the four build outputs")
     try:
         operate(p.parse_args())
