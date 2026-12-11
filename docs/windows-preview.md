@@ -1,10 +1,10 @@
 # Windows x64 私有试用验收 / Private Windows x64 preview
 
-此流程不会自动发布或上传文件。发布构建、ConPTY 本地终端测试和桌面输入法是三个独立的验收项。当前脚本在生成 ZIP 前分别要求子进程确认输入输出、MSVC 发布构建成功，以及子进程读到放大和缩小后的终端尺寸。原生桌面拖动、真实输入法和安装仍须单独验收；下文的早期运行不包含新的尺寸门槛。
+此流程只在本机生成预览 ZIP，不上传、不发布。当前脚本要求四项全部通过才会打包：ConPTY 子进程确认收发、MSVC release 构建成功、子进程在放大和缩小后读到正确尺寸并确认新输入，以及暂存的 EXE 在隔离配置下能显示 `--help`、对不存在的 `--profile` 以退出码 2 结束。早期提交的门槛以各自的构建脚本为准。自动调整窗口尺寸和便携 ZIP 回滚的实测记录见下文；两者都不等于人工桌面输入、中文输入法或系统安装器验收。
 
 ## 构建
 
-在干净的原生 x64 Windows 工作区使用 PowerShell 7、Rust MSVC 工具链、C++ 构建工具和 Windows SDK。固定已审核的源码提交并锁定 Cargo 依赖版本，不要混用构建目录。默认 SDK 为 10.0.26100.0；如果安装了其他版本，明确传入该 SDK 的 x64 `fxc.exe`，不要从 PATH 任选一个。
+在干净的原生 x64 Windows 工作区使用 PowerShell 7.2 或更高版本、Rust MSVC 工具链、C++ 构建工具和 Windows SDK。固定已审核的源码提交并锁定 Cargo 依赖版本，不要混用构建目录。默认 SDK 为 10.0.26100.0；如果安装了其他版本，明确传入该 SDK 的 x64 `fxc.exe`，不要从 PATH 任选一个。
 
 ```powershell
 $commit = Read-Host '请输入已审核的 Purrminal 完整提交 SHA（40 位）'
@@ -141,17 +141,19 @@ The locked workspace accounted for all 46 Cargo targets: 748 exercised passes, 0
 ## 下载后的离线包核验
 
 如果有包含已审核提交的源码仓库、Git 和 Python 3.8+，可以在 Windows 或其他系统上运行以下命令。
-从可信渠道分别取得完整源码提交与 ZIP 摘要，不要把现场计算的摘要或随 ZIP 收到的摘要当作独立凭据。
+从可信渠道分别取得完整源码提交与 ZIP 摘要，不要把现场计算的摘要或随 ZIP 收到的摘要当作独立凭据。以下命令要求当前构建脚本提供的 `staged-cli` 级别回执：
 
 ```powershell
 $commit = Read-Host '已审核的完整提交 SHA'
 $digest = Read-Host '独立取得的 ZIP SHA-256'
-python tools/verify-windows-preview.py 'C:\Downloads\purrminal-preview.zip' --commit $commit --sha256 $digest
+python tools/verify-windows-preview.py 'C:\Downloads\purrminal-preview.zip' --commit $commit --sha256 $digest --require-receipt staged-cli
 ```
 
 此检查不解压、不运行 EXE：核对 ZIP 摘要、精确成员清单、构建记录中的提交及目标、EXE
 摘要和 x64 映像头，并把说明书与已知许可证文本同该提交逐一比对（允许 Git 的 LF/CRLF 转换）。
-通过只表示包内容符合上述核验，不是签名验证、可复现构建证明或原生 ConPTY/IME 验收。
+核验早期包时，请用该包自己的提交、独立取得的摘要和当时的回执级别（`io`、`geometry` 或 `staged-cli`）。保留包内当时的 `windows-preview.md`，不要换成新版。通过只表示包与固定源码的构建记录相符，不是签名验证、可复现构建证明或原生 ConPTY/IME 验收。
+
+For an older ZIP, use its own pinned commit and independently trusted digest. Request only the receipt level supported by that commit, and leave the bundled guide unchanged. Replacing it with the latest guide invalidates the archive digest and the guide's match to the pinned source.
 
 ## 实机输入验收（只用本地分屏）
 
