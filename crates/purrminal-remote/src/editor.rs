@@ -2,6 +2,7 @@
 //! per-field validation, jump host candidates and forward specs.
 
 use crate::forwards;
+use purrminal_config::stop_bits::StopBits;
 use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetInputMode, TelnetOptions, TelnetOutputMode};
 
 pub const BAUD_PRESETS: [u32; 15] = [
@@ -14,6 +15,17 @@ pub fn cycle_baud_preset(text: &str, delta: i32) -> u32 {
         .unwrap_or_else(|| BAUD_PRESETS.binary_search(&SerialOptions::default().baudrate).unwrap_or(0));
     let count = BAUD_PRESETS.len();
     BAUD_PRESETS[(index + delta.rem_euclid(count as i32) as usize) % count]
+}
+
+pub fn cycle_stop_bits(current: StopBits, delta: i32) -> StopBits {
+    use StopBits::{One, OnePointFive, Two};
+    let start = match current {
+        One => 0,
+        Two => 1,
+        OnePointFive if delta == 0 => return current,
+        OnePointFive => usize::from(delta < 0),
+    };
+    [One, Two][(start + delta.rem_euclid(2) as usize) % 2]
 }
 
 /// Step through the same Telnet choices in the editor and Quick Connect.
@@ -49,6 +61,7 @@ pub enum Field {
     SerialPort,
     Baud,
     DataBits,
+    StopBits,
     Parity,
     TelnetInputMode,
     TelnetOutputMode,
@@ -70,6 +83,7 @@ impl Field {
             Field::SerialPort => "Device",
             Field::Baud => "Baud",
             Field::DataBits => "Data bits",
+            Field::StopBits => "Stop bits",
             Field::Parity => "Parity",
             Field::TelnetInputMode => "Input mode",
             Field::TelnetOutputMode => "Receive display",
@@ -108,6 +122,7 @@ pub struct Draft {
     pub serial_port: String,
     pub baud: String,
     pub databits: String,
+    pub stopbits: StopBits,
     pub parity: Parity,
     pub telnet_input_mode: TelnetInputMode,
     pub telnet_output_mode: TelnetOutputMode,
@@ -144,6 +159,7 @@ impl Draft {
             serial_port: String::new(),
             baud: "115200".into(),
             databits: "8".into(),
+            stopbits: SerialOptions::default().stopbits,
             parity: Parity::None,
             telnet_input_mode: TelnetOptions::default().input_mode,
             telnet_output_mode: TelnetOutputMode::default(),
@@ -168,6 +184,7 @@ impl Draft {
                 serial_port: o.port.clone(),
                 baud: o.baudrate.to_string(),
                 databits: o.databits.to_string(),
+                stopbits: o.stopbits,
                 parity: o.parity,
                 ..Draft::new(DraftKind::Serial)
             },
@@ -193,7 +210,7 @@ impl Draft {
         match self.kind {
             DraftKind::Ssh => f.extend([Field::Host, Field::Port, Field::User, Field::Auth, Field::Keys, Field::JumpHost, Field::Forwards]),
             DraftKind::Telnet => f.extend([Field::Host, Field::Port, Field::TelnetInputMode, Field::TelnetOutputMode]),
-            DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::Parity]),
+            DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::StopBits, Field::Parity]),
         }
         f
     }
@@ -211,7 +228,7 @@ impl Draft {
             Field::SerialPort => &mut self.serial_port,
             Field::Baud => &mut self.baud,
             Field::DataBits => &mut self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -227,7 +244,7 @@ impl Draft {
             Field::SerialPort => &self.serial_port,
             Field::Baud => &self.baud,
             Field::DataBits => &self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -356,6 +373,7 @@ impl Draft {
                 o.port.clone_from(&self.serial_port);
                 o.baudrate = self.baud.trim().parse().unwrap_or(115_200);
                 o.databits = self.databits.trim().parse().unwrap_or(8);
+                o.stopbits = self.stopbits;
                 o.parity = self.parity;
                 ProfileKind::Serial(o)
             }
@@ -537,6 +555,23 @@ mod tests {
         for text in ["", "fast", "12345", "4294967296", " 115200 "] {
             assert_eq!(cycle_baud_preset(text, -1), 57_600);
             assert_eq!(cycle_baud_preset(text, 1), 230_400);
+        }
+    }
+
+    #[test]
+    fn stop_bits_are_a_serial_only_choice_with_two_openable_steps() {
+        use StopBits::{One, OnePointFive, Two};
+        let mut draft = Draft::new(DraftKind::Serial);
+        assert_eq!(draft.stopbits, One);
+        assert!(draft.fields().contains(&Field::StopBits));
+        assert!(draft.text(Field::StopBits).is_none() && draft.text_mut(Field::StopBits).is_none());
+        for kind in [DraftKind::Ssh, DraftKind::Telnet] {
+            assert!(!Draft::new(kind).fields().contains(&Field::StopBits));
+        }
+        for (bits, left, right) in [(One, Two, Two), (Two, One, One), (OnePointFive, One, Two)] {
+            assert_eq!(cycle_stop_bits(bits, 0), bits);
+            assert_eq!(cycle_stop_bits(bits, -1), left);
+            assert_eq!(cycle_stop_bits(bits, 1), right);
         }
     }
 

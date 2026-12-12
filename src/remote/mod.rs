@@ -143,9 +143,10 @@ pub struct EditState {
 
 impl EditState {
     /// Arrow keys, Space and the two pointer buttons share this draft-only edit.
-    fn step_telnet_choice(&mut self, field: Field, delta: i32) -> bool {
-        use purrminal_remote::editor::{cycle_telnet_input_mode, cycle_telnet_output_mode};
+    fn step_transport_choice(&mut self, field: Field, delta: i32) -> bool {
+        use purrminal_remote::editor::{cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
         match field {
+            Field::StopBits => self.draft.stopbits = cycle_stop_bits(self.draft.stopbits, delta),
             Field::TelnetInputMode => self.draft.telnet_input_mode = cycle_telnet_input_mode(self.draft.telnet_input_mode, delta),
             Field::TelnetOutputMode => self.draft.telnet_output_mode = cycle_telnet_output_mode(self.draft.telnet_output_mode, delta),
             _ => return false,
@@ -256,7 +257,7 @@ mod profile_write_tests {
             assert_eq!(edit.draft.telnet_input_mode, TelnetInputMode::ReadlineHex);
 
             let disk_before = fs::read(&path).unwrap();
-            assert!(edit.step_telnet_choice(field, delta));
+            assert!(edit.step_transport_choice(field, delta));
             assert_eq!(edit.draft.telnet_output_mode, after);
             assert_eq!(fs::read(&path).unwrap(), disk_before);
 
@@ -267,6 +268,37 @@ mod profile_write_tests {
             assert_eq!(saved, expected);
             let reopened = Config::load(&path).unwrap();
             assert_eq!(reopened.profile("rig"), Some(&expected));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn serial_stop_bits_keep_imported_framing_until_explicit_edit_and_save() {
+        use purrminal_config::{import::import_tabby_yaml, stop_bits::StopBits::*};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let imported = import_tabby_yaml("profiles:\n  - {type: serial, id: rig, name: Rig, options: {port: fixture, baudrate: 9600, stopbits: 1.5, parity: even, rtscts: true}}")
+            .unwrap().config;
+        imported.save(&path).unwrap();
+        for (before, after, delta) in [(OnePointFive, Two, 1), (Two, One, -1)] {
+            let (current, file) = ConfigFile::load(Some(path.clone()));
+            let original = current.profile("rig").unwrap();
+            let mut edit = editor(Draft::from_profile(original).unwrap(), &original.name);
+            let field = Field::StopBits;
+            edit.field = edit.draft.fields().iter().position(|f| *f == field).unwrap();
+            edit.buffer = FieldInput::draft(field, "");
+            assert_eq!(edit.draft.stopbits, before);
+            assert_eq!(&edit.draft.to_profile(&current), original);
+
+            let disk_before = fs::read(&path).unwrap();
+            assert!(edit.step_transport_choice(field, delta));
+            assert_eq!(fs::read(&path).unwrap(), disk_before);
+            let mut expected = original.clone();
+            let ProfileKind::Serial(options) = &mut expected.kind else { panic!("serial profile") };
+            options.stopbits = after;
+            let (_, saved) = edit.save(&current, &file).unwrap();
+            assert_eq!(saved, expected);
+            assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));
         }
     }
 
@@ -1257,7 +1289,7 @@ impl RemoteHub {
                 let cur = opts.iter().position(|a| *a == edit.draft.parity).unwrap_or(0);
                 edit.draft.parity = opts[step(opts.len(), cur)];
             }
-            field if edit.step_telnet_choice(field, delta) => self.short_edit_scroll.scroll_to_item(edit.field),
+            field if edit.step_transport_choice(field, delta) => self.short_edit_scroll.scroll_to_item(edit.field),
             Field::Baud => {
                 let rate = purrminal_remote::editor::cycle_baud_preset(edit.buffer.text(), delta);
                 edit.buffer = FieldInput::plain(&rate.to_string());

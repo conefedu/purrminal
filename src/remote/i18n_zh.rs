@@ -3,6 +3,7 @@
 // `{}` placeholders must match. Coverage is enforced by tests in i18n.rs.
 const ZH_TABLE: &[(&str, &str)] = &[
     ("1-65535", "1-65535"),
+    ("1.5 is unsupported. Choose 1 or 2 to connect.", "不支持 1.5 位。连接前请选择 1 或 2 位。"),
     ("5, 6, 7 or 8", "5、6、7 或 8"),
     ("A firewall may be dropping packets. Check the address or try a jump host.", "防火墙可能在丢包。请检查地址，或改用跳板机。"),
     ("AUTH", "认证"),
@@ -121,6 +122,7 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("Name can't be . or ..", "名称不能是 . 或 .."),
     ("Name can't be empty", "名称不能为空"),
     ("Name can't contain /", "名称不能包含 /"),
+    ("Match the device’s stop bits.", "请与设备的停止位设置保持一致。"),
     ("Name", "名称"),
     ("Network unreachable", "网络不可达"),
     ("New connection", "新建连接"),
@@ -201,6 +203,7 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("T+", "T+"),
     ("TELNET", "TELNET"),
     ("TRUST", "信任"),
+    ("Stop bits", "停止位"),
     ("Tags", "标签"),
     ("Telnet", "Telnet"),
     ("The file will be removed from the server. This can't be undone.", "该文件将从服务器上删除，且无法撤销。"),

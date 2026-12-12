@@ -382,7 +382,7 @@ impl RemoteHub {
             }
             ("left", _) => return self.cycle_field(-1, cx),
             ("right", _) => return self.cycle_field(1, cx),
-            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode) => return self.cycle_field(1, cx),
+            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode) => return self.cycle_field(1, cx),
             // A held Enter in the picker can be delivered as fresh keydowns
             // on X11. Stay on Device after applying it; only a separate Tab
             // or explicit Save/Connect action may leave this draft state.
@@ -1483,10 +1483,25 @@ impl RemoteHub {
 
     /// The compact form occupies only 60% of the modal. Stack the field label
     /// above the switch there, so both arrows and every mode name remain usable.
-    fn telnet_mode_field(&self, edit: &EditState, field: Field, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn transport_choice_field(&self, edit: &EditState, field: Field, index: usize, compact: bool, short: bool, cx: &Context<Self>) -> Stateful<Div> {
         let l10n = self.translator();
         let tc = tk();
         let (label, prev, next, hint, help) = match field {
+            Field::StopBits => {
+                use purrminal_config::stop_bits::StopBits::*;
+                let bits = edit.draft.stopbits;
+                let label = |delta| match purrminal_remote::editor::cycle_stop_bits(bits, delta) {
+                    One => "1",
+                    OnePointFive => "1.5",
+                    Two => "2",
+                };
+                let help = if bits == OnePointFive {
+                    l10n.t("1.5 is unsupported. Choose 1 or 2 to connect.")
+                } else {
+                    l10n.t("Match the device’s stop bits.")
+                };
+                (label(0), label(-1), label(1), help, help)
+            }
             Field::TelnetInputMode => {
                 let mode = edit.draft.telnet_input_mode;
                 let label = |delta| l10n.telnet_mode_label(purrminal_remote::editor::cycle_telnet_input_mode(mode, delta));
@@ -1497,7 +1512,7 @@ impl RemoteHub {
                 let label = |delta| l10n.telnet_output_label(purrminal_remote::editor::cycle_telnet_output_mode(mode, delta));
                 (label(0), label(-1), label(1), l10n.telnet_output_hint(mode), l10n.telnet_output_help(mode))
             }
-            _ => unreachable!("not a Telnet mode field"),
+            _ => unreachable!("not a transport choice"),
         };
         let focused = edit.field == index;
         let step = |id: &'static str, glyph: &'static str, key, delta, target| {
@@ -1511,12 +1526,17 @@ impl RemoteHub {
                     this.cycle_field(delta, cx);
                 }))
         };
+        let (prev_id, value_id, next_id) = if field == Field::StopBits {
+            ("edit-stop-bits-prev", "edit-stop-bits-value", "edit-stop-bits-next")
+        } else {
+            ("edit-telnet-mode-prev", "edit-telnet-mode-value", "edit-telnet-mode-next")
+        };
         let switch = div().flex().items_center().border_1().border_color(hx(if focused { tc.accent } else { tc.line_strong }))
-            .child(step("edit-telnet-mode-prev", "‹", "←", -1, prev))
-            .child(div().id(("edit-telnet-mode-value", index)).font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
+            .child(step(prev_id, "‹", "←", -1, prev))
+            .child(div().id((value_id, index)).font_family(MONO).text_size(px(12.5)).text_color(hx(tc.text))
                 .tooltip(dc::tooltip_detail(label, Some("← →"), help))
                 .child(label))
-            .child(step("edit-telnet-mode-next", "›", "→", 1, next));
+            .child(step(next_id, "›", "→", 1, next));
         div().id(("field", index)).relative().flex().flex_shrink_0().min_w_0().px(px(14.)).py(px(if short { 4. } else { 7. }))
             .gap(px(if compact { 2. } else { 12. }))
             .when(compact, |d| d.flex_col())
@@ -1670,8 +1690,8 @@ impl RemoteHub {
             if *f == Field::SerialPort {
                 return self.serial_device_field(edit, i, compact_footer, short, cx);
             }
-            if matches!(f, Field::TelnetInputMode | Field::TelnetOutputMode) {
-                return self.telnet_mode_field(edit, *f, i, compact_footer, short, cx);
+            if matches!(f, Field::StopBits | Field::TelnetInputMode | Field::TelnetOutputMode) {
+                return self.transport_choice_field(edit, *f, i, compact_footer, short, cx);
             }
             let focused = i == edit.field;
             let err = edit.errors.iter().find(|e| e.field == *f).map(|e| l10n.td(&e.message));

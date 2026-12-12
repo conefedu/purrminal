@@ -220,7 +220,7 @@ mod tests {
     /// editor fields, flow stages, error titles and hints).
     const RUNTIME: &[&str] = &[
         "Results", "Favorites", "Recent", "Ungrouped", "From ~/.ssh/config",
-        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Parity", "Input mode", "Receive display",
+        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Stop bits", "Parity", "Input mode", "Receive display",
         "LINK", "KEX", "TRUST", "AUTH", "SHELL", "SERIAL", "TELNET",
         "Session ended", "Connection refused", "Host did not answer", "Host not found", "Network unreachable", "Timed out", "No known_hosts file",
         "Unverified host", "Host key changed", "Host key rejected", "Authentication failed", "Key is locked", "Cannot load key", "ssh-agent unavailable",
