@@ -81,6 +81,13 @@ def distinct_fields(pairs):
     return fields
 
 
+def rustc_host_matches(report, target):
+    if not isinstance(report, str):
+        return False
+    hosts = [line for line in report.splitlines() if re.match(r"\s*host\s*:", line, re.IGNORECASE)]
+    return hosts == [f"host: {target}"]
+
+
 def verify(path, commit, arch, expected):
     pin(commit)
     require(re.fullmatch(r"[0-9a-f]{64}", expected), "supply the independent ZIP SHA-256")
@@ -117,7 +124,7 @@ def verify(path, commit, arch, expected):
                       "cargo_lock_sha256": hashlib.sha256(source(commit, "Cargo.lock")).hexdigest(),
                       "executable_sha256": image_hash, "channel": "local-preview", "signature": LOCAL_SIGNATURE}
             require(set(record) == set(fields) | {"sdk", "rustc", "cargo"}, "unexpected or missing build fields")
-            require(isinstance(record["rustc"], str) and "host: " + target in record["rustc"].splitlines()
+            require(rustc_host_matches(record["rustc"], target)
                     and isinstance(record["cargo"], str) and record["cargo"].startswith("cargo ")
                     and isinstance(record["sdk"], str) and record["sdk"].strip(),
                     "missing or mismatched toolchain information")
@@ -326,7 +333,7 @@ def build(commit, out):
     pin(commit)
     require(git("rev-parse", "HEAD").decode().strip() == commit, "HEAD differs from the reviewed commit")
     rust = output("rustc", "-vV")
-    require("host: " + target in rust.splitlines(), "Rust host differs from the native target")
+    require(rustc_host_matches(rust, target), "expected exactly one Rust host matching the native target")
     sdk = output("xcrun", "--sdk", "macosx", "--show-sdk-version")
     for tool in ("metal", "metallib"):
         output("xcrun", "--sdk", "macosx", "--find", tool)

@@ -94,6 +94,22 @@ class MacPreview(unittest.TestCase):
             self.check(arch=arch)
         self.check("ZIP SHA-256", digest="0" * 64)
 
+    def test_rustc_report_requires_one_host_matching_the_binary(self):
+        host = f"host: {self.target}"
+        other = "host: x86_64-apple-darwin"
+        for report in (None, "", other, f"{host}\n{host}", f"{other}\n{host}",
+                       f"{host}\n{other}", f"{host}\n  HOST : x86_64-apple-darwin"):
+            with self.subTest(report=report):
+                self.record["rustc"] = None if report is None else f"rustc fixture\n{report}"
+                self.bundle()
+                self.check("toolchain information")
+
+    def test_ambiguous_rustc_host_stops_before_staging(self):
+        out = self.root / "ambiguous-host"
+        with self.assertRaisesRegex(ValueError, "Rust host"):
+            self.fake_build(out, rustc=f"rustc fixture\nhost: {self.target}\nhost: x86_64-apple-darwin")
+        self.assertFalse(out.exists())
+
     def test_architecture_not_just_label_or_digest(self):
         for data in (image(0x01000007), image(self.cpu, kind=6), b"\xca\xfe\xba\xbe" + bytes(32)):
             with self.subTest(data=data[:16]):
@@ -133,14 +149,14 @@ class MacPreview(unittest.TestCase):
     def fake_build(self, out, *, pty=True, workspace_ok=True, external_lib=False,
                    help_text="usage: purrminal [--help] [--import-tabby-layout]",
                    missing_code=2, missing_error='Unknown profile "preview:absent".',
-                   signature_ok=True, workspace_transcript=None):
+                   signature_ok=True, workspace_transcript=None, rustc=None):
         operations = []
         def fake_output(*args):
             cmd = tuple(str(a) for a in args)
             if cmd[0] == "/usr/sbin/sysctl":
                 return "0"
             if cmd == ("rustc", "-vV"):
-                return f"rustc fixture\nhost: {self.target}"
+                return rustc if rustc is not None else f"rustc fixture\nhost: {self.target}"
             if cmd == ("cargo", "-V"):
                 return "cargo fixture"
             if cmd[:2] == ("xcrun", "--sdk"):
