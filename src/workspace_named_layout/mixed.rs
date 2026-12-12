@@ -198,10 +198,16 @@ pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result
 const POLICY_CHANGED: &str = "The workspace and saved SSH host-key settings differ. No panes were opened.";
 
 #[cfg(target_os = "linux")]
+enum HostKeySetting {
+    Disabled,
+    Required(Option<String>),
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct DiskReview<R> {
     record: Record,
     references: Prepared<R, crate::session::StrictCwd>,
-    verify_host_keys: bool,
+    host_keys: HostKeySetting,
 }
 
 #[cfg(target_os = "linux")]
@@ -214,11 +220,15 @@ pub(super) struct ReviewNotice {
 #[cfg(target_os = "linux")]
 impl<R: PartialEq> DiskReview<R> {
     // This is a snapshot of a setting, not evidence that a server is trusted.
-    pub(super) fn notice(self, revision: &R, workspace_verify_host_keys: bool,
+    pub(super) fn notice(self, revision: &R, workspace_ssh: &purrminal_config::SshGlobal,
         locale: crate::i18n::Locale) -> Result<ReviewNotice, &'static str> {
         let PaneCounts { local, ssh } = self.references.confirm(revision)?;
-        if self.verify_host_keys != workspace_verify_host_keys { return Err(POLICY_CHANGED); }
-        let warning = !self.verify_host_keys;
+        let warning = match self.host_keys {
+            HostKeySetting::Disabled if !workspace_ssh.verify_host_keys => true,
+            HostKeySetting::Required(file) if workspace_ssh.verify_host_keys
+                && file == workspace_ssh.known_hosts_file => false,
+            _ => return Err(POLICY_CHANGED),
+        };
         let (title, other) = if warning {
             ("Host-key verification disabled in saved settings", REVIEWED)
         } else {
@@ -254,7 +264,12 @@ pub(super) fn prepare_disk<R: PartialEq>(path: &std::path::Path, record: Record,
         if !dir.executable_file(Path::new(program)) { return Err(PROGRAM_UNAVAILABLE); }
         Ok(dir)
     })?;
-    Ok(DiskReview { record, references, verify_host_keys: config.ssh.verify_host_keys })
+    let host_keys = if config.ssh.verify_host_keys {
+        HostKeySetting::Required(config.ssh.known_hosts_file)
+    } else {
+        HostKeySetting::Disabled
+    };
+    Ok(DiskReview { record, references, host_keys })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -477,7 +492,9 @@ mod tests {
             cfg.ssh.verify_host_keys = disk;
             cfg.save(&path).unwrap();
             let config_bytes = fs::read(&path).unwrap();
+            let mut workspace = cfg.ssh.clone();
             for live in [default, imported] {
+                workspace.verify_host_keys = live;
                 for (locale, reviewed, required, disabled, untested, panes) in [
                     (English, REVIEWED, "Host-key verification required at connection",
                         "Host-key verification disabled in saved settings", "Reachability and host trust were not tested",
@@ -486,7 +503,7 @@ mod tests {
                         "已保存的设置关闭了主机密钥验证", "未验证连通性或主机信任",
                         "3 个分屏 · 本地 1 · SSH 2\n(本地 ↕60% (★SSH ↔50% SSH))"),
                 ] {
-                    let result = prepare_disk(&path, rec.clone(), 4).unwrap().notice(&4, live, locale);
+                    let result = prepare_disk(&path, rec.clone(), 4).unwrap().notice(&4, &workspace, locale);
                     if live != disk {
                         assert!(matches!(result, Err(POLICY_CHANGED)));
                         let expected = if locale == English { POLICY_CHANGED } else { "当前工作区与已保存的 SSH 主机密钥验证设置不一致。未打开任何窗格。" };
@@ -501,10 +518,42 @@ mod tests {
                 }
             }
             // An obsolete revision is rejected before any policy summary, even if settings also differ.
-            assert!(matches!(prepare_disk(&path, rec.clone(), 4).unwrap().notice(&5, !disk, English), Err(CHANGED)));
+            workspace.verify_host_keys = !disk;
+            assert!(matches!(prepare_disk(&path, rec.clone(), 4).unwrap().notice(&5, &workspace, English), Err(CHANGED)));
             assert_eq!(fs::read(&path).unwrap(), config_bytes);
             assert_eq!(fs::read(&sidecar).unwrap(), record_bytes);
             assert_eq!(fs::read(&sentinel).unwrap().as_slice(), b"marker");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_review_compares_only_active_known_hosts_selectors_without_resolving_them() {
+        use crate::i18n::Locale::English;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let (mut cfg, rec) = fixture(tmp.path());
+        let selectors = [None, Some("fixture-first"), Some("fixture-second")];
+        for enabled in [true, false] {
+            cfg.ssh.verify_host_keys = enabled;
+            for disk in selectors {
+                cfg.ssh.known_hosts_file = disk.map(str::to_owned);
+                cfg.save(&path).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                for live in selectors {
+                    let mut workspace = cfg.ssh.clone();
+                    workspace.known_hosts_file = live.map(str::to_owned);
+                    let result = prepare_disk(&path, rec.clone(), ()).unwrap().notice(&(), &workspace, English);
+                    if enabled && disk != live {
+                        assert!(matches!(result, Err(POLICY_CHANGED)));
+                    } else {
+                        let notice = result.unwrap();
+                        assert_eq!(notice.warning, !enabled);
+                        assert!(!notice.detail.contains("fixture-"));
+                    }
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
         }
     }
 
@@ -564,7 +613,7 @@ mod tests {
         std::fs::remove_file(&last_dir).unwrap();
         std::fs::create_dir(&last_dir).unwrap();
         let notice = prepare_disk(&path, rec, ()).unwrap()
-            .notice(&(), true, crate::i18n::Locale::English).unwrap();
+            .notice(&(), &cfg.ssh, crate::i18n::Locale::English).unwrap();
         assert!(notice.detail.ends_with("\n3 panes · Local 2 · SSH 1\n(Local ↕60% (★SSH ↔50% Local))"));
     }
 
@@ -582,7 +631,7 @@ mod tests {
         assert!(verify_record(&path, &rec).is_ok());
         assert_eq!(verify_disk(&path, &rec), Ok(()));
         let notice = prepare_disk(&path, rec.clone(), ()).unwrap()
-            .notice(&(), true, crate::i18n::Locale::English).unwrap();
+            .notice(&(), &cfg.ssh, crate::i18n::Locale::English).unwrap();
         assert_eq!(notice.detail, "Host-key verification required at connection\nReachability and host trust were not tested\n(Local ↕60% ★SSH)");
         // Refuse at the actual PTY staging entry, even for a valid local first pane.
         assert!(matches!(stage_local(path.clone(), rec.clone(), &cfg, &AtomicBool::new(false)),

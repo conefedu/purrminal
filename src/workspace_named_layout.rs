@@ -514,7 +514,7 @@ impl Workspace {
                 match result {
                     Ok(prepared) => {
                         let observed = (current.0, current.1, ws.config_generation);
-                        match prepared.notice(&observed, ws.config.ssh.verify_host_keys, ws.locale()) {
+                        match prepared.notice(&observed, &ws.config.ssh, ws.locale()) {
                             Ok(notice) => {
                                 let tone = if notice.warning { ToastTone::Warning } else { ToastTone::Accent };
                                 ws.toast_for(notice.title, Some(notice.detail), tone, 10_000, cx);
