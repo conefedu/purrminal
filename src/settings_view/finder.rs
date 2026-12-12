@@ -3,10 +3,11 @@
 use super::*;
 use crate::line_edit::Entry;
 
+const CHOOSE_FONT: &str = "Choose font";
 const PREVIEW_TABBY: &str = "Preview Tabby YAML";
 
 const GROUPS: &[(Section, &[(&str, &str)])] = &[
-    (Section::Appearance, &[("Font", "family typeface monospace 字体"), ("Font size", "字号 zoom"),
+    (Section::Appearance, &[(CHOOSE_FONT, "family typeface monospace"), ("Font size", "字号 zoom"),
         ("Window opacity", "alpha transparency 透明度"), ("Cursor motion", "blink caret glide 光标"),
         ("Reduce motion", "animation accessibility 动效 动画"), ("Smooth scrolling", "惯性滚动"),
         ("Tabs location", "tab bar position 标签栏 位置")]),
@@ -29,11 +30,11 @@ const TABBY_PREVIEW_HIT: Hit = Hit { section: Section::Profiles, label: Some(PRE
 
 impl Hit {
     fn landing(self) -> SettingsControl {
-        if self == TABBY_PREVIEW_HIT {
-            SettingsControl::ChoosePreview
-        } else {
-            SettingsControl::Section(Section::ALL.iter().position(|s| *s == self.section)
-                .expect("finder groups are Settings sections"))
+        match self {
+            Hit { section: Section::Appearance, label: Some(CHOOSE_FONT) } => SettingsControl::Font,
+            TABBY_PREVIEW_HIT => SettingsControl::ChoosePreview,
+            _ => SettingsControl::Section(Section::ALL.iter().position(|s| *s == self.section)
+                .expect("finder groups are Settings sections")),
         }
     }
 }
@@ -236,6 +237,25 @@ mod tests {
         }
         assert!(find("bell restore").is_empty());
         assert!(find("nonesuch").is_empty());
+    }
+    #[test]
+    fn font_family_hits_focus_the_launcher_but_size_and_section_hits_do_not() {
+        for q in ["Choose font", "选择字体", "FONT", "字体", "font family", "外观 monospace"] {
+            let mut f = Finder::new(Section::Terminal, None);
+            assert!(f.entry.insert(q));
+            f.changed();
+            for wanted in [None, Some(Section::Appearance)] {
+                assert_eq!(f.destination(wanted).map(|h| h.landing()), Some(SettingsControl::Font), "{q}");
+            }
+            f.entry.composition.mark("字", None);
+            assert_eq!(f.destination(None), None);
+            assert_eq!(f.destination(Some(Section::Appearance)), None);
+        }
+        for q in ["Appearance", "外观", "Font size", "字号", "zoom"] {
+            let hit = find(q)[0];
+            assert_eq!(hit.section, Section::Appearance, "{q}");
+            assert!(matches!(hit.landing(), SettingsControl::Section(_)), "{q}");
+        }
     }
     #[test]
     fn explicit_preview_match_focuses_choose_without_starting_it() {
