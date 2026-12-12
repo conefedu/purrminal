@@ -1248,7 +1248,7 @@ fn interface_language_is_optional_and_preserves_future_tags() {
 }
 
 #[test]
-fn guarded_save_preserves_same_version_opaque_root_and_appearance_fields() {
+fn guarded_save_preserves_same_version_opaque_root_and_settings_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let text = r#"
@@ -1265,7 +1265,9 @@ fallback_font = "Synthetic Fallback"
 [appearance.future_appearance]
 marker = "appearance"
 [terminal]
-future_terminal = "outside the supported scopes"
+future_terminal = { values = [3, 1] }
+[ssh]
+future_global = ["keep"]
 "#;
     std::fs::write(&path, text).unwrap();
     let (mut config, snapshot) = Config::load_with_snapshot(&path).unwrap();
@@ -1287,6 +1289,10 @@ future_terminal = "outside the supported scopes"
         }
         assert!(!appearance.contains_key("language"));
         assert!(!appearance.contains_key("fallback_font"));
+        for (section, key) in [("terminal", "future_terminal"), ("ssh", "future_global")] {
+            let table = actual.get_mut(section).unwrap().as_table_mut().unwrap();
+            assert_eq!(table.remove(key).as_ref(), source[section].get(key), "{section}.{key}");
+        }
         let mut expected: Config = Config::from_toml_str(text).unwrap();
         expected.appearance.font_size = font_size;
         expected.appearance.language = None;
@@ -1303,6 +1309,34 @@ future_terminal = "outside the supported scopes"
     std::fs::write(&path, &external).unwrap();
     assert!(matches!(config.save_if_unchanged(&path, Some(&second)), Err(ConfigError::Changed)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+}
+
+#[test]
+fn guarded_save_keeps_terminal_and_ssh_edits_authoritative() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = r#"
+version = 1
+[terminal]
+pane_resize_step = 2.0
+"future.dotted" = false
+[ssh]
+known_hosts_file = "old-hosts"
+agent_socket = "old-socket"
+[ssh.future]
+mode = "test"
+"#;
+    std::fs::write(&path, text).unwrap();
+    let (mut config, snapshot) = Config::load_with_snapshot(&path).unwrap();
+    config.terminal.pane_resize_step = config.terminal.effective_pane_resize_step();
+    config.ssh.known_hosts_file = None;
+    config.ssh.agent_socket = None;
+    config.ssh.warn_on_close = true;
+    let saved = config.save_if_unchanged(&path, snapshot.as_deref()).unwrap();
+    assert_eq!(Config::load(&path).unwrap(), config);
+    let table: toml::Table = saved.parse().unwrap();
+    assert_eq!(table["terminal"]["future.dotted"].as_bool(), Some(false));
+    assert_eq!(table["ssh"]["future"]["mode"].as_str(), Some("test"));
 }
 
 #[test]

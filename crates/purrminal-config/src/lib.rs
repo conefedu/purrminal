@@ -170,8 +170,9 @@ impl Config {
     }
 
     /// Compare the current file with the loaded or last saved snapshot before
-    /// replacing it. Retain unrecognized root and appearance values from a
-    /// current-schema snapshot. Return the exact new snapshot on success.
+    /// replacing it. For current-schema snapshots, retain unknown keys directly
+    /// at the root or in appearance, terminal and ssh, not inside known arrays.
+    /// Return the exact new snapshot on success.
     pub fn save_if_unchanged(
         &self,
         path: &Path,
@@ -252,23 +253,29 @@ impl Config {
                 _ => toml::Table::new(),
             }
         }
-        let mut appearance = take_table(&mut original, "appearance");
-        let known_appearance = take_table(&mut known, "appearance");
+        let sections = ["appearance", "terminal", "ssh"].map(|name| {
+            let mut fields = take_table(&mut original, name);
+            let known_fields = take_table(&mut known, name);
+            fields.retain(|key, _| !known_fields.contains_key(key));
+            (name, fields)
+        });
         original.retain(|key, _| !known.contains_key(key));
-        appearance.retain(|key, _| !known_appearance.contains_key(key));
 
-        if original.is_empty() && appearance.is_empty() {
+        if original.is_empty() && sections.iter().all(|(_, fields)| fields.is_empty()) {
             return Ok(self.to_toml_string()?);
         }
 
         // Treat unknown values as opaque; do not merge known tables or arrays.
         let mut saved = toml::Table::try_from(self)?;
-        if !appearance.is_empty() {
-            let mut saved_appearance = take_table(&mut saved, "appearance");
-            for (key, value) in appearance {
-                saved_appearance.entry(key).or_insert(value);
+        for (name, fields) in sections {
+            if fields.is_empty() {
+                continue;
             }
-            saved.insert("appearance".into(), toml::Value::Table(saved_appearance));
+            let mut target = take_table(&mut saved, name);
+            for (key, value) in fields {
+                target.entry(key).or_insert(value);
+            }
+            saved.insert(name.into(), toml::Value::Table(target));
         }
         for (key, value) in original {
             saved.entry(key).or_insert(value);
