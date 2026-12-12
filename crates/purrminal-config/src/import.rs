@@ -135,6 +135,8 @@ profiles:
 /// values, profile names or diagnostic strings are retained here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SerialImportReview {
+    pub baudrate_fell_back: bool,
+    pub stream_mode_skipped: bool,
     pub send_newlines_fell_back: bool,
     pub receive_newlines_fell_back: bool,
     pub unsupported_framing: bool,
@@ -1077,6 +1079,7 @@ impl Importer {
         let baud = src.get("baudrate");
         let baudrate = baud.and_then(option_uint).filter(|n| *n > 0);
         if baudrate.is_none() {
+            review.baudrate_fell_back = true;
             let prompt = baud.is_none_or(|v| {
                 v.is_null() || v.as_bool() == Some(false) || v.as_f64() == Some(0.0) || v.as_str() == Some("")
             });
@@ -1094,6 +1097,7 @@ impl Importer {
 
         for key in ["inputMode", "outputMode"] {
             if src.get(key).is_some_and(|v| !v.is_null()) {
+                review.stream_mode_skipped = true;
                 src.warn(self, key, "is not supported; this stream mode was not imported");
             }
         }

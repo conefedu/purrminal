@@ -513,6 +513,9 @@ impl Locale {
             "Conversion keeps the selected default and adds a local shell. The added shell is not counted as a source profile." => "转换时会保留选中的默认配置，并添加一个本地 shell。新增的 shell 不计入源配置数量。",
             "Needs review" => "需要核对",
             "The import command lists warnings. Use - as the output to preview without saving." => "导入命令会列出警告详情。输出位置填 - 可只预览、不写盘。",
+            "Check the baud rate before connecting. The default is 115200 with no prompt." =>
+                "连接时不会询问波特率，请提前核对默认值 115200。",
+            "Serial input and output modes are not imported." => "不导入串口输入和输出模式。",
             "Keyboard → device: newline rule skipped; line endings kept." => "键盘 → 设备：未转换换行规则，将保留原换行。",
             "Device → terminal: newline rule skipped; line endings kept." => "设备 → 终端：未转换换行规则，将保留原换行。",
             "This version cannot open the saved serial framing." => "当前版本不支持此串口帧格式，无法打开连接。",

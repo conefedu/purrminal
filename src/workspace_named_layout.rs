@@ -500,8 +500,7 @@ impl Workspace {
         self.named_layout_busy = true;
         let check = cx.background_executor().spawn(async move {
             verify_record(&path, &record)?;
-            let prepared = mixed::prepare_disk(&path, &record, revision)?;
-            Ok::<_, StageError>((record, prepared))
+            mixed::prepare_disk(&path, record, revision).map_err(StageError::from)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = check.await;
@@ -513,9 +512,9 @@ impl Workspace {
                 if !window.is_window_active() || ws.config_generation != generation || current != source { return; }
                 if let Err(reason) = catalog_status { ws.named_warning(reason, cx); return; }
                 match result {
-                    Ok((r, prepared)) => {
+                    Ok(prepared) => {
                         let observed = (current.0, current.1, ws.config_generation);
-                        match prepared.notice(&observed, ws.config.ssh.verify_host_keys, &r, ws.locale()) {
+                        match prepared.notice(&observed, ws.config.ssh.verify_host_keys, ws.locale()) {
                             Ok(notice) => {
                                 let tone = if notice.warning { ToastTone::Warning } else { ToastTone::Accent };
                                 ws.toast_for(notice.title, Some(notice.detail), tone, 10_000, cx);

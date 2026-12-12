@@ -26,6 +26,8 @@ impl PreviewRow {
     pub fn serial_review_labels(&self) -> impl Iterator<Item = &'static str> {
         let review = self.serial_review.unwrap_or_default();
         [
+            review.baudrate_fell_back.then_some("Check the baud rate before connecting. The default is 115200 with no prompt."),
+            review.stream_mode_skipped.then_some("Serial input and output modes are not imported."),
             review.send_newlines_fell_back.then_some("Keyboard → device: newline rule skipped; line endings kept."),
             review.receive_newlines_fell_back.then_some("Device → terminal: newline rule skipped; line endings kept."),
             review.unsupported_framing.then_some("This version cannot open the saved serial framing."),
@@ -461,7 +463,7 @@ profiles:
             vec!["设备 → 终端：未转换换行规则，将保留原换行。"],
             vec!["键盘 → 设备：未转换换行规则，将保留原换行。", "当前版本不支持此串口帧格式，无法打开连接。"],
             vec![],
-            vec!["连接前请核对串口设置。"],
+            vec!["连接时不会询问波特率，请提前核对默认值 115200。"],
         ].into_iter().enumerate() {
             let row = &p.rows[idx];
             let safe: Vec<_> = row.serial_review_labels().collect();
@@ -469,6 +471,43 @@ profiles:
             assert_eq!(safe.iter().map(|key| Locale::SimplifiedChinese.text(key)).collect::<Vec<_>>(), expected);
             assert!(!row.needs_review);
         }
+        assert_eq!(fs::read(path).unwrap(), source.as_bytes());
+    }
+
+    #[test]
+    fn serial_preview_distinguishes_baud_fallback_from_explicit_115200_and_groups_skipped_modes() {
+        use crate::i18n::Locale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serial.yaml");
+        let source = r#"version: 8
+profileDefaults:
+  serial:
+    options: {port: PRIVATE_DEVICE, inputMode: readline-hex}
+groups:
+  - id: lab
+    defaults:
+      serial:
+        options: {baudrate: 115200, inputMode: null}
+profiles:
+  - {type: serial, name: Both, options: {outputMode: PRIVATE_MODE, inputNewlines: PRIVATE_RULE}}
+  - {type: serial, name: Explicit, group: lab}
+  - {type: serial, name: Invalid, group: lab, options: {baudrate: PRIVATE_VALUE}}
+  - {type: serial, name: Output, group: lab, options: {outputMode: hex}}
+  - {type: serial, name: Other, group: lab, options: {xany: true}}
+"#;
+        fs::write(&path, source).unwrap();
+        let p = read_preview(&path).unwrap();
+        assert_eq!((p.rows.len(), p.warnings, p.errors), (5, 7, 0));
+        let labels = |i: usize| p.rows[i].serial_review_labels().collect::<Vec<_>>();
+        let baud = "Check the baud rate before connecting. The default is 115200 with no prompt.";
+        let modes = "Serial input and output modes are not imported.";
+        assert_eq!(purrminal_config::SerialOptions::default().baudrate, 115_200);
+        assert_eq!(labels(0), [baud, modes, "Keyboard → device: newline rule skipped; line endings kept."]);
+        assert!(labels(1).is_empty());
+        assert_eq!(labels(2), [baud]);
+        assert_eq!(labels(3), [modes]);
+        assert_eq!(labels(4), ["Review the serial settings before connecting."]);
+        assert_eq!(Locale::SimplifiedChinese.text(modes), "不导入串口输入和输出模式。");
         assert_eq!(fs::read(path).unwrap(), source.as_bytes());
     }
 

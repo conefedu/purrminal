@@ -113,14 +113,24 @@ pub(super) fn capture_ssh(config: &Config, captured: &Profile) -> Result<Node, &
     Ok(Node::SshRef { profile_ref: key, fingerprint: witness })
 }
 
-// A read-only review uses the same ownership rule as a future preparation:
-// one private result per leaf occurrence. The live UI receives only a receipt
-// to *discard*, never a session, profile, connection or authorization to open.
-pub(super) struct Prepared<R, L>(slots::Batch<R, L, ()>);
+struct Prepared<R, L>(slots::Batch<R, L, ()>);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PaneCounts {
+    local: usize,
+    ssh: usize,
+}
 
 impl<R: PartialEq, L> Prepared<R, L> {
-    pub(super) fn confirm(self, current: &R) -> Result<(), &'static str> {
-        self.0.finish(current).map(drop).map_err(|_| CHANGED)
+    fn confirm(self, current: &R) -> Result<PaneCounts, &'static str> {
+        let mut counts = PaneCounts::default();
+        for pane in self.0.finish(current).map_err(|_| CHANGED)? {
+            match pane {
+                slots::Leaf::Local(_) => counts.local += 1,
+                slots::Leaf::Ssh(()) => counts.ssh += 1,
+            }
+        }
+        Ok(counts)
     }
 }
 
@@ -181,7 +191,7 @@ fn prepare_references<R: PartialEq, L>(config: &Config, declared: bool, record: 
 }
 
 pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result<(), &'static str> {
-    prepare_references(config, declared, record, (), |_, _| Ok(()))?.confirm(&())
+    prepare_references(config, declared, record, (), |_, _| Ok(()))?.confirm(&()).map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
@@ -189,6 +199,7 @@ const POLICY_CHANGED: &str = "The workspace and saved SSH host-key settings diff
 
 #[cfg(target_os = "linux")]
 pub(super) struct DiskReview<R> {
+    record: Record,
     references: Prepared<R, crate::session::StrictCwd>,
     verify_host_keys: bool,
 }
@@ -203,9 +214,9 @@ pub(super) struct ReviewNotice {
 #[cfg(target_os = "linux")]
 impl<R: PartialEq> DiskReview<R> {
     // This is a snapshot of a setting, not evidence that a server is trusted.
-    pub(super) fn notice(self, revision: &R, workspace_verify_host_keys: bool, record: &Record,
+    pub(super) fn notice(self, revision: &R, workspace_verify_host_keys: bool,
         locale: crate::i18n::Locale) -> Result<ReviewNotice, &'static str> {
-        self.references.confirm(revision)?;
+        let PaneCounts { local, ssh } = self.references.confirm(revision)?;
         if self.verify_host_keys != workspace_verify_host_keys { return Err(POLICY_CHANGED); }
         let warning = !self.verify_host_keys;
         let (title, other) = if warning {
@@ -213,11 +224,18 @@ impl<R: PartialEq> DiskReview<R> {
         } else {
             (REVIEWED, "Host-key verification required at connection")
         };
+        let label = locale.text("Local");
+        let total = local + ssh;
+        let summary = if total > 2 {
+            format!("{total} {} · {label} {local} · SSH {ssh}\n", locale.text("panes"))
+        } else {
+            String::new()
+        };
         Ok(ReviewNotice {
             warning,
             title: locale.text(title),
-            detail: format!("{}\n{}\n{}", locale.text(other), locale.text("Reachability and host trust were not tested"),
-                outline(record, locale.text("Local"))),
+            detail: format!("{}\n{}\n{summary}{}", locale.text(other), locale.text("Reachability and host trust were not tested"),
+                outline(&self.record, label)),
         })
     }
 }
@@ -226,22 +244,22 @@ impl<R: PartialEq> DiskReview<R> {
 /// revision. This metadata snapshot is not proof of a future program/peer's
 /// liveness. A launch would still require fresh disk, trust and readiness checks.
 #[cfg(target_os = "linux")]
-pub(super) fn prepare_disk<R: PartialEq>(path: &std::path::Path, record: &Record, revision: R)
+pub(super) fn prepare_disk<R: PartialEq>(path: &std::path::Path, record: Record, revision: R)
     -> Result<DiskReview<R>, &'static str> {
     use crate::session::StrictCwd;
     use std::path::Path;
     let (config, declared) = super::read_disk_config(path, false)?;
-    let references = prepare_references(&config, declared, record, revision, |program, cwd| {
+    let references = prepare_references(&config, declared, &record, revision, |program, cwd| {
         let dir = StrictCwd::open(Path::new(cwd)).map_err(|_| super::CWD_MISSING)?;
         if !dir.executable_file(Path::new(program)) { return Err(PROGRAM_UNAVAILABLE); }
         Ok(dir)
     })?;
-    Ok(DiskReview { references, verify_host_keys: config.ssh.verify_host_keys })
+    Ok(DiskReview { record, references, verify_host_keys: config.ssh.verify_host_keys })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 fn preflight_disk(path: &std::path::Path, record: &Record) -> Result<(), &'static str> {
-    prepare_disk(path, record, ())?.references.confirm(&())
+    prepare_disk(path, record.clone(), ())?.references.confirm(&()).map(|_| ())
 }
 
 /// A read-only snapshot of the pane tree. Labels contain only pane kind,
@@ -462,11 +480,13 @@ mod tests {
             for live in [default, imported] {
                 for (locale, reviewed, required, disabled, untested, panes) in [
                     (English, REVIEWED, "Host-key verification required at connection",
-                        "Host-key verification disabled in saved settings", "Reachability and host trust were not tested", "(Local ↕60% (★SSH ↔50% SSH))"),
+                        "Host-key verification disabled in saved settings", "Reachability and host trust were not tested",
+                        "3 panes · Local 1 · SSH 2\n(Local ↕60% (★SSH ↔50% SSH))"),
                     (SimplifiedChinese, "混合模板已核对，未打开任何窗格。", "连接时必须验证主机密钥",
-                        "已保存的设置关闭了主机密钥验证", "未验证连通性或主机信任", "(本地 ↕60% (★SSH ↔50% SSH))"),
+                        "已保存的设置关闭了主机密钥验证", "未验证连通性或主机信任",
+                        "3 个分屏 · 本地 1 · SSH 2\n(本地 ↕60% (★SSH ↔50% SSH))"),
                 ] {
-                    let result = prepare_disk(&path, &rec, 4).unwrap().notice(&4, live, &rec, locale);
+                    let result = prepare_disk(&path, rec.clone(), 4).unwrap().notice(&4, live, locale);
                     if live != disk {
                         assert!(matches!(result, Err(POLICY_CHANGED)));
                         let expected = if locale == English { POLICY_CHANGED } else { "当前工作区与已保存的 SSH 主机密钥验证设置不一致。未打开任何窗格。" };
@@ -481,7 +501,7 @@ mod tests {
                 }
             }
             // An obsolete revision is rejected before any policy summary, even if settings also differ.
-            assert!(matches!(prepare_disk(&path, &rec, 4).unwrap().notice(&5, !disk, &rec, English), Err(CHANGED)));
+            assert!(matches!(prepare_disk(&path, rec.clone(), 4).unwrap().notice(&5, !disk, English), Err(CHANGED)));
             assert_eq!(fs::read(&path).unwrap(), config_bytes);
             assert_eq!(fs::read(&sidecar).unwrap(), record_bytes);
             assert_eq!(fs::read(&sentinel).unwrap().as_slice(), b"marker");
@@ -543,7 +563,9 @@ mod tests {
         assert_eq!(preflight_disk(&path, &rec), Err(super::super::CWD_MISSING));
         std::fs::remove_file(&last_dir).unwrap();
         std::fs::create_dir(&last_dir).unwrap();
-        assert_eq!(preflight_disk(&path, &rec), Ok(()));
+        let notice = prepare_disk(&path, rec, ()).unwrap()
+            .notice(&(), true, crate::i18n::Locale::English).unwrap();
+        assert!(notice.detail.ends_with("\n3 panes · Local 2 · SSH 1\n(Local ↕60% (★SSH ↔50% Local))"));
     }
 
     #[cfg(target_os = "linux")]
@@ -559,7 +581,9 @@ mod tests {
         assert_eq!(saved::load(&path).unwrap(), [rec.clone()]);
         assert!(verify_record(&path, &rec).is_ok());
         assert_eq!(verify_disk(&path, &rec), Ok(()));
-        assert_eq!(outline(&rec, "Local"), "(Local ↕60% ★SSH)");
+        let notice = prepare_disk(&path, rec.clone(), ()).unwrap()
+            .notice(&(), true, crate::i18n::Locale::English).unwrap();
+        assert_eq!(notice.detail, "Host-key verification required at connection\nReachability and host trust were not tested\n(Local ↕60% ★SSH)");
         // Refuse at the actual PTY staging entry, even for a valid local first pane.
         assert!(matches!(stage_local(path.clone(), rec.clone(), &cfg, &AtomicBool::new(false)),
             Err(StageError::Other(REVIEW))));
