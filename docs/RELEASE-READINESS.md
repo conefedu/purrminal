@@ -132,6 +132,13 @@ Linux 上的 PowerShell 合成进程及本机 ELF 测试不能算作 Windows EXE
 
 [第十五轮 Ubuntu 原生验收](https://github.com/conefedu/purrminal/actions/runs/48301482042)在 [3ae7fe3](https://github.com/conefedu/purrminal/commit/3ae7fe3d51f0562bfe757b20d136cc2f4f4ffca8) 完成了默认功能的完整工作区回归：**765 项通过、0 项失败、18 项忽略**。两套 OpenSSH 回环另行核验 10/10 与 14/14，覆盖范围与完整回归重叠，不相加。补丁版预览程序通过 X11 分屏缩放和输入路由；独立 Xvfb 窗口中的七项检查确认，复制标签页使用原 shell 的实时目录但不带入其专属环境标记，快捷键和命令面板新开的窗口各有独立默认 shell，关闭它们不会终止原会话或改写显式启动前的布局存档。未上传安装包，不代表 Wayland、IME 或正式发布验收。同一提交在[受限 Debian](linux-native-check.md#integrated-r15-candidate) 的完整回归仍有 12 项失败。
 
+### Linux x86-64 普通优化版：构建记录与静态预检
+
+1. 按[构建端示例](linux-elf-recipient.md#producer-capture-an-ordinary-optimized-build)核对已审查的完整提交。`tools/check-linux-release-build.py` 的 `--source-only` 只检查源码；以默认功能完成 `release` 构建和安装后，再用 `--evidence` 核对构建记录和安装副本。
+2. 在拟支持的最低版本 Debian 或 Ubuntu 镜像上，按[接收端示例](linux-elf-recipient.md)运行 `tools/check-linux-elf-recipient.py`，选择 `--profile normal-release`。从独立可信的构建记录取得 `commit` 和 `install_sha256`，分别传给 `--commit` 和 `--sha256`。这里要的是 **ELF 文件本身的摘要**，不是下方预览包的 `SHA256SUMS` 文件摘要。
+
+接收端核对文件摘要、所需系统库和版本节点，不能从 ELF 验证源码提交或编译参数。静态预检不验证签名；仍须对同一产物另验安装、启动、窗口与输入、升级、回滚和移除。
+
 ### Linux X11 预览的来源与完整性检查（不是正式发布验收）
 
 在原生 Linux 上，把已审查的完整提交 SHA 传给 `PURRMINAL_EXPECTED_COMMIT`，用
