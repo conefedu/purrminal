@@ -12,6 +12,32 @@ enum GroupFilter {
     Group(String),
 }
 
+fn group_label(config: &Config, declared: &HashMap<&str, usize>, id: &str) -> String {
+    let Some(&leaf) = declared.get(id) else { return id.to_owned() };
+    let mut current = &config.groups[leaf];
+    if current.parent_group_id.is_none() { return current.name.clone(); }
+    const MAX_GROUP_LEVELS: usize = 31;
+    const MAX_PATH_BYTES: usize = 1024;
+    const SEPARATOR: &str = " / ";
+    let mut length = current.name.len();
+    let mut parts = Vec::new();
+    if !current.name.is_empty() { parts.push(current.name.as_str()); }
+    let mut visited = vec![leaf];
+    while let Some(parent) = current.parent_group_id.as_deref().filter(|s| !s.is_empty()) {
+        let Some(&slot) = declared.get(parent) else { break };
+        if visited.len() >= MAX_GROUP_LEVELS || visited.contains(&slot) { break; }
+        visited.push(slot);
+        current = &config.groups[slot];
+        if current.name.is_empty() { continue; }
+        length += current.name.len();
+        if !parts.is_empty() { length += SEPARATOR.len(); }
+        if length > MAX_PATH_BYTES { break; }
+        parts.push(&current.name);
+    }
+    parts.reverse();
+    parts.join(SEPARATOR)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RowMove {
     Previous, Next, PageUp, PageDown, First, Last,
@@ -39,7 +65,7 @@ pub(crate) struct ProfilePicker {
     filter: usize,
     query: String,
     search_keys: Vec<[String; 4]>,
-    group_slots: Vec<Option<usize>>,
+    group_filters: Vec<Option<usize>>,
     pub composition: Composition,
     pub default_id: String,
     duplicate_ids: HashSet<String>,
@@ -63,44 +89,44 @@ impl ProfilePicker {
             declared.entry(group.id.as_str()).or_insert(index);
         }
         let mut filters = vec![(GroupFilter::All, "All groups".into())];
-        let mut included = HashSet::new();
+        let mut included = HashMap::new();
         let mut has_ungrouped = false;
         let mut search_keys = Vec::with_capacity(profiles.len());
-        let mut group_slots = Vec::with_capacity(profiles.len());
+        let mut group_filters = Vec::with_capacity(profiles.len());
         for profile in &profiles {
             let group = profile.group.as_deref();
             // Search keeps the historical empty-ID lookup for ungrouped rows.
             let key = group.unwrap_or("");
-            let slot = declared.get(key).copied();
-            let name = slot.map_or(key, |i| config.groups[i].name.as_str());
-            if let Some(id) = group {
-                if included.insert(id) {
-                    filters.push((GroupFilter::Group(id.into()), name.into()));
-                }
+            let slot = group.map(|id| *included.entry(id).or_insert_with(|| {
+                let label = group_label(config, &declared, id);
+                filters.push((GroupFilter::Group(id.into()), label));
+                filters.len() - 1
+            }));
+            let name = if let Some(i) = slot {
+                filters[i].1.as_str()
             } else {
                 has_ungrouped = true;
-            }
+                declared.get("").map_or("", |&i| config.groups[i].name.as_str())
+            };
             search_keys.push([profile.name.to_lowercase(), profile.id.to_lowercase(), key.to_lowercase(), name.to_lowercase()]);
-            group_slots.push(slot.filter(|_| group.is_some()));
+            group_filters.push(slot);
         }
         if !included.is_empty() && has_ungrouped {
             filters.push((GroupFilter::Ungrouped, "Ungrouped".into()));
         }
         Self { profiles, selected, visible, filters, filter: 0, query: String::new(), search_keys,
-            group_slots, composition: Composition::default(), default_id: default.id, duplicate_ids }
+            group_filters, composition: Composition::default(), default_id: default.id, duplicate_ids }
     }
 
     pub fn row_detail(&self, row: usize, config: &Config, stale_config: bool) -> String {
         let profile = &self.profiles[row];
         let Some(id) = profile.group.as_deref() else { return profile.id.clone(); };
-        let group = if stale_config {
-            // Keep live labels in stale, non-actionable lists. Indices belong
-            // only to the config generation the Picker was opened with.
-            config.groups.iter().find(|g| g.id == id)
+        let name = if stale_config {
+            // Old indices must not be used with a different config generation.
+            config.groups.iter().find(|g| g.id == id).map_or(id, |g| g.name.as_str())
         } else {
-            self.group_slots[row].map(|slot| &config.groups[slot])
+            self.group_filters[row].map_or(id, |slot| self.filters[slot].1.as_str())
         };
-        let name = group.map_or(id, |g| g.name.as_str());
         format!("{}  ·  {name}", profile.id)
     }
 
@@ -497,6 +523,66 @@ mod tests {
             assert_eq!(picker.filter_label(), label);
             assert_eq!(picker.visible, [row]);
         }
+    }
+
+    #[test]
+    fn nested_group_paths_disambiguate_matching_leaves_without_widening_group_filters() {
+        use purrminal_config::ProfileGroup;
+        let mut config = Config::default();
+        config.groups = [("n", "North", None), ("s", "South", None),
+            ("a", "夜班", Some("n")), ("b", "夜班", Some("s")), ("n", "Ignored", None)]
+            .into_iter().map(|(id, name, parent)| ProfileGroup {
+                id: id.into(), name: name.into(), parent_group_id: parent.map(str::to_owned),
+                ..Default::default()
+            }).collect();
+        config.profiles = [("left", "a"), ("right", "b"), ("root", "s"), ("dup", "a"), ("dup", "b")]
+            .into_iter().map(|(id, group)| {
+                let mut p = Profile::new(id, "Shell", ProfileKind::Local(LocalOptions::default()));
+                p.group = Some(group.into());
+                p
+            }).collect();
+        config.default_profile = Some("left".into());
+        let mut picker = ProfilePicker::new(&config);
+        assert_eq!(picker.row_detail(0, &config, false), "left  ·  North / 夜班");
+        assert_eq!(picker.row_detail(1, &config, false), "right  ·  South / 夜班");
+        assert!(picker.append_query("type:local sOuTh"));
+        assert_eq!(picker.visible, [1, 2, 4]);
+        assert!(picker.profile(4).is_none());
+        picker.change_filter(Some(true));
+        assert_eq!(picker.filter_id(), Some("a"));
+        assert_eq!(picker.filter_label(), "North / 夜班");
+        assert_eq!(picker.count(), 0);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.visible, [1, 4]);
+        assert!(picker.append_query(" / 夜班"));
+        assert_eq!(picker.profile(picker.selected_row().unwrap()).unwrap().id, "right");
+        assert_eq!(config.default_profile().id, "left");
+    }
+
+    #[test]
+    fn nested_group_paths_stop_at_cycles_and_bound_ancestor_expansion() {
+        use purrminal_config::ProfileGroup;
+        let mut config = Config::default();
+        config.profiles[0].group = Some("a".into());
+        let group = |id: &str, name: &str, parent: &str| ProfileGroup {
+            id: id.into(), name: name.into(), parent_group_id: Some(parent.into()),
+            ..Default::default()
+        };
+        config.groups = vec![group("a", "Leaf", "b"), group("b", "Parent", "a")];
+        let mut picker = ProfilePicker::new(&config);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.filter_label(), "Parent / Leaf");
+        config.groups[0].name.clear();
+        let mut picker = ProfilePicker::new(&config);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.filter_label(), "Parent");
+        config.groups[0].name = "Leaf".into();
+        config.groups[1].name = "中".repeat(1024);
+        let mut picker = ProfilePicker::new(&config);
+        picker.change_filter(Some(true));
+        assert_eq!(picker.filter_label(), "Leaf");
+        config.groups.clear();
+        assert_eq!(picker.row_detail(0, &config, true), "local:default  ·  a");
     }
 
     fn search_fixture() -> Config {
