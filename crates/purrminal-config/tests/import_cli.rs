@@ -69,6 +69,35 @@ fn relative_import_creates_once_and_only_force_replaces_existing_file() {
 }
 
 #[test]
+fn tabby_cursor_import_accepts_the_xterm_bar_spelling() {
+    use purrminal_config::{Config, CursorShape};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (cursor, expected) in [
+        ("bar", CursorShape::Beam),
+        ("beam", CursorShape::Beam),
+        ("block", CursorShape::Block),
+        ("underline", CursorShape::Underline),
+    ] {
+        let yaml = format!("terminal: {{cursor: {cursor}, cursorBlink: false}}\n");
+        fs::write(&source, &yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        let config = Config::from_toml_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(config.appearance.cursor, expected, "{cursor}");
+        assert!(!config.appearance.cursor_blink);
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn legacy_root_language_is_preserved_as_an_explicit_string() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.yaml");

@@ -631,7 +631,7 @@ impl Importer {
             }
         }
         match s(t, "cursor").as_deref() {
-            Some("beam") => cfg.appearance.cursor = CursorShape::Beam,
+            Some("beam" | "bar") => cfg.appearance.cursor = CursorShape::Beam,
             Some("underline") => cfg.appearance.cursor = CursorShape::Underline,
             _ => {}
         }
