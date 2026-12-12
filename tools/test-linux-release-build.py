@@ -23,7 +23,7 @@ class Producer(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         base = Path(cls.tmp.name).resolve()
-        cls.src = base / 'fixture'
+        cls.src = base / 'project+release (copy)@2 #测试 %20'
         gp = cls.src / 'patches/gpui-0.2.2'
         (gp / 'src').mkdir(parents=True)
         (cls.src / 'src').mkdir()
@@ -78,6 +78,21 @@ class Producer(unittest.TestCase):
         result = self.run_gate(self.good)
         self.assertEqual(result['install_sha256'], check.digest(self.good / 'prefix/bin/purrminal'))
         self.assertEqual(result['app_and_gpui_cargo_profile']['opt_level'], '3')
+
+    def test_install_identity_bound_to_checkout(self):
+        tracker = self.good / 'prefix/.crates2.json'
+        metadata = self.good / 'metadata.json'
+        install, graph = tracker.read_bytes(), metadata.read_bytes()
+        try:
+            tracker.write_bytes(install.replace(b'project+release', b'project%20release'))
+            with self.assertRaisesRegex(ValueError, 'unexpected install prefix'):
+                self.run_gate(self.good)
+            metadata.write_bytes(graph.replace(b'project+release%', b'project%20release%'))
+            with self.assertRaisesRegex(ValueError, 'unexpected application source URL'):
+                self.run_gate(self.good)
+        finally:
+            metadata.write_bytes(graph)
+            tracker.write_bytes(install)
 
     def test_version_captures_through_real_cli(self):
         # Keep verbose banners private: packaging details/OS strings can name a producer.

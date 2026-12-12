@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+from urllib.parse import unquote_to_bytes
 
 TRIPLE = 'x86_64-unknown-linux-gnu'
 GPUI = '0.2.2'
@@ -125,7 +126,13 @@ def receipt(root, bundle, tree, revision):
     exe = target / TRIPLE / 'release' / 'purrminal'
     installed = bundle / 'prefix' / 'bin' / 'purrminal'
     tracker = json.loads(regular(bundle / 'prefix' / '.crates2.json', 1 << 20).read_bytes())['installs']
-    identity = 'purrminal ' + app['version'] + ' (path+' + root.as_uri() + ')'
+    # Cargo's source URL leaves characters such as '+' and '@' literal, unlike Path.as_uri().
+    source_id, separator, _ = app['id'].partition('#')
+    prefix = 'path+file://'
+    need(separator and source_id.startswith(prefix) and '?' not in source_id
+         and unquote_to_bytes(source_id[len(prefix):]) == os.fsencode(root),
+         'unexpected application source URL')
+    identity = f"purrminal {app['version']} ({source_id})"
     need(set(tracker) == {identity}, 'unexpected install prefix')
     info = tracker[identity]
     need(info['profile'] == 'release' and info['target'] == TRIPLE
