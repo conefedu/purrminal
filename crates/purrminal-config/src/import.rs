@@ -1025,19 +1025,24 @@ impl Importer {
         if endpoint.get("password").is_some_and(|v| !v.is_null()) {
             self.warn(format!("SSH profile at source row {row}: inline password dropped (secrets are never imported)"));
         }
+        let port = endpoint.tcp_port(self, d.port);
+        let mut timing = |field: &'static str| {
+            let value = p.get("options")?.get(field).filter(|v| !v.is_null())?;
+            let parsed = option_uint(value);
+            if parsed.is_none() {
+                endpoint.warn(self, field, "must be an integer in 0..=4294967295; using the native default");
+            }
+            parsed
+        };
         let mut options = SshOptions {
             host: endpoint.get("host").and_then(string_value).unwrap_or_default(),
-            port: endpoint.tcp_port(self, d.port),
+            port,
             user: endpoint.ssh_username(d.user)?,
             auth,
             private_keys,
-            keepalive_interval: u(p, "options.keepaliveInterval")
-                .map(|x| x as u32)
-                .unwrap_or(d.keepalive_interval),
-            keepalive_count_max: u(p, "options.keepaliveCountMax")
-                .map(|x| x as u32)
-                .unwrap_or(d.keepalive_count_max),
-            ready_timeout: u(p, "options.readyTimeout").map(|x| x as u32),
+            keepalive_interval: timing("keepaliveInterval").unwrap_or(d.keepalive_interval),
+            keepalive_count_max: timing("keepaliveCountMax").unwrap_or(d.keepalive_count_max),
+            ready_timeout: timing("readyTimeout"),
             agent_forward: b(p, "options.agentForward").unwrap_or(false),
             x11: b(p, "options.x11").unwrap_or(false),
             term: ssh_terminal_type(endpoint.get("term"), d.term),
