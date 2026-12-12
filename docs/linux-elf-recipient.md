@@ -130,13 +130,21 @@ build inputs/logs may contain local paths. The checker binds the clean Git
 tree and lockfile, resolved ordinary vendored GPUI, application default
 features, fresh Cargo artifacts for the app and GPUI, the reported optimization
 settings, the release install tracker, and the installed/build-output bytes.
-Those two files can be hard links; this is not independent signing.
+It also requires both verbose toolchain reports captured above: one release,
+native host, and a full build commit consistent with each standard Cargo/rustc
+banner. The complete rustc report must match the Cargo install tracker. The JSON
+includes only each release, tool build revision, and hash of its raw report;
+it does not print the reports’ machine-specific text. Older incomplete records or
+custom toolchains without this identity are not comparable evidence for this gate.
+Those two ELF files can be hard links; this is not independent signing.
 
 **Trust boundary:** Cargo JSON reports the profile, not all actual compiler or
 linker arguments. A caller-supplied `RUSTFLAGS` can change code generation
 without changing that JSON; the clean build environment and trusted toolchain
 are mandatory. This is a producer consistency check, not a tamper-proof build
 attestation, proof of dependency source authenticity, or bit reproducibility.
+In particular, a matching banner is not the compiler binary’s hash, and the
+standalone Cargo report does not establish which Cargo process ran the build.
 It does not by itself test launch, package licenses, GUI, upgrades or
 distribution. Use `install_sha256` from the independently obtained build
 record as the recipient's expected SHA, then run the static recipient check

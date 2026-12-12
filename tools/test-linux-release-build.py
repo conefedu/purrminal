@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the producer gate with small Cargo builds, not Purrminal or a release."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -47,6 +48,13 @@ class Producer(unittest.TestCase):
         def cargo(*args, env):
             return subprocess.check_output(['cargo', *args], cwd=cls.src, env=env, stderr=subprocess.PIPE)
         cargo('generate-lockfile', '--offline', env=cls.env)
+        # Pin the inert source for the real receipt CLI (no repository remote).
+        git = ['/usr/bin/git', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+               '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid']
+        genv = {**cls.env, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
+        for args in (['init', '-q'], ['add', '--', '.'], ['commit', '-qm', 'Owned test fixture']):
+            subprocess.run(git + args, cwd=cls.src, env=genv, check=True)
+        cls.revision = subprocess.check_output(git + ['rev-parse', 'HEAD'], cwd=cls.src, env=genv, text=True).strip()
         cls.good = base / 'good'
         cls.bad = base / 'nominal-release'
         cls.flags = base / 'ambient-flags'
@@ -54,6 +62,8 @@ class Producer(unittest.TestCase):
                              (cls.flags, {'RUSTFLAGS': '-Copt-level=0'})):
             b.mkdir()
             env = {**cls.env, 'CARGO_TARGET_DIR': str(b / 'target'), **overrides}
+            (b / 'cargo-version.txt').write_bytes(cargo('-Vv', env=env))
+            (b / 'rustc-version.txt').write_bytes(subprocess.check_output(['rustc', '-vV'], env=env, cwd=cls.src))
             (b / 'metadata.json').write_bytes(cargo('metadata', '--locked', '--offline', '--format-version', '1',
                                                     '--filter-platform', check.TRIPLE, env=env))
             (b / 'build.jsonl').write_bytes(cargo('install', '--path', '.', '--bin', 'purrminal', '--locked',
@@ -68,6 +78,45 @@ class Producer(unittest.TestCase):
         result = self.run_gate(self.good)
         self.assertEqual(result['install_sha256'], check.digest(self.good / 'prefix/bin/purrminal'))
         self.assertEqual(result['app_and_gpui_cargo_profile']['opt_level'], '3')
+
+    def test_version_captures_through_real_cli(self):
+        # Keep verbose banners private: packaging details/OS strings can name a producer.
+        cmd = [sys.executable, '-IB', str(Path(check.__file__).resolve()),
+               '--source', str(self.src), '--commit', self.revision, '--evidence', str(self.good)]
+        run = lambda: subprocess.run(cmd, capture_output=True, check=False)
+        cargo, rustc = (self.good / (tool + '-version.txt') for tool in ('cargo', 'rustc'))
+        c, r = cargo.read_bytes(), rustc.read_bytes()
+        private = b'private: /not-for-sharing/producer'
+        try:
+            cargo.write_bytes(c + private + b'\n')
+            ok = run()
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertNotIn(private, ok.stdout)
+            parsed = json.loads(ok.stdout)
+            for name, contents in [('cargo', cargo.read_bytes()), ('rustc', r)]:
+                report = parsed['toolchain_reports'][name]
+                self.assertEqual(report['report_sha256'], hashlib.sha256(contents).hexdigest())
+                self.assertRegex(report['commit'], r'^[a-f0-9]{40}$')
+            # Even a self-consistent rustc banner is not the build tracker if it differs.
+            for role, changed in [
+                (cargo, None), (rustc, None), (cargo, c.replace(b'host: ', b'actual-host: ')),
+                (cargo, c + b'release: 9.9.9\n'), (cargo, r),
+                (cargo, c.replace(b'commit-hash: ', b'unknown-field: ')),
+                (rustc, r + private + b'\n'), (cargo, b'x' * 16385),
+            ]:
+                with self.subTest(role=role.name, prefix=repr(changed)[:24]):
+                    if changed is None:
+                        role.unlink()
+                    else:
+                        role.write_bytes(changed)
+                    bad = run()
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertEqual(bad.stdout, b'')
+                    self.assertNotIn(private, bad.stderr)
+                    role.write_bytes(c if role == cargo else r)
+        finally:
+            cargo.write_bytes(c)
+            rustc.write_bytes(r)
 
     def test_actual_release_label_with_optimization_disabled(self):
         installs = json.loads((self.bad / 'prefix/.crates2.json').read_text())['installs']

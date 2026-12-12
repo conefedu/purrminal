@@ -89,6 +89,34 @@ def graph(root, meta):
     return app, gpui, features
 
 
+def toolchain_reports(bundle, tracked_rustc):
+    """Summarize bounded, producer-reported banners; do not emit raw machine details."""
+    reports = {}
+    for name in ('cargo', 'rustc'):
+        try:
+            raw = regular(bundle / (name + '-version.txt'), 16 << 10).read_bytes()
+            banner = raw.decode('utf-8')
+        except (OSError, UnicodeError):
+            raise ValueError('missing or unreadable toolchain capture') from None
+        if name == 'rustc':
+            need(banner == tracked_rustc, 'rustc capture differs from install tracker')
+        lines = banner.splitlines()
+        def field(key):
+            hits = [line.removeprefix(key + ': ') for line in lines[1:] if line.startswith(key + ': ')]
+            need(len(hits) == 1, 'ambiguous or missing toolchain field')
+            return hits[0]
+        release, commit = field('release'), field('commit-hash')
+        need(re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-(?:beta|nightly|dev)(?:\.[0-9]{1,3})?)?', release)
+             and re.fullmatch(r'[0-9a-f]{40}', commit) and field('host') == TRIPLE,
+             'unexpected toolchain release, revision or host')
+        # Only emit bounded, validated identifiers. Even trusted verbose reports may include OS details.
+        header = re.fullmatch(re.escape(name + ' ' + release) + r' \(([0-9a-f]{7,40}) [0-9]{4}-[0-9]{2}-[0-9]{2}\)(?: .*)?',
+                              lines[0])
+        need(header and commit.startswith(header.group(1)), 'inconsistent toolchain banner')
+        reports[name] = {'release': release, 'commit': commit, 'report_sha256': hashlib.sha256(raw).hexdigest()}
+    return reports
+
+
 def receipt(root, bundle, tree, revision):
     meta = json.loads(regular(bundle / 'metadata.json', 64 << 20).read_bytes())
     app, gpui, features = graph(root, meta)
@@ -104,6 +132,7 @@ def receipt(root, bundle, tree, revision):
          and info['features'] == [] and info['bins'] == ['purrminal']
          and info['all_features'] is False and info['no_default_features'] is False
          and ('host: ' + TRIPLE) in info['rustc'].splitlines(), 'unexpected install tracker')
+    reports = toolchain_reports(bundle, info['rustc'])
     count = {'app': 0, 'gpui': 0}
     finished = False
     log = regular(bundle / 'build.jsonl', 128 << 20)
@@ -147,7 +176,7 @@ def receipt(root, bundle, tree, revision):
     return {'result': 'producer-cargo-evidence-only', 'commit': revision, 'tree': tree,
             'target': TRIPLE, 'profile': 'normal-release', 'app_features': features,
             'app_and_gpui_cargo_profile': PROFILE, 'gpui_source': 'vendored-' + GPUI,
-            'rustc': info['rustc'].splitlines()[0],
+            'rustc': 'rustc ' + reports['rustc']['release'], 'toolchain_reports': reports,
             'lock_sha256': digest(root / 'Cargo.lock'), 'install_sha256': expected,
             'build_log_sha256': digest(log)}
 
