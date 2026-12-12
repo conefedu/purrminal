@@ -909,6 +909,7 @@ impl Importer {
                         }
                         inherited_jumps.push((cfg.profiles.len(), i + 1));
                     }
+                    self.warn_inactive_ssh_options(i, p, &options);
                     ProfileKind::Ssh(options)
                 }
                 "serial" => {
@@ -1006,6 +1007,21 @@ impl Importer {
             self.origins.converted(i, cfg.profiles.len());
         }
         ssh_route::check_inherited_jumps(&cfg.profiles, seq, &inherited_jumps)
+    }
+
+    fn warn_inactive_ssh_options(&mut self, index: usize, p: &Value, options: &SshOptions) {
+        let inactive: Vec<_> = [
+            (options.x11, "x11"),
+            (options.cwd.is_some() && get(p, "options.cwd").is_some_and(Value::is_string), "cwd"),
+            (options.skip_banner, "skipBanner"),
+        ].into_iter().filter_map(|(enabled, key)| enabled.then_some(key)).collect();
+        if !inactive.is_empty() {
+            let origin = self.origins.rows()[index];
+            self.warn(format!(
+                "{} row {}: native SSH sessions do not apply these imported settings: {}",
+                origin.table.path(), origin.source_row, inactive.join(", ")
+            ));
+        }
     }
 
     fn ssh(
