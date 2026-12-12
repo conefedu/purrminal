@@ -1259,10 +1259,8 @@ impl RemoteHub {
             }
             field if edit.step_telnet_choice(field, delta) => self.short_edit_scroll.scroll_to_item(edit.field),
             Field::Baud => {
-                let cur = edit.buffer.text().trim().parse::<u32>().ok();
-                let presets = purrminal_remote::editor::BAUD_PRESETS;
-                let i = cur.and_then(|c| presets.iter().position(|p| *p == c)).unwrap_or(7);
-                edit.buffer = FieldInput::plain(&presets[step(presets.len(), i)].to_string());
+                let rate = purrminal_remote::editor::cycle_baud_preset(edit.buffer.text(), delta);
+                edit.buffer = FieldInput::plain(&rate.to_string());
                 edit.draft.baud = edit.buffer.text().to_owned();
             }
             _ => return,

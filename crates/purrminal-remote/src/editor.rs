@@ -4,7 +4,17 @@
 use crate::forwards;
 use purrminal_config::{Config, Parity, Profile, ProfileKind, SerialOptions, SshAuth, SshOptions, TelnetInputMode, TelnetOptions, TelnetOutputMode};
 
-pub const BAUD_PRESETS: [u32; 10] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 921_600];
+pub const BAUD_PRESETS: [u32; 15] = [
+    110, 150, 300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600, 1_500_000,
+];
+
+pub fn cycle_baud_preset(text: &str, delta: i32) -> u32 {
+    let index = text.trim().parse().ok()
+        .and_then(|rate| BAUD_PRESETS.binary_search(&rate).ok())
+        .unwrap_or_else(|| BAUD_PRESETS.binary_search(&SerialOptions::default().baudrate).unwrap_or(0));
+    let count = BAUD_PRESETS.len();
+    BAUD_PRESETS[(index + delta.rem_euclid(count as i32) as usize) % count]
+}
 
 /// Step through the same Telnet choices in the editor and Quick Connect.
 pub fn cycle_telnet_input_mode(mode: TelnetInputMode, delta: i32) -> TelnetInputMode {
@@ -510,6 +520,24 @@ mod tests {
         assert_eq!((o.keepalive_interval, o.agent_forward, o.port), (1234, true, 2200));
         assert_eq!(p.color.as_deref(), Some("#ff0"));
         assert_eq!(p.id, "ssh:a");
+    }
+
+    #[test]
+    fn baud_arrows_cover_tabby_numeric_presets_in_both_directions() {
+        let expected = [110, 150, 300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000];
+        for (i, rate) in expected.iter().enumerate() {
+            let value = rate.to_string();
+            assert_eq!(cycle_baud_preset(&value, 1), expected[(i + 1) % expected.len()]);
+            assert_eq!(cycle_baud_preset(&value, -1), expected[(i + expected.len() - 1) % expected.len()]);
+        }
+    }
+
+    #[test]
+    fn baud_arrows_anchor_custom_or_incomplete_text_at_the_default() {
+        for text in ["", "fast", "12345", "4294967296", " 115200 "] {
+            assert_eq!(cycle_baud_preset(text, -1), 57_600);
+            assert_eq!(cycle_baud_preset(text, 1), 230_400);
+        }
     }
 
     #[test]
