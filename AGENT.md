@@ -105,6 +105,7 @@ Execute every feature, refactor, or bugfix through this exact high-trust loop:
 
 - **Runtime:** Cargo workspace; Rust 2024 desktop app (default `settings-ui`), patched GPUI 0.2.2, `alacritty_terminal`, platform PTYs. See [build prerequisites](README.md#快速开始--build).
 - **Boundaries:** `src/` owns GPUI views and input/session adapters. Keep `crates/*` GPUI-free; SSH, serial and Telnet share `purrminal-session`. Keep vendored patches outside workspace membership.
+- **Offline preflight:** `python3 -B tools/check-local.py static` checks tracked changes, direct GPUI dependencies in workspace libraries and workflow routes (Git, Cargo, PyYAML). Use `headless` instead to also compile and run desktop model and layout storage tests with cached dependencies. Neither replaces the gates below.
 - **Static gates** (repository root): `cargo check --locked --workspace --all-targets`; `cargo build --locked -p purrminal`; `cargo clippy --locked --workspace --all-targets` (compare warnings with the base); `cargo tree --locked --workspace -i gpui` (inspect reverse dependencies).
 - **Tests:** `tools/check-desktop-models.sh` runs headless models without GPUI. Run `cargo test --locked --workspace` with local OpenSSH and PTY prerequisites. Report skipped, ignored and blocked tests separately.
 - **Feature map:** [User paths](docs/usage.md) · [Tabby gaps and acceptance](docs/PARITY.md) · [release gates](docs/RELEASE-READINESS.md). Mixed local/SSH review shows an outline only; it must not start sessions.
