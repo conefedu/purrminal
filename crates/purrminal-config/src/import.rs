@@ -938,7 +938,7 @@ impl Importer {
                     ProfileKind::Serial(options)
                 }
                 "telnet" => {
-                    let group = defaults("telnet", p.get("group").and_then(Value::as_str));
+                    let group = defaults("telnet", defaults_group_id);
                     let layers = [Some(p), group, global.and_then(|g| g.get("telnet"))]
                         .map(|layer| layer.and_then(|l| l.get("options")));
                     ProfileKind::Telnet(self.telnet(ProfileOptionFields {

@@ -227,3 +227,44 @@ profiles:
         }
     }
 }
+
+#[test]
+fn pre_v5_telnet_options_ignore_discarded_group_defaults() {
+    use purrminal_config::{Newlines, TelnetInputMode, TelnetOutputMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let body = r#"profileDefaults:
+  telnet: {options: {host: global.invalid, port: 2323, inputMode: normal}}
+groups:
+  - id: Desk
+    name: Elsewhere
+    defaults:
+      telnet: {options: {host: group.invalid, port: 2424, inputMode: readline, outputMode: hex, inputNewlines: strip}}
+profiles:
+  - {id: inherited, type: telnet, group: Desk}
+  - {id: explicit, type: telnet, group: Desk, options: {host: fixed.invalid, port: null}}
+"#;
+    let legacy = "ssh: {connections: [{name: Old, host: old.invalid}]}";
+    for (header, extra, modern) in [
+        ("version: 4\n", "", false),
+        ("version: 2\n", legacy, false),
+        ("", legacy, false),
+        ("version: 5\n", "", true),
+        ("", "", true),
+    ] {
+        let yaml = format!("{header}{body}{extra}");
+        fs::write(tmp.path().join("old.yaml"), &yaml).unwrap();
+        let out = invoke(tmp.path(), "-");
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        let cfg = Config::from_toml_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let ProfileKind::Telnet(t) = &cfg.profile("inherited").unwrap().kind else { panic!() };
+        let expected = if modern {
+            ("group.invalid", 2424, TelnetInputMode::Readline, TelnetOutputMode::Hex, Newlines::Strip)
+        } else {
+            ("global.invalid", 2323, TelnetInputMode::Normal, TelnetOutputMode::Normal, Newlines::Keep)
+        };
+        assert_eq!((t.host.as_str(), t.port, t.input_mode, t.output_mode, t.output_newlines), expected, "{yaml}");
+        let ProfileKind::Telnet(t) = &cfg.profile("explicit").unwrap().kind else { panic!() };
+        assert_eq!((t.host.as_str(), t.port), ("fixed.invalid", 23));
+    }
+}
