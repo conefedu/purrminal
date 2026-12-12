@@ -266,11 +266,11 @@ fn number_value(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
-fn u(v: &Value, path: &str) -> Option<u64> {
-    get(v, path).and_then(unsigned_value)
-}
-fn unsigned_value(v: &Value) -> Option<u64> {
-    number_value(v).filter(|x| *x >= 0.0).map(|x| x as u64)
+fn checked_u32(x: f64) -> Option<u32> {
+    if !(0.0..=u32::MAX as f64).contains(&x) || x.fract() != 0.0 {
+        return None;
+    }
+    Some(x as u32)
 }
 // Never resolve an old reference to a newly generated identity just because
 // the name happens to be available in the converted output.
@@ -369,9 +369,7 @@ fn option_uint(v: &Value) -> Option<u32> {
     if let Some(s) = v.as_str() {
         return s.parse().ok();
     }
-    v.as_f64()
-        .filter(|x| (0.0..=u32::MAX as f64).contains(x) && x.fract() == 0.0)
-        .map(|x| x as u32)
+    v.as_f64().and_then(checked_u32)
 }
 
 /// Match Tabby's resolveSSHTerminalType: do not coerce YAML numbers or booleans.
@@ -384,8 +382,6 @@ fn ssh_terminal_type(value: Option<&Value>, default: String) -> String {
         .unwrap_or(default)
 }
 
-// Unlike unsigned_value, this rejects fractional, non-numeric and
-// out-of-range values before narrowing to a TCP port.
 fn option_port(v: &Value) -> Option<u16> {
     u16::try_from(option_uint(v)?).ok()
 }
@@ -646,8 +642,11 @@ impl Importer {
                 None => self.warnings.push("invalid terminal.paneResizeStep; using the default step".into()),
             }
         }
-        if let Some(x) = u(t, "scrollbackLines") {
-            o.scrollback_lines = x.min(u32::MAX as u64) as u32;
+        if let Some(raw) = get(t, "scrollbackLines") {
+            match number_value(raw).and_then(checked_u32) {
+                Some(lines) => o.scrollback_lines = lines,
+                None => self.warn("invalid terminal.scrollbackLines; expected an integer from 0 to 4294967295, using the default line count"),
+            }
         }
         o.bell = match s(t, "bell").as_deref() {
             Some("visual") => Bell::Visual,

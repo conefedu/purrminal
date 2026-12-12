@@ -649,3 +649,38 @@ fn unsupported_paste_flattening_warns_without_changing_the_confirmation_choice()
     }
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn scrollback_import_keeps_explicit_zero_but_rejects_lossy_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (raw, expected, invalid) in [
+        ("0.9", 25_000, true),
+        ("'1024.5'", 25_000, true),
+        ("-1", 25_000, true),
+        ("4294967296", 25_000, true),
+        (".inf", 25_000, true),
+        (".nan", 25_000, true),
+        ("[PRIVATE_VALUE]", 25_000, true),
+        ("null", 25_000, false),
+        ("0", 0, false),
+        ("'1e4'", 10_000, false),
+        ("5000.0", 5_000, false),
+        ("'4294967295'", u32::MAX, false),
+    ] {
+        let yaml = format!("terminal: {{scrollbackLines: {raw}}}");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .arg(&source).arg("-").output().unwrap();
+        assert!(out.status.success(), "{raw}: {:?}", out.stderr);
+        let config = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&out.stdout).unwrap(),
+        ).unwrap();
+        assert_eq!(config.terminal.scrollback_lines, expected, "{raw}");
+        let warnings = std::str::from_utf8(&out.stderr).unwrap();
+        assert_eq!(warnings.matches("terminal.scrollbackLines").count(), usize::from(invalid), "{raw}");
+        assert_eq!(warnings.contains("terminal.scrollback_lines"), expected == u32::MAX, "{raw}");
+        assert!(!warnings.contains("PRIVATE_VALUE"));
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+}
