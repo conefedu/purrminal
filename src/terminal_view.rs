@@ -19,7 +19,7 @@ use crate::i18n::Locale;
 use crate::input::{Chord, TermModes, encode_key, normalize_key, paste_bytes};
 use crate::remote::DirectRecent;
 use crate::session::{GridSize, InputAdmission, Session, SessionEvent, SharedTerm, SharedVault, Target, VersionedTerm};
-use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text};
+use crate::terminal_copy::{CopyDrag, Stamp as CopyStamp, bounded_simple_text, explicit_selection_text};
 use crate::terminal_find::{Census, Hit, Query, ResultState as FindResult, StampedCensus};
 use crate::terminal_ime::{Composition, defer_key_to_platform};
 use crate::theme::Palette;
@@ -486,7 +486,7 @@ impl TerminalView {
     }
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = self.session.term.lock().unwrap().selection_to_string();
+        let text = explicit_selection_text(&self.session.term.lock().unwrap());
         if let Some(s) = text {
             if !s.is_empty() {
                 let n = s.chars().count();

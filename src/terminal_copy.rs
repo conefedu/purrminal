@@ -2,7 +2,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use alacritty_terminal::{
-    grid::Dimensions, index::{Column, Line}, selection::SelectionType,
+    grid::Dimensions, index::{Column, Line, Point}, selection::SelectionType,
     term::{Term, cell::Flags},
 };
 use gpui::{Bounds, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Modifiers, Pixels, canvas, prelude::*};
@@ -127,6 +127,53 @@ impl CopyDrag {
     }
 }
 
+/// Alacritty 0.26 reads the previous row if serialization ends on wrap padding.
+/// Extend only a genuine soft wrap to its visible wide glyph, never a stale pad.
+fn explicit_end<T>(term: &Term<T>, end: Point, next_block_start: Option<Column>) -> Option<Point> {
+    if end.column != term.last_column() { return Some(end); }
+    let pad = term.grid()[end].flags;
+    if !pad.contains(Flags::LEADING_WIDE_CHAR_SPACER) { return Some(end); }
+    if term.columns() < 2 { return None; }
+    // Full-width blocks directly select the next row’s first cell.
+    if next_block_start == Some(Column(0)) { return Some(Point::new(end.line, end.column - 1)); }
+
+    let shape = Flags::HIDDEN | Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+    if end.line >= term.bottommost_line() || !pad.contains(Flags::WRAPLINE)
+        || pad & shape != Flags::LEADING_WIDE_CHAR_SPACER { return None; }
+    let next = end.line + 1i32;
+    let row = &term.grid()[next];
+    if row[Column(0)].flags & shape != Flags::WIDE_CHAR
+        || row[Column(1)].flags & shape != Flags::WIDE_CHAR_SPACER { return None; }
+    // Starting on the verified trailing spacer also serializes the primary.
+    if next_block_start == Some(Column(1)) { return Some(Point::new(end.line, end.column - 1)); }
+    Some(Point::new(next, Column(0)))
+}
+
+pub(crate) fn explicit_selection_text<T>(term: &Term<T>) -> Option<String> {
+    let selection = term.selection.as_ref()?;
+    let range = selection.to_range(term)?;
+    let (start, end) = (range.start, range.end);
+    if start > end || start.line < term.topmost_line() || end.line > term.bottommost_line()
+        || start.column >= term.columns() || end.column >= term.columns() { return None; }
+
+    if range.is_block {
+        if end.column != term.last_column() { return term.selection_to_string(); }
+        let mut text = String::new();
+        for line in (start.line.0..=end.line.0).map(Line) {
+            let from = Point::new(line, start.column);
+            let next_start = (line < end.line).then_some(start.column);
+            let to = explicit_end(term, Point::new(line, end.column), next_start)?;
+            if line != start.line { text.push('\n'); }
+            text.push_str(term.bounds_to_string(from, to).trim_end());
+        }
+        return Some(text);
+    }
+
+    let mut text = term.bounds_to_string(start, explicit_end(term, end, None)?);
+    if selection.ty == SelectionType::Lines { text.push('\n'); }
+    Some(text)
+}
+
 /// Preflight both the serializer's full-row scan and actual character data
 /// before allocating. Auto-copy never truncates or copies concealed cells.
 pub(crate) fn bounded_simple_text<T>(term: &Term<T>) -> Option<String> {
@@ -169,10 +216,10 @@ pub(crate) fn bounded_simple_text<T>(term: &Term<T>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyDrag, Stamp, bounded_simple_text};
+    use super::{CopyDrag, Stamp, bounded_simple_text, explicit_selection_text};
     use alacritty_terminal::{
         event::VoidListener, index::{Column, Line, Point, Side},
-        selection::{Selection, SelectionType}, term::{Term, test::TermSize}, vte::ansi::Processor,
+        selection::{Selection, SelectionType}, term::{Term, cell::Flags, test::TermSize}, vte::ansi::Processor,
     };
 
     #[test]
@@ -204,6 +251,91 @@ mod tests {
         drag.mark_moved(2);
         assert!(drag.note_release().is_some());
         assert_eq!(drag.consume(2), Some(s));
+    }
+
+    fn selected(input: &str, ty: SelectionType, from: (i32, usize), to: (i32, usize)) -> Term<VoidListener> {
+        let mut term = Term::new(Default::default(), &TermSize::new(8, 4), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, input.as_bytes());
+        let p = |(line, col)| Point::new(Line(line), Column(col));
+        let mut sel = Selection::new(ty, p(from), Side::Left);
+        sel.update(p(to), Side::Right);
+        term.selection = Some(sel);
+        term
+    }
+
+    #[test]
+    fn explicit_copy_follows_the_wrap_once_in_both_directions_and_history() {
+        let input = "Q\r\nABCDEFG中\u{301}!";
+        let mut term = selected(input, SelectionType::Simple, (1, 7), (1, 7));
+        assert_eq!(explicit_selection_text(&term).as_deref(), Some("中\u{301}"));
+        let mut reversed = Selection::new(SelectionType::Simple, Point::new(Line(1), Column(7)), Side::Right);
+        reversed.update(Point::new(Line(1), Column(6)), Side::Left);
+        term.selection = Some(reversed);
+        assert_eq!(explicit_selection_text(&term).as_deref(), Some("G中\u{301}"));
+        for end in [(1, 7), (2, 0), (2, 1)] {
+            let term = selected(input, SelectionType::Simple, (1, 6), end);
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some("G中\u{301}"));
+        }
+        for (input, y) in [("ABCDEFG中", 0), ("ABCDEFG中\r\nx\r\ny\r\nz", -1)] {
+            let term = selected(input, SelectionType::Simple, (y, 7), (y, 7));
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some("中"));
+        }
+    }
+
+    #[test]
+    fn explicit_copy_does_not_expand_a_stale_or_concealed_boundary() {
+        for (line, col, flag) in [
+            (1, 7, Flags::WRAPLINE), (2, 0, Flags::WIDE_CHAR), (2, 1, Flags::WIDE_CHAR_SPACER),
+            (1, 7, Flags::HIDDEN), (2, 0, Flags::HIDDEN), (2, 1, Flags::HIDDEN),
+        ] {
+            for (ty, from, to) in [
+                (SelectionType::Simple, (1, 7), (1, 7)),
+                (SelectionType::Block, (1, 1), (2, 7)),
+            ] {
+                let mut term = selected("Q\r\nABCDEFG中", ty, from, to);
+                term.grid_mut()[Line(line)][Column(col)].flags.toggle(flag);
+                assert_eq!(explicit_selection_text(&term), None);
+            }
+        }
+        let mut term = selected("last", SelectionType::Simple, (3, 7), (3, 7));
+        term.grid_mut()[Line(3)][Column(7)].flags.insert(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+        assert_eq!(explicit_selection_text(&term), None);
+    }
+
+    #[test]
+    fn explicit_copy_block_assigns_each_wrapped_glyph_to_one_row() {
+        for (input, left, bottom, expected) in [
+            ("Q\r\nABCDEFG中!", 1, 2, "BCDEFG\n中!"),
+            ("Q\r\nABCDEFG中!", 2, 2, "CDEFG中\n!"),
+            ("Q\r\nABCDEFG中!", 1, 1, "BCDEFG中"),
+            ("Q\r\nABCDEFG中12345語!", 1, 2, "BCDEFG\n中12345語"),
+            ("Q\r\nABCDEFG中12345語!", 1, 3, "BCDEFG\n中12345\n語!"),
+        ] {
+            for (from, to) in [
+                ((1, left), (bottom, 7)), ((bottom, 7), (1, left)),
+                ((1, 7), (bottom, left)), ((bottom, left), (1, 7)),
+            ] {
+                let mut term = selected(input, SelectionType::Block, from, to);
+                term.selection.as_mut().unwrap().include_all();
+                assert_eq!(explicit_selection_text(&term).as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_copy_preserves_block_rows_and_ordinary_selection_rules() {
+        let input = "Q\r\nABCDEFG中!";
+        for (from, to, expected) in [
+            ((1, 7), (1, 7), "中"), ((1, 6), (2, 7), "G中\n"), ((1, 0), (2, 7), "ABCDEFG\n中!"),
+        ] {
+            let term = selected(input, SelectionType::Block, from, to);
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some(expected));
+        }
+        for ty in [SelectionType::Simple, SelectionType::Semantic, SelectionType::Lines, SelectionType::Block] {
+            let term = selected("Ab中\u{301}\r\n\x1b[8mHID\x1b[0m", ty, (0, 2), (1, 7));
+            assert_eq!(explicit_selection_text(&term), term.selection_to_string());
+        }
     }
 
     #[test]
