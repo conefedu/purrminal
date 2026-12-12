@@ -1718,6 +1718,27 @@ fn wash_columns(span: &alacritty_terminal::term::search::Match, line: Line, cols
     from..end
 }
 
+/// Copying either half of a wide glyph includes its text. Expand only the
+/// painted selection, and only at complete, visible pairs on this row.
+fn selection_columns(
+    selection: Option<alacritty_terminal::selection::SelectionRange>,
+    line: Line,
+    cells: &[alacritty_terminal::term::cell::Cell],
+) -> Range<usize> {
+    let Some(s) = selection else { return 0..0; };
+    if line < s.start.line || line > s.end.line { return 0..0; }
+    let cols = cells.len();
+    let start = if s.is_block || line == s.start.line { s.start.column.0.min(cols) } else { 0 };
+    let end = if s.is_block || line == s.end.line { s.end.column.0.saturating_add(1).min(cols) } else { cols };
+    if start >= end { return 0..0; }
+    // Exclude wrap padding, orphan flags left by edits, and concealed widths.
+    let mask = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN;
+    let splits_pair = |edge: usize| edge > 0 && edge < cols
+        && cells[edge - 1].flags & mask == Flags::WIDE_CHAR
+        && cells[edge].flags & mask == Flags::WIDE_CHAR_SPACER;
+    start - usize::from(splits_pair(start))..end + usize::from(splits_pair(end))
+}
+
 // ROW_WASH=false is the pre-row-mask paint strategy, instantiated only by
 // the full-scan oracle and the like-for-like snapshot benchmark.
 fn snapshot_cells_with<T: alacritty_terminal::event::EventListener, const FAST: bool, const ROW_WASH: bool>(
@@ -1778,7 +1799,7 @@ fn snapshot_cells_with<T: alacritty_terminal::event::EventListener, const FAST: 
         let mut cur: Option<TextBatch> = None;
         let mut bg_run: Option<BgRect> = None;
         let mut run_rgb = 0;
-        let selected_row = selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line));
+        let selected = selection_columns(selection, line, &r[..]);
         let primary = find_span.map_or(0..0, |m| wash_columns(m, line, cols));
         let marks = if ROW_WASH {
             // Reuse at most one row. Leaving the slice empty on unaffected
@@ -1797,7 +1818,7 @@ fn snapshot_cells_with<T: alacritty_terminal::event::EventListener, const FAST: 
         } else {
             wash.get(row * cols..(row + 1) * cols).unwrap_or_default()
         };
-        let end = if trim_blanks && !selected_row {
+        let end = if trim_blanks && selected.is_empty() {
             // Skip only undecorated spaces on the native background. A
             // focused block cursor on an otherwise blank tail must remain.
             let marked = if block_cursor_row { cursor_col + cursor_cols } else { 0 }.min(cols);
@@ -1829,7 +1850,7 @@ fn snapshot_cells_with<T: alacritty_terminal::event::EventListener, const FAST: 
                 fg = blend(fg, bg, 0.4);
             }
 
-            if selection.is_some_and(|s| s.contains(point)) {
+            if selected.contains(&col) {
                 bg = sel_bg;
             }
             if marks.get(col).copied().unwrap_or(false) {

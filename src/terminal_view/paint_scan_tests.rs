@@ -52,6 +52,60 @@ fn feed(term: &mut Term<VoidListener>, bytes: &str) {
 }
 
 #[test]
+fn selecting_either_half_highlights_the_same_wide_glyph_as_copy() {
+    let mut term = Term::new(Default::default(), &TermSize::new(8, 3), VoidListener);
+    feed(&mut term, "A中B");
+    for col in [1, 2] {
+        let p = Point::new(Line(0), Column(col));
+        let mut sel = Selection::new(SelectionType::Simple, p, Side::Left);
+        sel.update(p, Side::Right);
+        term.selection = Some(sel);
+        assert_eq!(term.selection_to_string().as_deref(), Some("中"));
+        let snap = snapshot_cells::<_, true>(&term, &PALETTE, false, None, None, (0, 0));
+        let runs: Vec<_> = snap.bgs.iter().map(|b| (b.row, b.col, b.cols)).collect();
+        assert_eq!(runs, vec![(0, 1, 2)], "selected column {col}");
+        check(&term, None, None, (0, 0));
+    }
+}
+
+#[test]
+fn wide_selection_edges_are_row_local_even_in_scrollback_spill() {
+    let mut term = Term::new(Default::default(), &TermSize::new(8, 3), VoidListener);
+    feed(&mut term, "A中B\r\nabcd\r\nAB猫\r\nxyz");
+    // Drag back up through a head, an ASCII cell and a trailing spacer.
+    let mut sel = Selection::new(SelectionType::Block, Point::new(Line(1), Column(2)), Side::Right);
+    sel.update(Point::new(Line(-1), Column(2)), Side::Left);
+    term.selection = Some(sel);
+    let snap = snapshot_cells::<_, true>(&term, &PALETTE, false, None, None, (1, 0));
+    let runs: Vec<_> = snap.bgs.iter().map(|b| (b.row, b.col, b.cols)).collect();
+    assert_eq!(runs, vec![(0, 1, 2), (1, 2, 1), (2, 2, 2)]);
+    check(&term, None, None, (1, 0));
+}
+
+#[test]
+fn selection_does_not_expand_orphans_wrap_padding_or_concealed_cells() {
+    for (stream, col) in [
+        ("A中B\x1b[1;3H\x1b[P", 1), // orphaned head, now next to B
+        ("A中B\x1b[1;2H\x1b[P", 1), // orphaned spacer, now next to A
+        ("ABCDEFG中", 7),           // wrap padding, not the next line's pair
+        ("A\x1b[8m中\x1b[0mB", 2), // do not hint at concealed glyph widths
+    ] {
+        let mut term = Term::new(Default::default(), &TermSize::new(8, 3), VoidListener);
+        feed(&mut term, stream);
+        let p = Point::new(Line(0), Column(col));
+        let mut sel = Selection::new(SelectionType::Simple, p, Side::Left);
+        sel.update(p, Side::Right);
+        term.selection = Some(sel);
+        let snap = snapshot_cells::<_, true>(&term, &PALETTE, false, None, None, (0, 0));
+        let runs: Vec<_> = snap.bgs.iter().map(|b| (b.row, b.col, b.cols)).collect();
+        assert_eq!(runs, vec![(0, col, 1)], "{stream:?}");
+        if stream.contains("\x1b[8m") {
+            assert!(snap.batches.iter().all(|(_, b)| !b.text.contains('中')));
+        }
+    }
+}
+
+#[test]
 fn blank_tail_never_erases_an_overlay_cursor_or_dynamic_background() {
     let mut term = Term::new(Default::default(), &TermSize::new(32, 6), VoidListener);
     feed(&mut term, "x\r\n\r\n猫e\u{301}\r\n\x1b[4;32H");

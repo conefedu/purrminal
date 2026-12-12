@@ -448,6 +448,20 @@ pub fn step_selection(rows: &[CatalogRow], current: Option<usize>, delta: i32) -
     Some(selectable[next as usize])
 }
 
+/// Tabby pages stop at the first or last option before wrapping on the next key.
+pub fn page_selection(rows: &[CatalogRow], current: Option<usize>, forward: bool) -> Option<usize> {
+    const PAGE: usize = 10;
+    let selectable = |&i: &usize| rows[i].profile_id().is_some();
+    let current = current.filter(|&i| rows.get(i).and_then(CatalogRow::profile_id).is_some());
+    if forward {
+        current.and_then(|i| (i + 1..rows.len()).filter(selectable).take(PAGE).last())
+            .or_else(|| (0..rows.len()).find(selectable))
+    } else {
+        current.and_then(|i| (0..i).rev().filter(selectable).take(PAGE).last())
+            .or_else(|| (0..rows.len()).rfind(selectable))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +639,32 @@ mod tests {
         assert_eq!(step_selection(&rows, Some(3), 1), Some(1));
         assert_eq!(step_selection(&rows, Some(1), -1), Some(3));
         assert_eq!(step_selection(&rows[..1], None, 1), None);
+    }
+
+    #[test]
+    fn paging_clamps_before_wrapping() {
+        let mut rows = Vec::new();
+        for i in 0..13 {
+            rows.push(CatalogRow::Header {
+                key: CatalogSection::Named(i.to_string()), title: i.to_string(),
+                count: 1, collapsed: false, depth: 0,
+            });
+            rows.push(CatalogRow::Profile { id: "repeated".into(), depth: 1, highlight: vec![] });
+        }
+        let eight = &rows[..16];
+        assert_eq!(page_selection(eight, Some(5), true), Some(15));
+        assert_eq!(page_selection(eight, Some(15), true), Some(1));
+        assert_eq!(page_selection(eight, Some(5), false), Some(1));
+        assert_eq!(page_selection(eight, Some(1), false), Some(15));
+        assert_eq!(page_selection(&rows, Some(1), true), Some(21));
+        assert_eq!(page_selection(&rows, Some(25), false), Some(5));
+        for stale in [None, Some(4), Some(usize::MAX)] {
+            assert_eq!(page_selection(&rows, stale, true), Some(1));
+            assert_eq!(page_selection(&rows, stale, false), Some(25));
+        }
+        assert_eq!(page_selection(&[], None, true), None);
+        assert_eq!(page_selection(&rows[..1], Some(0), false), None);
+        assert_eq!(page_selection(&rows[..2], Some(1), true), Some(1));
     }
 
     #[test]

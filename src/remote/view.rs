@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use purrminal_config::ProfileKind;
-use purrminal_remote::catalog::{step_selection, CatalogRow, Entry, Kind};
+use purrminal_remote::catalog::{page_selection, step_selection, CatalogRow, Entry, Kind};
 use purrminal_remote::editor::{DraftKind, Field};
 use purrminal_remote::flow::{ErrorClass, FlowState, HostKeyView, Secret, Stage};
 
@@ -246,8 +246,10 @@ impl RemoteHub {
                 self.selected = step_selection(&self.rows, self.selected, 1);
                 self.delete_armed = None;
             }
-            ("pageup", _) => self.selected = step_selection(&self.rows, self.selected, -8),
-            ("pagedown", _) => self.selected = step_selection(&self.rows, self.selected, 8),
+            ("pageup" | "pagedown", _) => {
+                self.selected = page_selection(&self.rows, self.selected, k == "pagedown");
+                self.delete_armed = None;
+            }
             ("enter", _) => {
                 if self.pane == Pane::Quick {
                     self.quick_connect(QuickOpen::Default, window, cx);
