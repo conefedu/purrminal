@@ -500,13 +500,13 @@ impl Workspace {
                 match result {
                     Ok((r, prepared)) => {
                         let observed = (current.0, current.1, ws.config_generation);
-                        if let Err(reason) = prepared.confirm(&observed) {
-                            ws.named_warning(reason, cx);
-                            return;
+                        match prepared.notice(&observed, ws.config.ssh.verify_host_keys, &r, ws.locale()) {
+                            Ok(notice) => {
+                                let tone = if notice.warning { ToastTone::Warning } else { ToastTone::Accent };
+                                ws.toast_for(notice.title, Some(notice.detail), tone, 10_000, cx);
+                            }
+                            Err(reason) => ws.named_warning(reason, cx),
                         }
-                        let outline = mixed::outline(&r, ws.tr("Local"));
-                        // A nested pane outline needs more reading time than an ordinary status.
-                        ws.toast_for(ws.tr(mixed::REVIEWED).to_owned(), Some(outline), ToastTone::Accent, 10_000, cx)
                     }
                     Err(StageError::Other(reason)) => ws.named_warning(reason, cx),
                     _ => ws.named_warning(STORE_UNAVAILABLE, cx),

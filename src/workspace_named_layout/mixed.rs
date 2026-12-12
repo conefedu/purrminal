@@ -184,25 +184,64 @@ pub(super) fn review(config: &Config, declared: bool, record: &Record) -> Result
     prepare_references(config, declared, record, (), |_, _| Ok(()))?.confirm(&())
 }
 
+#[cfg(target_os = "linux")]
+const POLICY_CHANGED: &str = "The workspace and saved SSH host-key settings differ. No panes were opened.";
+
+#[cfg(target_os = "linux")]
+pub(super) struct DiskReview<R> {
+    references: Prepared<R, crate::session::StrictCwd>,
+    verify_host_keys: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct ReviewNotice {
+    pub(super) title: &'static str,
+    pub(super) detail: String,
+    pub(super) warning: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<R: PartialEq> DiskReview<R> {
+    // This is a snapshot of a setting, not evidence that a server is trusted.
+    pub(super) fn notice(self, revision: &R, workspace_verify_host_keys: bool, record: &Record,
+        locale: crate::i18n::Locale) -> Result<ReviewNotice, &'static str> {
+        self.references.confirm(revision)?;
+        if self.verify_host_keys != workspace_verify_host_keys { return Err(POLICY_CHANGED); }
+        let warning = !self.verify_host_keys;
+        let (title, other) = if warning {
+            ("Host-key verification disabled in saved settings", REVIEWED)
+        } else {
+            (REVIEWED, "Host-key verification required at connection")
+        };
+        Ok(ReviewNotice {
+            warning,
+            title: locale.text(title),
+            detail: format!("{}\n{}\n{}", locale.text(other), locale.text("Reachability and host trust were not tested"),
+                outline(record, locale.text("Local"))),
+        })
+    }
+}
+
 /// Keep bounded directory handles private until the UI confirms its own source
 /// revision. This metadata snapshot is not proof of a future program/peer's
 /// liveness. A launch would still require fresh disk, trust and readiness checks.
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_disk<R: PartialEq>(path: &std::path::Path, record: &Record, revision: R)
-    -> Result<Prepared<R, crate::session::StrictCwd>, &'static str> {
+    -> Result<DiskReview<R>, &'static str> {
     use crate::session::StrictCwd;
     use std::path::Path;
     let (config, declared) = super::read_disk_config(path, false)?;
-    prepare_references(&config, declared, record, revision, |program, cwd| {
+    let references = prepare_references(&config, declared, record, revision, |program, cwd| {
         let dir = StrictCwd::open(Path::new(cwd)).map_err(|_| super::CWD_MISSING)?;
         if !dir.executable_file(Path::new(program)) { return Err(PROGRAM_UNAVAILABLE); }
         Ok(dir)
-    })
+    })?;
+    Ok(DiskReview { references, verify_host_keys: config.ssh.verify_host_keys })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 fn preflight_disk(path: &std::path::Path, record: &Record) -> Result<(), &'static str> {
-    prepare_disk(path, record, ())?.confirm(&())
+    prepare_disk(path, record, ())?.references.confirm(&())
 }
 
 /// A read-only snapshot of the pane tree. Labels contain only pane kind,
@@ -393,6 +432,59 @@ mod tests {
             let ProfileKind::Local(o) = &mut altered.profiles[0].kind else { unreachable!() };
             change(o);
             assert_eq!(review(&altered, true, &rec), Err(CHANGED));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_review_warns_once_only_for_an_agreed_disabled_host_key_setting() {
+        use crate::i18n::Locale::{English, SimplifiedChinese};
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.toml");
+        let (mut cfg, mut rec) = fixture(tmp.path());
+        let Node::Split { second, .. } = &mut rec.root else { unreachable!() };
+        *second = Box::new(Node::Split { vertical: false, ratio: 0.5, first: second.clone(), second: second.clone() });
+        saved::save_new(&path, &rec).unwrap();
+        let sidecar = fs::read_dir(tmp.path().join("fixture.toml.named-layouts")).unwrap().flatten()
+            .map(|e| e.path()).find(|p| p.extension().is_some_and(|s| s == "mixed")).unwrap();
+        let record_bytes = fs::read(&sidecar).unwrap();
+        let sentinel = tmp.path().join("unchanged");
+        fs::write(&sentinel, b"marker").unwrap();
+        let default = cfg.ssh.verify_host_keys;
+        let imported = purrminal_config::import::import_tabby_yaml("ssh:\n  verifyHostKeys: false\n")
+            .unwrap().config.ssh.verify_host_keys;
+        assert_eq!((default, imported), (true, false));
+        for disk in [default, imported] {
+            cfg.ssh.verify_host_keys = disk;
+            cfg.save(&path).unwrap();
+            let config_bytes = fs::read(&path).unwrap();
+            for live in [default, imported] {
+                for (locale, reviewed, required, disabled, untested, panes) in [
+                    (English, REVIEWED, "Host-key verification required at connection",
+                        "Host-key verification disabled in saved settings", "Reachability and host trust were not tested", "(Local ↕60% (★SSH ↔50% SSH))"),
+                    (SimplifiedChinese, "混合模板已核对，未打开任何窗格。", "连接时必须验证主机密钥",
+                        "已保存的设置关闭了主机密钥验证", "未验证连通性或主机信任", "(本地 ↕60% (★SSH ↔50% SSH))"),
+                ] {
+                    let result = prepare_disk(&path, &rec, 4).unwrap().notice(&4, live, &rec, locale);
+                    if live != disk {
+                        assert!(matches!(result, Err(POLICY_CHANGED)));
+                        let expected = if locale == English { POLICY_CHANGED } else { "当前工作区与已保存的 SSH 主机密钥验证设置不一致。未打开任何窗格。" };
+                        assert_eq!(locale.text(POLICY_CHANGED), expected);
+                    } else {
+                        let notice = result.unwrap();
+                        assert_eq!(notice.warning, !disk);
+                        assert_eq!(notice.title, if disk { reviewed } else { disabled });
+                        let first = if disk { required } else { reviewed };
+                        assert_eq!(notice.detail, format!("{first}\n{untested}\n{panes}"));
+                    }
+                }
+            }
+            // An obsolete revision is rejected before any policy summary, even if settings also differ.
+            assert!(matches!(prepare_disk(&path, &rec, 4).unwrap().notice(&5, !disk, &rec, English), Err(CHANGED)));
+            assert_eq!(fs::read(&path).unwrap(), config_bytes);
+            assert_eq!(fs::read(&sidecar).unwrap(), record_bytes);
+            assert_eq!(fs::read(&sentinel).unwrap().as_slice(), b"marker");
         }
     }
 

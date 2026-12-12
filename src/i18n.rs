@@ -721,6 +721,7 @@ impl Locale {
             "Review mixed split recipe (no launch)" => "预览混合分屏模板（不启动会话）",
             "Mixed split recipe saved for review only" => "混合分屏模板已保存，仅供预览",
             "Mixed recipe reviewed. No panes opened." => "混合模板已核对，未打开任何窗格。",
+            "The workspace and saved SSH host-key settings differ. No panes were opened." => "当前工作区与已保存的 SSH 主机密钥验证设置不一致。未打开任何窗格。",
             "Requires plain local shells and direct saved SSH profiles" => "需要无自定义参数或环境的本地 Shell 及已保存的直连 SSH 配置",
             "A mixed recipe needs plain local shells and direct saved SSH profiles without custom keys, routes, forwards or startup options." => "混合模板仅支持普通本地 Shell 及已保存的直连 SSH 配置，不支持自定义密钥、路由、转发或启动选项。",
             "A mixed recipe profile is missing, duplicated, or changed. Nothing was opened." => "混合模板中的配置缺失、重复或已更改，未打开任何窗格。",
