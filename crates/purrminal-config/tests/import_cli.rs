@@ -615,3 +615,37 @@ fn terminal_font_weights_never_wrap_or_truncate_during_import() {
         assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
     }
 }
+
+#[test]
+fn unsupported_paste_flattening_warns_without_changing_the_confirmation_choice() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (setting, notice) in [
+        ("", false),
+        ("  replaceNewlinesWithSpacesOnPaste: false", false),
+        ("  replaceNewlinesWithSpacesOnPaste: null", false),
+        ("  replaceNewlinesWithSpacesOnPaste: true", true),
+        ("  replaceNewlinesWithSpacesOnPaste: [PRIVATE_VALUE]", true),
+    ] {
+        for ask in [true, false] {
+            let yaml = format!("terminal:\n  warnOnMultilinePaste: {ask}\n{setting}\n");
+            fs::write(&source, &yaml).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+                .current_dir(temp.path())
+                .args(["source.yaml", "-"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            let diagnostics = std::str::from_utf8(&out.stderr).unwrap();
+            assert_eq!(diagnostics.matches("terminal.replaceNewlinesWithSpacesOnPaste").count(), usize::from(notice));
+            assert_eq!(diagnostics.contains("line breaks may submit commands"), notice);
+            assert_eq!(diagnostics.contains("warn_on_multiline_paste = true"), notice && !ask);
+            assert!(!diagnostics.contains("PRIVATE_VALUE"));
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            let config = purrminal_config::Config::from_toml_str(text).unwrap();
+            assert_eq!(config.terminal.warn_on_multiline_paste, ask);
+            assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+        }
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

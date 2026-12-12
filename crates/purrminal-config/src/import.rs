@@ -680,6 +680,16 @@ impl Importer {
                 *slot = x;
             }
         }
+        if get(t, "replaceNewlinesWithSpacesOnPaste").is_some_and(|v| v.as_bool() != Some(false)) {
+            let tip = if o.warn_on_multiline_paste {
+                ""
+            } else {
+                " Set terminal.warn_on_multiline_paste = true in TOML to ask first on the normal screen."
+            };
+            self.warn(format!(
+                "terminal.replaceNewlinesWithSpacesOnPaste was not imported; pasted line breaks may submit commands instead of becoming spaces.{tip}"
+            ));
+        }
         if let Some(x) = s(t, "wordSeparator") {
             o.word_separator = x;
         }
