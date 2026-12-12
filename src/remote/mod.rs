@@ -147,6 +147,7 @@ impl EditState {
         use purrminal_remote::editor::{cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
         match field {
             Field::StopBits => self.draft.stopbits = cycle_stop_bits(self.draft.stopbits, delta),
+            Field::FlowControl => self.draft.serial_flow = self.draft.serial_flow.step(delta),
             Field::TelnetInputMode => self.draft.telnet_input_mode = cycle_telnet_input_mode(self.draft.telnet_input_mode, delta),
             Field::TelnetOutputMode => self.draft.telnet_output_mode = cycle_telnet_output_mode(self.draft.telnet_output_mode, delta),
             _ => return false,
@@ -296,6 +297,40 @@ mod profile_write_tests {
             let mut expected = original.clone();
             let ProfileKind::Serial(options) = &mut expected.kind else { panic!("serial profile") };
             options.stopbits = after;
+            let (_, saved) = edit.save(&current, &file).unwrap();
+            assert_eq!(saved, expected);
+            assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn serial_flow_edits_preserve_imported_flags_until_changed_and_saved() {
+        use purrminal_config::import::import_tabby_yaml;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let imported = import_tabby_yaml("profiles:\n  - {type: serial, id: rig, name: Rig, options: {port: fixture, baudrate: 9600, stopbits: 2, parity: even, rtscts: true, xoff: true}}")
+            .unwrap().config;
+        imported.save(&path).unwrap();
+        for (delta, flags) in [
+            (0, (true, false, true)), (1, (true, false, false)),
+            (1, (false, true, true)), (1, (false, false, false)), (-1, (false, true, true)),
+        ] {
+            let (current, file) = ConfigFile::load(Some(path.clone()));
+            let original = current.profile("rig").unwrap();
+            let mut edit = editor(Draft::from_profile(original).unwrap(), "Renamed");
+            let mut expected = original.clone();
+            expected.name = "Renamed".into();
+            let disk_before = fs::read(&path).unwrap();
+            if delta != 0 {
+                let field = Field::FlowControl;
+                edit.field = edit.draft.fields().iter().position(|f| *f == field).unwrap();
+                edit.buffer = FieldInput::draft(field, "");
+                assert!(edit.step_transport_choice(field, delta));
+            }
+            assert_eq!(fs::read(&path).unwrap(), disk_before);
+            let ProfileKind::Serial(options) = &mut expected.kind else { panic!("serial profile") };
+            (options.rtscts, options.xon, options.xoff) = flags;
             let (_, saved) = edit.save(&current, &file).unwrap();
             assert_eq!(saved, expected);
             assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));

@@ -92,6 +92,20 @@ impl Translator {
         })
     }
 
+    pub(super) fn serial_flow_choice(self, mode: purrminal_remote::editor::SerialFlow) -> (&'static str, &'static str) {
+        let (label, help) = match mode.flags() {
+            (false, false, false) => ("Off", "No flow control."),
+            (true, false, false) => ("RTS/CTS", "Hardware flow control."),
+            (false, true, true) => ("XON/XOFF", "Software flow control in both directions."),
+            (false, true, false) => ("XON", "XON alone is saved. Connections use XON/XOFF."),
+            (false, false, true) => ("XOFF", "XOFF alone is saved. Connections use XON/XOFF."),
+            (true, true, false) => ("Mixed", "RTS/CTS and XON are saved. Only RTS/CTS is used."),
+            (true, false, true) => ("Mixed", "RTS/CTS and XOFF are saved. Only RTS/CTS is used."),
+            (true, true, true) => ("Mixed", "RTS/CTS and XON/XOFF are saved. Only RTS/CTS is used."),
+        };
+        (self.t(label), self.t(help))
+    }
+
     pub(super) fn telnet_mode_label(self, mode: TelnetInputMode) -> &'static str {
         self.t(match mode {
             TelnetInputMode::Normal => "Immediate",
@@ -220,7 +234,7 @@ mod tests {
     /// editor fields, flow stages, error titles and hints).
     const RUNTIME: &[&str] = &[
         "Results", "Favorites", "Recent", "Ungrouped", "From ~/.ssh/config",
-        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Stop bits", "Parity", "Input mode", "Receive display",
+        "Name", "Group", "Tags", "Host", "Port", "User", "Auth", "Private keys", "Jump host", "Port forwards", "Device", "Baud", "Data bits", "Stop bits", "Parity", "Flow control", "Input mode", "Receive display",
         "LINK", "KEX", "TRUST", "AUTH", "SHELL", "SERIAL", "TELNET",
         "Session ended", "Connection refused", "Host did not answer", "Host not found", "Network unreachable", "Timed out", "No known_hosts file",
         "Unverified host", "Host key changed", "Host key rejected", "Authentication failed", "Key is locked", "Cannot load key", "ssh-agent unavailable",
@@ -316,6 +330,25 @@ mod tests {
         ] {
             assert_eq!(en.serial_parity_label(parity), old_name);
             assert_eq!(zh.serial_parity_label(parity), localized);
+        }
+    }
+
+    #[test]
+    fn serial_flow_previews_distinguish_saved_flags_from_effective_modes() {
+        use purrminal_config::{Profile, ProfileKind, SerialOptions};
+        use purrminal_remote::editor::Draft;
+        let mut hints = std::collections::HashSet::new();
+        for flags in 0..8 {
+            let profile = Profile::new("serial:a", "Serial", ProfileKind::Serial(SerialOptions {
+                rtscts: flags & 4 != 0, xon: flags & 2 != 0, xoff: flags & 1 != 0, ..Default::default()
+            }));
+            let flow = Draft::from_profile(&profile).unwrap().serial_flow;
+            let (label, help) = Translator(Locale::English).serial_flow_choice(flow);
+            let (localized, hint) = Translator(Locale::SimplifiedChinese).serial_flow_choice(flow);
+            assert_eq!(label, ["Off", "XOFF", "XON", "XON/XOFF", "RTS/CTS", "Mixed", "Mixed", "Mixed"][flags]);
+            assert_eq!(localized, ["关闭", "XOFF", "XON", "XON/XOFF", "RTS/CTS", "混合", "混合", "混合"][flags]);
+            assert_ne!(help, hint);
+            assert!(hints.insert(hint));
         }
     }
 

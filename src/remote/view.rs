@@ -382,7 +382,7 @@ impl RemoteHub {
             }
             ("left", _) => return self.cycle_field(-1, cx),
             ("right", _) => return self.cycle_field(1, cx),
-            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode) => return self.cycle_field(1, cx),
+            ("space", false) if matches!(field, Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode) => return self.cycle_field(1, cx),
             // A held Enter in the picker can be delivered as fresh keydowns
             // on X11. Stay on Device after applying it; only a separate Tab
             // or explicit Save/Connect action may leave this draft state.
@@ -1502,6 +1502,11 @@ impl RemoteHub {
                 };
                 (label(0), label(-1), label(1), help, help)
             }
+            Field::FlowControl => {
+                let choice = |delta| l10n.serial_flow_choice(edit.draft.serial_flow.step(delta));
+                let (label, help) = choice(0);
+                (label, choice(-1).0, choice(1).0, help, help)
+            }
             Field::TelnetInputMode => {
                 let mode = edit.draft.telnet_input_mode;
                 let label = |delta| l10n.telnet_mode_label(purrminal_remote::editor::cycle_telnet_input_mode(mode, delta));
@@ -1526,10 +1531,10 @@ impl RemoteHub {
                     this.cycle_field(delta, cx);
                 }))
         };
-        let (prev_id, value_id, next_id) = if field == Field::StopBits {
-            ("edit-stop-bits-prev", "edit-stop-bits-value", "edit-stop-bits-next")
-        } else {
-            ("edit-telnet-mode-prev", "edit-telnet-mode-value", "edit-telnet-mode-next")
+        let (prev_id, value_id, next_id) = match field {
+            Field::StopBits => ("edit-stop-bits-prev", "edit-stop-bits-value", "edit-stop-bits-next"),
+            Field::FlowControl => ("edit-flow-prev", "edit-flow-value", "edit-flow-next"),
+            _ => ("edit-telnet-mode-prev", "edit-telnet-mode-value", "edit-telnet-mode-next"),
         };
         let switch = div().flex().items_center().border_1().border_color(hx(if focused { tc.accent } else { tc.line_strong }))
             .child(step(prev_id, "‹", "←", -1, prev))
@@ -1690,7 +1695,7 @@ impl RemoteHub {
             if *f == Field::SerialPort {
                 return self.serial_device_field(edit, i, compact_footer, short, cx);
             }
-            if matches!(f, Field::StopBits | Field::TelnetInputMode | Field::TelnetOutputMode) {
+            if matches!(f, Field::StopBits | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode) {
                 return self.transport_choice_field(edit, *f, i, compact_footer, short, cx);
             }
             let focused = i == edit.field;

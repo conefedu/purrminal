@@ -28,6 +28,38 @@ pub fn cycle_stop_bits(current: StopBits, delta: i32) -> StopBits {
     [One, Two][(start + delta.rem_euclid(2) as usize) % 2]
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SerialFlow {
+    rtscts: bool,
+    xon: bool,
+    xoff: bool,
+}
+
+impl SerialFlow {
+    const OFF: Self = Self { rtscts: false, xon: false, xoff: false };
+    const HARDWARE: Self = Self { rtscts: true, xon: false, xoff: false };
+    const SOFTWARE: Self = Self { rtscts: false, xon: true, xoff: true };
+
+    pub fn flags(self) -> (bool, bool, bool) {
+        (self.rtscts, self.xon, self.xoff)
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        const CHOICES: [SerialFlow; 3] = [SerialFlow::OFF, SerialFlow::HARDWARE, SerialFlow::SOFTWARE];
+        if delta == 0 {
+            return self;
+        }
+        // From a nonstandard combination, Right offers the backend's current effective mode.
+        let start = match self {
+            Self::OFF => 0,
+            Self::HARDWARE => 1,
+            Self::SOFTWARE => 2,
+            _ => usize::from(!self.rtscts) + usize::from(delta < 0),
+        };
+        CHOICES[(start + delta.rem_euclid(3) as usize) % 3]
+    }
+}
+
 /// Step through the same Telnet choices in the editor and Quick Connect.
 pub fn cycle_telnet_input_mode(mode: TelnetInputMode, delta: i32) -> TelnetInputMode {
     use TelnetInputMode::{LocalEcho, Normal, Readline, ReadlineHex};
@@ -63,6 +95,7 @@ pub enum Field {
     DataBits,
     StopBits,
     Parity,
+    FlowControl,
     TelnetInputMode,
     TelnetOutputMode,
 }
@@ -85,6 +118,7 @@ impl Field {
             Field::DataBits => "Data bits",
             Field::StopBits => "Stop bits",
             Field::Parity => "Parity",
+            Field::FlowControl => "Flow control",
             Field::TelnetInputMode => "Input mode",
             Field::TelnetOutputMode => "Receive display",
         }
@@ -124,6 +158,7 @@ pub struct Draft {
     pub databits: String,
     pub stopbits: StopBits,
     pub parity: Parity,
+    pub serial_flow: SerialFlow,
     pub telnet_input_mode: TelnetInputMode,
     pub telnet_output_mode: TelnetOutputMode,
     /// Untouched options carried over from the original profile.
@@ -161,6 +196,7 @@ impl Draft {
             databits: "8".into(),
             stopbits: SerialOptions::default().stopbits,
             parity: Parity::None,
+            serial_flow: SerialFlow::default(),
             telnet_input_mode: TelnetOptions::default().input_mode,
             telnet_output_mode: TelnetOutputMode::default(),
             base: None,
@@ -186,6 +222,7 @@ impl Draft {
                 databits: o.databits.to_string(),
                 stopbits: o.stopbits,
                 parity: o.parity,
+                serial_flow: SerialFlow { rtscts: o.rtscts, xon: o.xon, xoff: o.xoff },
                 ..Draft::new(DraftKind::Serial)
             },
             ProfileKind::Telnet(o) => Draft {
@@ -210,7 +247,7 @@ impl Draft {
         match self.kind {
             DraftKind::Ssh => f.extend([Field::Host, Field::Port, Field::User, Field::Auth, Field::Keys, Field::JumpHost, Field::Forwards]),
             DraftKind::Telnet => f.extend([Field::Host, Field::Port, Field::TelnetInputMode, Field::TelnetOutputMode]),
-            DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::StopBits, Field::Parity]),
+            DraftKind::Serial => f.extend([Field::SerialPort, Field::Baud, Field::DataBits, Field::StopBits, Field::Parity, Field::FlowControl]),
         }
         f
     }
@@ -228,7 +265,7 @@ impl Draft {
             Field::SerialPort => &mut self.serial_port,
             Field::Baud => &mut self.baud,
             Field::DataBits => &mut self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -244,7 +281,7 @@ impl Draft {
             Field::SerialPort => &self.serial_port,
             Field::Baud => &self.baud,
             Field::DataBits => &self.databits,
-            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
+            Field::Group | Field::Auth | Field::JumpHost | Field::StopBits | Field::Parity | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode => return None,
         })
     }
 
@@ -375,6 +412,7 @@ impl Draft {
                 o.databits = self.databits.trim().parse().unwrap_or(8);
                 o.stopbits = self.stopbits;
                 o.parity = self.parity;
+                (o.rtscts, o.xon, o.xoff) = self.serial_flow.flags();
                 ProfileKind::Serial(o)
             }
         };
@@ -572,6 +610,40 @@ mod tests {
             assert_eq!(cycle_stop_bits(bits, 0), bits);
             assert_eq!(cycle_stop_bits(bits, -1), left);
             assert_eq!(cycle_stop_bits(bits, 1), right);
+        }
+    }
+
+    #[test]
+    fn flow_control_only_offers_native_modes_and_keeps_other_flags_until_edited() {
+        let mut draft = Draft::new(DraftKind::Serial);
+        assert_eq!(draft.serial_flow, SerialFlow::OFF);
+        assert!(draft.fields().contains(&Field::FlowControl));
+        assert!(draft.text(Field::FlowControl).is_none() && draft.text_mut(Field::FlowControl).is_none());
+        for kind in [DraftKind::Ssh, DraftKind::Telnet] {
+            assert!(!Draft::new(kind).fields().contains(&Field::FlowControl));
+        }
+        let c = cfg();
+        for flags in 0..8 {
+            let (rtscts, xon, xoff) = (flags & 4 != 0, flags & 2 != 0, flags & 1 != 0);
+            let p = Profile::new("serial:flow", "Bench", ProfileKind::Serial(SerialOptions {
+                port: "fixture".into(), rtscts, xon, xoff, ..Default::default()
+            }));
+            let mut draft = Draft::from_profile(&p).unwrap();
+            let original = draft.serial_flow;
+            assert_eq!(original.step(0).flags(), (rtscts, xon, xoff));
+            assert_eq!(draft.to_profile(&c), p);
+            let native = [SerialFlow::OFF, SerialFlow::HARDWARE, SerialFlow::SOFTWARE];
+            let right = match flags { 0 | 5..=7 => native[1], 4 | 1 | 2 => native[2], _ => native[0] };
+            assert_eq!(original.step(1), right);
+            for direction in [-1, 1] {
+                for n in 1..=3 {
+                    draft.serial_flow = original.step(direction * n);
+                    assert!(native.contains(&draft.serial_flow));
+                    let ProfileKind::Serial(options) = draft.to_profile(&c).kind else { unreachable!() };
+                    assert_eq!((options.rtscts, options.xon, options.xoff), draft.serial_flow.flags());
+                    assert_eq!(original.step(direction * (n + 1)), draft.serial_flow.step(direction));
+                }
+            }
         }
     }
 
