@@ -582,3 +582,36 @@ fn extra_positionals_never_select_a_partial_destination() {
     assert_eq!(fs::read(temp.path().join("my settings.toml")).unwrap(), printed.stdout);
     assert_eq!(fs::read(&source).unwrap(), yaml);
 }
+
+#[test]
+fn terminal_font_weights_never_wrap_or_truncate_during_import() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (fields, expected, warnings) in [
+        ("fontWeight: 66036, fontWeightBold: 800", (400, 800), &["fontWeight"][..]),
+        ("fontWeight: 350, fontWeightBold: '66136'", (350, 700), &["fontWeightBold"]),
+        ("fontWeight: 300.5, fontWeightBold: 99", (400, 700), &["fontWeight", "fontWeightBold"]),
+        ("fontWeight: 901, fontWeightBold: .inf", (400, 700), &["fontWeight", "fontWeightBold"]),
+        ("fontWeight: 'PRIVATE-VALUE', fontWeightBold: [123]", (400, 700), &["fontWeight", "fontWeightBold"]),
+        ("fontWeight: 100, fontWeightBold: 900", (100, 900), &[]),
+        ("fontWeight: '450', fontWeightBold: 650.0", (450, 650), &[]),
+        ("fontWeight: null", (400, 700), &[]),
+    ] {
+        let yaml = format!("terminal: {{{fields}}}");
+        fs::write(&source, &yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path()).args(["source.yaml", "-"]).output().unwrap();
+        assert!(output.status.success(), "{fields}: {:?}", output.stderr);
+        let appearance = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&output.stdout).unwrap(),
+        ).unwrap().appearance;
+        assert_eq!((appearance.font_weight, appearance.font_weight_bold), expected, "{fields}");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), warnings.len(), "{fields}: {stderr}");
+        for key in warnings {
+            assert!(stderr.contains(&format!("terminal.{key};")), "{fields}: {stderr}");
+        }
+        assert!(!stderr.contains("PRIVATE-VALUE"));
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+}

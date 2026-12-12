@@ -18,6 +18,10 @@ pub fn effective_font_size(raw: f32) -> f32 {
     }
 }
 
+pub(crate) fn valid_font_weight(raw: f64) -> bool {
+    (100.0..=900.0).contains(&raw) && raw.fract() == 0.0
+}
+
 /// Step from the effective size, preserving any supported fractional part.
 pub fn step_font_size(raw: f32, delta: i32) -> f32 {
     effective_font_size(effective_font_size(raw) + delta as f32)

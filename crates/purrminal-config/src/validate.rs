@@ -178,7 +178,7 @@ impl Config {
             ("font_weight", a.font_weight),
             ("font_weight_bold", a.font_weight_bold),
         ] {
-            if !(100..=900).contains(&w) {
+            if !valid_font_weight(f64::from(w)) {
                 push(
                     Warning,
                     format!("appearance.{k}"),

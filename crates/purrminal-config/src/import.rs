@@ -608,11 +608,15 @@ impl Importer {
             if let Some(x) = f(t, "fontSize") {
                 a.font_size = x as f32;
             }
-            if let Some(x) = u(t, "fontWeight") {
-                a.font_weight = x as u16;
-            }
-            if let Some(x) = u(t, "fontWeightBold") {
-                a.font_weight_bold = x as u16;
+            for (key, weight) in [
+                ("fontWeight", &mut a.font_weight),
+                ("fontWeightBold", &mut a.font_weight_bold),
+            ] {
+                let Some(raw) = get(t, key) else { continue };
+                match number_value(raw).filter(|n| crate::valid_font_weight(*n)) {
+                    Some(n) => *weight = n as u16,
+                    None => self.warn(format!("invalid terminal.{key}; expected an integer from 100 to 900, using the default weight")),
+                }
             }
             if let Some(x) = f(t, "linePadding") {
                 a.line_padding = x as f32;
