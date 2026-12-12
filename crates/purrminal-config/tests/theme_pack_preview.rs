@@ -134,6 +134,70 @@ mod cli {
     }
 
     #[test]
+    fn contrast_uses_each_local_background_and_preserves_all_slots_without_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let dark = PACK.replace("#0b1b2a", "#000000").replace("#c3d5df", "#ffffff")
+            .replace("#eecb8f", "#000001").replace("#be6369", "#FF0000");
+        let light = dark[dark.find("[[themes]]").unwrap()..].replace("twilight", "dawn")
+            .replace("background = \"#000000\"", "background = \"#ffffff\"")
+            .replace("cursor = \"#000001\"", "cursor = \"#000000\"");
+        fs::write(d.join("private-pack"), format!("{dark}\n{light}")).unwrap();
+        fs::write(d.join("config.toml"), "invalid private settings").unwrap();
+        let before = entries(d);
+        let result = command(d).args(["--contrast", "private-pack"]).output().unwrap();
+        assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(entries(d), before);
+        let out = String::from_utf8(result.stdout).unwrap();
+        assert!(out.contains("Declared RGB only"));
+        assert!(out.contains("No settings read or changed."));
+        assert!(!out.contains("private") && !out.contains(d.to_str().unwrap()));
+        assert!(!out.contains("Twilight 海岸"));
+        let (dark, light) = out.split_once("studio.ocean/dawn  Background #ffffff\n").unwrap();
+        assert!(dark.contains("studio.ocean/twilight  Background #000000\n"));
+        for (section, matches) in [(dark, 1), (light, 2)] {
+            let slots: Vec<_> = section.lines().filter(|s| s.starts_with("ANSI ")).collect();
+            assert_eq!(slots.len(), 16);
+            for (i, row) in slots.iter().enumerate() {
+                assert!(row.starts_with(&format!("ANSI {i} ")), "{row}");
+            }
+            assert_eq!(section.matches("(same RGB as background)").count(), matches);
+        }
+        assert!(dark.contains("Foreground #ffffff  21.00:1\n"));
+        assert!(dark.contains("Cursor     #000001   1.00:1\n"));
+        assert!(dark.contains("ANSI 0     #000000   1.00:1 (same RGB as background)\n"));
+        assert!(dark.contains("ANSI 1     #ff0000   5.25:1\n"));
+        assert!(light.contains("Foreground #ffffff   1.00:1 (same RGB as background)\n"));
+        assert!(light.contains("Cursor     #000000  21.00:1\n"));
+        assert!(light.contains("ANSI 1     #ff0000   4.00:1\n"));
+        assert!(light.contains("ANSI 7     #ffffff   1.00:1 (same RGB as background)\n"));
+    }
+
+    #[test]
+    fn contrast_validates_the_whole_pack_and_accepts_only_one_explicit_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("private-bad"), format!("{}\nprivate_field = true", two())).unwrap();
+        let pair = two();
+        let (before, after) = pair.rsplit_once("cursor = \"#eecb8f\"").unwrap();
+        fs::write(d.join("private-incomplete"), format!("{before}{after}")).unwrap();
+        fs::write(d.join("private-good"), PACK).unwrap();
+        symlink("private-good", d.join("private-link")).unwrap();
+        for args in [
+            &["--contrast"][..], &["--contrast", "private-bad"], &["--contrast", "private-link"],
+            &["--contrast", "private-incomplete"],
+            &["--contrast", "--config"], &["--contrast", "private-good", "private-bad"],
+        ] {
+            let result = command(d).args(args).output().unwrap();
+            assert!(!result.status.success() && result.stdout.is_empty(), "{args:?}");
+            let err = String::from_utf8(result.stderr).unwrap();
+            assert!(!err.contains("private") && !err.contains(d.to_str().unwrap()));
+        }
+        assert!(!d.join("config.toml").exists());
+        assert!(String::from_utf8(run(d, "--help").stdout).unwrap().contains("--contrast FILE"));
+    }
+
+    #[test]
     fn rejects_invalid_files_options_and_links_with_no_partial_preview_or_writes() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();

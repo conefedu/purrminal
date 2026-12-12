@@ -39,6 +39,38 @@ fn run(_: &std::path::Path) -> Result<(), &'static str> {
     Err("Local theme file preview is currently available on Linux only.")
 }
 
+fn contrast(path: &std::path::Path) -> Result<(), &'static str> {
+    let pack = purrminal_config::theme_pack::read_file(path)?;
+    let out = std::io::BufWriter::new(std::io::stdout().lock());
+    write_contrast(&pack, out).map_err(|_| "Could not print preview.")
+}
+
+fn write_contrast(
+    pack: &purrminal_config::theme_pack::Preview,
+    mut out: impl std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(out, "Theme contrast preview: ratios against each theme's background")?;
+    writeln!(out, "Declared RGB only; no runtime overrides or transparency. Ratios are rounded.")?;
+    for theme in &pack.themes {
+        let s = &theme.scheme;
+        writeln!(out, "\n{}/{}  Background {}", pack.id, theme.id, s.background)?;
+        let bg = s.background.luminance();
+        let mut row = |role: &str, color: purrminal_themes::Rgb| {
+            let fg = color.luminance();
+            let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            let note = if color == s.background { " (same RGB as background)" } else { "" };
+            writeln!(out, "{role:<10} {color}  {ratio:>5.2}:1{note}")
+        };
+        row("Foreground", s.foreground)?;
+        row("Cursor", s.cursor)?;
+        for (index, color) in s.colors.iter().enumerate() {
+            row(&format!("ANSI {index}"), *color)?;
+        }
+    }
+    writeln!(out, "\nPreview only. No settings read or changed.")?;
+    out.flush()
+}
+
 #[cfg(target_os = "linux")]
 fn impact(id: &std::ffi::OsStr, cfg: &std::path::Path, file: &std::path::Path) -> Result<(), &'static str> {
     use std::io::Write as _;
@@ -70,9 +102,11 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [p] if p == "--help" || p == "-h" => {
             println!("{USAGE}");
+            println!("Use purrminal-theme-preview --contrast FILE for foreground, cursor and ANSI ratios against each declared background.");
             return ExitCode::SUCCESS;
         }
         [p] if operand(p) => run(Path::new(p)),
+        [mode, file] if mode == "--contrast" && operand(file) => contrast(Path::new(file)),
         [mode, id, flag, cfg, file] if mode == "--name-impact" && flag == "--config" &&
             operand(id) && operand(cfg) && operand(file) => impact(id, Path::new(cfg), Path::new(file)),
         _ => Err(USAGE),
