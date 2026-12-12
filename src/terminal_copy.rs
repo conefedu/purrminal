@@ -129,7 +129,7 @@ impl CopyDrag {
 
 /// Alacritty 0.26 reads the previous row if serialization ends on wrap padding.
 /// Extend only a genuine soft wrap to its visible wide glyph, never a stale pad.
-fn explicit_end<T>(term: &Term<T>, end: Point, next_block_start: Option<Column>) -> Option<Point> {
+fn serialization_end<T>(term: &Term<T>, end: Point, next_block_start: Option<Column>) -> Option<Point> {
     if end.column != term.last_column() { return Some(end); }
     let pad = term.grid()[end].flags;
     if !pad.contains(Flags::LEADING_WIDE_CHAR_SPACER) { return Some(end); }
@@ -162,14 +162,14 @@ pub(crate) fn explicit_selection_text<T>(term: &Term<T>) -> Option<String> {
         for line in (start.line.0..=end.line.0).map(Line) {
             let from = Point::new(line, start.column);
             let next_start = (line < end.line).then_some(start.column);
-            let to = explicit_end(term, Point::new(line, end.column), next_start)?;
+            let to = serialization_end(term, Point::new(line, end.column), next_start)?;
             if line != start.line { text.push('\n'); }
             text.push_str(term.bounds_to_string(from, to).trim_end());
         }
         return Some(text);
     }
 
-    let mut text = term.bounds_to_string(start, explicit_end(term, end, None)?);
+    let mut text = term.bounds_to_string(start, serialization_end(term, end, None)?);
     if selection.ty == SelectionType::Lines { text.push('\n'); }
     Some(text)
 }
@@ -184,6 +184,7 @@ pub(crate) fn bounded_simple_text<T>(term: &Term<T>) -> Option<String> {
     let cols = term.columns();
     if start > end || start.line < term.topmost_line() || end.line > term.bottommost_line()
         || start.column.0 >= cols || end.column.0 >= cols { return None; }
+    let end = serialization_end(term, end, None)?;
     let rows = usize::try_from(i64::from(end.line.0) - i64::from(start.line.0) + 1).ok()?;
     if rows.checked_mul(cols)? > 16_384 { return None; }
     let mut bytes = rows.checked_mul(5)?;
@@ -195,14 +196,6 @@ pub(crate) fn bounded_simple_text<T>(term: &Term<T>) -> Option<String> {
         let cells = &term.grid()[line];
         let start_spacer = cells[first].flags.contains(Flags::WIDE_CHAR_SPACER);
         let first_col = first.0.checked_sub(usize::from(start_spacer))?;
-        if line == end.line && finish == last && cols >= 2
-            && cells[last].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            let prior = line - 1i32;
-            if prior < term.topmost_line() || term.grid()[prior][Column(0)].flags.contains(Flags::HIDDEN) {
-                return None;
-            }
-        }
         for col in first_col..=finish.0 {
             let cell = &cells[Column(col)];
             if cell.flags.contains(Flags::HIDDEN) { return None; }
@@ -211,7 +204,8 @@ pub(crate) fn bounded_simple_text<T>(term: &Term<T>) -> Option<String> {
             if bytes > 256 * 1024 { return None; }
         }
     }
-    term.selection_to_string().filter(|text| !text.is_empty())
+    let text = term.bounds_to_string(start, end);
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -265,26 +259,30 @@ mod tests {
     }
 
     #[test]
-    fn explicit_copy_follows_the_wrap_once_in_both_directions_and_history() {
+    fn copy_follows_the_wrap_once_in_both_directions_and_history() {
         let input = "Q\r\nABCDEFG中\u{301}!";
         let mut term = selected(input, SelectionType::Simple, (1, 7), (1, 7));
         assert_eq!(explicit_selection_text(&term).as_deref(), Some("中\u{301}"));
+        assert_eq!(bounded_simple_text(&term).as_deref(), Some("中\u{301}"));
         let mut reversed = Selection::new(SelectionType::Simple, Point::new(Line(1), Column(7)), Side::Right);
         reversed.update(Point::new(Line(1), Column(6)), Side::Left);
         term.selection = Some(reversed);
         assert_eq!(explicit_selection_text(&term).as_deref(), Some("G中\u{301}"));
+        assert_eq!(bounded_simple_text(&term).as_deref(), Some("G中\u{301}"));
         for end in [(1, 7), (2, 0), (2, 1)] {
             let term = selected(input, SelectionType::Simple, (1, 6), end);
             assert_eq!(explicit_selection_text(&term).as_deref(), Some("G中\u{301}"));
+            assert_eq!(bounded_simple_text(&term).as_deref(), Some("G中\u{301}"));
         }
         for (input, y) in [("ABCDEFG中", 0), ("ABCDEFG中\r\nx\r\ny\r\nz", -1)] {
             let term = selected(input, SelectionType::Simple, (y, 7), (y, 7));
             assert_eq!(explicit_selection_text(&term).as_deref(), Some("中"));
+            assert_eq!(bounded_simple_text(&term).as_deref(), Some("中"));
         }
     }
 
     #[test]
-    fn explicit_copy_does_not_expand_a_stale_or_concealed_boundary() {
+    fn copy_does_not_expand_a_stale_or_concealed_boundary() {
         for (line, col, flag) in [
             (1, 7, Flags::WRAPLINE), (2, 0, Flags::WIDE_CHAR), (2, 1, Flags::WIDE_CHAR_SPACER),
             (1, 7, Flags::HIDDEN), (2, 0, Flags::HIDDEN), (2, 1, Flags::HIDDEN),
@@ -296,11 +294,13 @@ mod tests {
                 let mut term = selected("Q\r\nABCDEFG中", ty, from, to);
                 term.grid_mut()[Line(line)][Column(col)].flags.toggle(flag);
                 assert_eq!(explicit_selection_text(&term), None);
+                assert_eq!(bounded_simple_text(&term), None);
             }
         }
         let mut term = selected("last", SelectionType::Simple, (3, 7), (3, 7));
         term.grid_mut()[Line(3)][Column(7)].flags.insert(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
         assert_eq!(explicit_selection_text(&term), None);
+        assert_eq!(bounded_simple_text(&term), None);
     }
 
     #[test]
@@ -336,6 +336,33 @@ mod tests {
             let term = selected("Ab中\u{301}\r\n\x1b[8mHID\x1b[0m", ty, (0, 2), (1, 7));
             assert_eq!(explicit_selection_text(&term), term.selection_to_string());
         }
+    }
+
+    #[test]
+    fn automatic_copy_budgets_both_rows_of_a_wrapped_glyph() {
+        for cols in [8192, 8193] {
+            let mut term = Term::new(Default::default(), &TermSize::new(cols, 3), VoidListener);
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut term, format!("Q\r\n{}中", "x".repeat(cols - 1)).as_bytes());
+            let pad = Point::new(Line(1), Column(cols - 1));
+            let mut sel = Selection::new(SelectionType::Simple, pad, Side::Left);
+            sel.update(pad, Side::Right);
+            term.selection = Some(sel);
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some("中"));
+            assert_eq!(bounded_simple_text(&term).as_deref(), (cols == 8192).then_some("中"));
+        }
+    }
+
+    #[test]
+    fn automatic_copy_counts_combining_marks_on_the_wrapped_glyph() {
+        let mut term = selected("Q\r\nABCDEFG中", SelectionType::Simple, (1, 7), (1, 7));
+        let marks = (256 * 1024 - 2 * 5) / 4 - 2;
+        for _ in 0..marks {
+            term.grid_mut()[Line(2)][Column(0)].push_zerowidth('\u{301}');
+        }
+        assert_eq!(bounded_simple_text(&term).unwrap().chars().count(), marks + 1);
+        term.grid_mut()[Line(2)][Column(0)].push_zerowidth('\u{301}');
+        assert_eq!(bounded_simple_text(&term), None);
     }
 
     #[test]
