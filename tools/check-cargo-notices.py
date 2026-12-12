@@ -100,6 +100,32 @@ class Checks(unittest.TestCase):
                                  {'.cargo_vcs_info.json': b'{"git":{"sha1":"main"}}'})
         self.assertNotIn('upstream_review_hint', info)
 
+    def test_archive_headers_preserve_bytes_and_never_clear_review(self):
+        head = b'// Copyright example\r\n// Licensed under fixture terms.\r\n'
+        files = {'src/lib.rs': head + b'\r\nfn private() {}\r\n'}
+        path, digest = self.make_crate(b'license="MIT"', files)
+        key = inventory.sha(head)
+        row = dict(name='example', version='1.2.3', declaration='MIT', crate_sha256=digest,
+                   archive_headers={'src/lib.rs': key})
+        blobs = {}
+        info = inventory.crate_info(path, 'example', '1.2.3', digest, blobs, row, self.work)
+        self.assertEqual(info['review'], ['no-package-license-text-detected'])
+        self.assertEqual(info['archive_headers'], row['archive_headers'])
+        self.assertNotIn('supplement', info)
+        self.assertEqual(info['files'], {})
+        self.assertEqual(blobs, {key: head})
+        for invalid in ({'review': []}, {'supplement': {}}, {'review': info['review'][0]}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                inventory.archive_headers({**info, **invalid})
+        for bad in (dict(name='other'), dict(version='2'), dict(crate_sha256='a'*64),
+                    dict(declaration='Zlib'), dict(repository='other'),
+                    dict(archive_headers={}), dict(archive_headers={'../lib.rs':key}),
+                    dict(archive_headers={'src/missing.rs':key}),
+                    dict(archive_headers={'src/lib.rs': inventory.sha(head.replace(b'\r', b''))}),
+                    dict(archive_headers={'src/lib.rs': inventory.sha(files['src/lib.rs'])})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, **bad}, self.work)
+
     def supplemental_fixture(self, *, dirty=False, declaration=b'license="MIT"', orig=None):
         rev = 'b' * 40
         if orig is None:
@@ -240,6 +266,10 @@ class Checks(unittest.TestCase):
         root = inventory.ROOT / inventory.DATA_DIR
         referenced = set()
         for row in records.values():
+            if 'archive_headers' in row:
+                self.assertNotIn('notices', row)
+                self.assertTrue(inventory.archive_headers({**row, 'review': ['no-package-license-text-detected']}))
+                continue
             for notice in row['notices']:
                 key = notice['sha256']
                 self.assertRegex(key, r'^[a-f0-9]{64}$')

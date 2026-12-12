@@ -353,6 +353,23 @@
       "manifest_git_blob": "6499e77095b479811f001504e99e96b65caa8b6f"
     },
     {
+      "name": "pathfinder_geometry",
+      "version": "0.5.1",
+      "crate_sha256": "0b7b7e7b4ea703700ce73ebf128e1450eb69c3a8329199ffbfb9b2a0418e5ad3",
+      "declaration": "MIT/Apache-2.0",
+      "archive_headers": {
+        "src/angle.rs": "b95e9cd7044b43469edadeccf46c4f0b30a92746deedcc0eae54e267d3f1f142",
+        "src/lib.rs": "a830c3e1ca7ae32b804500428e0dd1fbaf34e997174af1ff2296227bd537c0d3",
+        "src/line_segment.rs": "60511d4ce2b174c61ffe79edec0fe18ead020b586c0104a5d2caafa62e805d75",
+        "src/rect.rs": "a1149034fccc7d5141af10c261360e12fda0f8c32043e4825105bfc3cdf5a5b3",
+        "src/transform2d.rs": "3df91c57a2efe17ebbbfdb98d84c43e253b4f7a8f6dc96279069a78a9a189391",
+        "src/transform3d.rs": "7926ee19e910aa36f41b10b6e8fac49bcc2ef8ca2230756e5df1728ef445f213",
+        "src/unit_vector.rs": "5cbe3b292e035ddd2e0cbd43d4965be51091160b691c1e4277190e8f3fbcac57",
+        "src/util.rs": "5570b4fa3949d5d0dc71e6e169d5d32fe372082a71eadac3019d1d5a41905cf5",
+        "src/vector.rs": "1cc6584237b6a4d3c6d14adaa13fc384220c770df391e315e096cdb63431217f"
+      }
+    },
+    {
       "name": "pathfinder_simd",
       "version": "0.5.7",
       "crate_sha256": "866282e66a5609f51217181eecb81cf4f2bf78c79d41b662f9cf711e0fcb60ff",

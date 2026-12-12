@@ -2,6 +2,7 @@
 """Inventory the locked Cargo inputs of the stock native purrminal binary, offline."""
 import argparse
 import hashlib
+from itertools import takewhile
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -213,6 +214,31 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
         info['review'].append('upstream-full-texts-incomplete')
 
 
+def archive_headers(info):
+    if 'archive_headers' not in info:
+        return {}
+    rows = info['archive_headers']
+    require(isinstance(rows, dict) and rows and 'supplement' not in info
+            and isinstance(info['review'], list) and 'no-package-license-text-detected' in info['review']
+            and all(safe_git_path(p) and p.startswith('src/') and p.endswith('.rs')
+                    and isinstance(k, str) and HEX256.fullmatch(k) for p, k in rows.items()),
+            'invalid archive header evidence')
+    return rows
+
+
+def add_archive_headers(record, info, archive, files, get, blobs):
+    require(set(record) == {'name', 'version', 'crate_sha256', 'declaration', 'archive_headers'}
+            and record['crate_sha256'] == archive and record['declaration'] == info['license'],
+            'archive header package mismatch')
+    info['archive_headers'] = record['archive_headers']
+    for path, key in archive_headers(info).items():
+        require(path in files, f'archive header source unavailable: {path}')
+        lines = get(path).splitlines(keepends=True)
+        header = b''.join(takewhile(lambda line: line.startswith(b'//'), lines))
+        require(header and sha(header) == key, f'archive header digest mismatch: {path}')
+        blobs[key] = header
+
+
 def crate_info(path, name, version, expected, blobs, supplement=None, supplement_root=None):
     ident = f'{name}-{version}'
     with path.open('rb') as stream:
@@ -246,12 +272,16 @@ def crate_info(path, name, version, expected, blobs, supplement=None, supplement
                 if repo and isinstance(rev, str) and HEX160.fullmatch(rev):
                     info['upstream_review_hint'] = f'https://github.com/{repo}/tree/{rev}'
             if supplement is not None:
-                require('.cargo_vcs_info.json' in files and 'Cargo.toml.orig' in files
-                        and (supplement['name'], supplement['version']) == (name, version),
-                        f'missing supplemental package identity: {ident}')
-                vcs = json.loads(get('.cargo_vcs_info.json'))
-                repo = supplement_upstream(pkg, vcs, supplement.get('repository_field', 'repository'))
-                add_supplement(supplement, info, expected, repo, vcs, get('Cargo.toml.orig'), supplement_root, blobs)
+                require((supplement['name'], supplement['version']) == (name, version),
+                        f'different supplemental package identity: {ident}')
+                if 'archive_headers' in supplement:
+                    add_archive_headers(supplement, info, expected, files, get, blobs)
+                else:
+                    require('.cargo_vcs_info.json' in files and 'Cargo.toml.orig' in files,
+                            f'missing supplemental package identity: {ident}')
+                    vcs = json.loads(get('.cargo_vcs_info.json'))
+                    repo = supplement_upstream(pkg, vcs, supplement.get('repository_field', 'repository'))
+                    add_supplement(supplement, info, expected, repo, vcs, get('Cargo.toml.orig'), supplement_root, blobs)
             return {'source': REGISTRY, 'crate_sha256': expected, **info}
 
 

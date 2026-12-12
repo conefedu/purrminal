@@ -234,6 +234,12 @@ class Checks(unittest.TestCase):
         for p, _ in pr.PATCHES:
             extra['preview/' + p] = (inv.ROOT / p).read_bytes()
         blobs = {inv.sha(v):v for v in self.notices.values()}
+        if not legacy:
+            header = b'// Copyright example\n'
+            key = inv.sha(header)
+            blobs[key] = header
+            m['packages'].append(dict(name='example', version='1.2.3', source=inv.REGISTRY, files={},
+                                      review=['no-package-license-text-detected'], archive_headers={'src/lib.rs':key}))
         # Even if an issuer supplies a new, matching ZIP digest, its internal receipts,
         # references and originals must be self-consistent.
         for i, (manifest, texts, evidence) in enumerate([
@@ -250,7 +256,12 @@ class Checks(unittest.TestCase):
             inv.write_zip(out,manifest,texts,evidence=evidence)
             checksum = inv.sha(out.read_bytes())
             if i == 0:
-                self.assertEqual(pr.verify(self.package,self.pin,digest,out,checksum),1)
+                self.assertEqual(pr.verify(self.package,self.pin,digest,out,checksum),1 if legacy else 2)
+                if not legacy:
+                    bad = self.root / 'changed-header.zip'
+                    inv.write_zip(bad,m,{**blobs,key:b'other'},evidence=extra)
+                    with self.assertRaisesRegex(ValueError, 'original text digest'):
+                        pr.verify(self.package,self.pin,digest,bad,inv.sha(bad.read_bytes()))
                 with self.assertRaisesRegex(ValueError, 'companion digest'):
                     pr.verify(self.package,self.pin,digest,out,'0'*64)
             else:

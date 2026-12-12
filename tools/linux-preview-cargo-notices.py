@@ -226,6 +226,9 @@ def verify(package, commit, expected_sum, companion, expected_zip, list_review=F
             hashes = set(m['project_notices'].values())
             for pkg in m['packages']:
                 hashes.update(pkg['files'].values())
+                if 'archive_headers' in pkg:
+                    require(pkg['source'] == inv.REGISTRY, 'archive header requires a registry source')
+                    hashes.update(inv.archive_headers(pkg).values())
                 hashes.update(row['sha256'] for row in pkg.get('supplement', {}).get('files', {}).values())
             expected = {'inventory.json', 'preview/SHA256SUMS', 'preview/build-info.txt'}
             for key in hashes:
