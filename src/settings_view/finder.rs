@@ -39,21 +39,37 @@ impl Hit {
     }
 }
 
+fn append_label(text: &mut String, english: &str) {
+    text.push_str(&english.to_lowercase());
+    text.push(' ');
+    text.push_str(Locale::SimplifiedChinese.text(english));
+}
+
 fn find(query: &str) -> Vec<Hit> {
     let query = query.to_lowercase();
     let tokens: Vec<_> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return GROUPS.iter().map(|&(section, _)| Hit { section, label: None }).collect();
+    }
     let mut matches = Vec::new();
+    let mut text = String::new();
     for (index, &(section, rows)) in GROUPS.iter().enumerate() {
-        let title = section.label();
-        let section_text = format!("{} {}", title.to_lowercase(), Locale::SimplifiedChinese.text(title));
+        text.clear();
+        append_label(&mut text, section.label());
         let mut best = None;
-        if tokens.iter().all(|t| section_text.contains(t)) {
+        if tokens.iter().all(|t| text.contains(t)) {
             best = Some((usize::MAX, None));
         } else {
+            text.push(' ');
+            let label_start = text.len();
             for &(label, aliases) in rows {
-                let labels = format!("{} {}", label.to_lowercase(), Locale::SimplifiedChinese.text(label));
-                let hay = format!("{section_text} {labels} {aliases}");
-                if tokens.iter().all(|t| hay.contains(t)) {
+                text.truncate(label_start);
+                append_label(&mut text, label);
+                let label_end = text.len();
+                text.push(' ');
+                text.push_str(aliases);
+                if tokens.iter().all(|t| text.contains(t)) {
+                    let labels = &text[label_start..label_end];
                     let score = tokens.iter().filter(|t| labels.contains(**t)).count();
                     if best.is_none_or(|(s, _)| score > s) { best = Some((score, Some(label))); }
                 }
@@ -237,6 +253,15 @@ mod tests {
         }
         assert!(find("bell restore").is_empty());
         assert!(find("nonesuch").is_empty());
+    }
+    #[test]
+    fn row_terms_and_scores_do_not_leak_between_controls_or_sections() {
+        for q in ["family zoom", "appearance 粘贴", "split paste", "terminal 恢复"] {
+            assert!(find(q).is_empty(), "{q}");
+        }
+        assert_eq!(find("外观 font size")[0].label, Some("Font size"));
+        assert_eq!(find("clipboard 复制")[0].label, Some("Copy on select"));
+        assert_eq!(find("终端 multiline paste")[0].label, Some("Multiline paste"));
     }
     #[test]
     fn font_family_hits_focus_the_launcher_but_size_and_section_hits_do_not() {
