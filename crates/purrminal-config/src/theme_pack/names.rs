@@ -76,7 +76,13 @@ impl Preview {
             if name.eq_ignore_ascii_case(&theme.scheme.name) {
                 display_claims.push(claim);
             }
-            if let Some(n) = ordinal(&stem, name) {
+            // Only the custom catalog also checks Unicode lowercase duplicates
+            // in Config::validate. Selector and display matching stay ASCII-only.
+            let choice = match claim {
+                NameClaim::Custom { .. } if !name.is_ascii() => ordinal(&stem, &name.to_lowercase()),
+                _ => ordinal(&stem, name),
+            };
+            if let Some(n) = choice {
                 occupied.entry(n).or_default().push(claim);
             }
         };

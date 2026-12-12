@@ -123,3 +123,28 @@ fn first_free_canonical_suffix_wins_and_exhaustion_refuses_without_mutation() {
     assert_eq!(pack.preview_native_name(&c, "twilight").unwrap_err(), NamePlanError::NoFreeName);
     assert_eq!(c,before);
 }
+
+#[test]
+fn proposed_name_does_not_create_a_unicode_duplicate_in_the_custom_catalog() {
+    let pack = preview(PACK.replace("studio.ocean", "studio.ink").as_bytes()).unwrap();
+    let mut config = Config::default();
+    config.appearance.custom_color_schemes = vec![
+        row("studio.inK/twilight"),
+        row("STUDIO.INK/TWILIGHT (2)"),
+    ];
+    // The Kelvin sign lowercases to k for validation, not for selector lookup.
+    config.profiles[0].color_scheme = Some("studio.inK/twilight (3)".into());
+    let palettes_before = palettes(&config);
+    let issues_before = config.validate();
+    let impact = pack.preview_native_name(&config, "twilight").unwrap();
+    assert_eq!(impact.native_name, "studio.ink/twilight (3)");
+    assert_eq!(impact.skipped, [
+        (1, vec![NameClaim::Custom { index: 0 }]),
+        (2, vec![NameClaim::Custom { index: 1 }]),
+    ]);
+    let mut offered = CustomColorScheme::from_scheme(&pack.themes[0].scheme);
+    offered.name = impact.native_name;
+    config.appearance.custom_color_schemes.push(offered);
+    assert_eq!(config.validate(), issues_before);
+    assert_eq!(palettes(&config), palettes_before);
+}

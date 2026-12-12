@@ -131,3 +131,25 @@ fn only_the_named_snapshot_counts_even_when_linux_default_settings_exist() {
     assert_eq!(default_snapshot, snapshot(&native));
     assert_eq!(fs::read_dir(xdg.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn custom_catalog_lowercase_collision_is_skipped_without_reading_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join(PK), PACK.replace("studio.ocean", "studio.ink")).unwrap();
+    let mut c = Config::default();
+    let mut row = purrminal_config::CustomColorScheme::from_scheme(
+        purrminal_themes::find_scheme("Dracula").unwrap(),
+    );
+    row.name = "studio.inK/twilight".into();
+    c.appearance.custom_color_schemes.push(row);
+    fs::write(d.join(CFG), c.to_toml_string().unwrap()).unwrap();
+    let before = snapshot(d);
+    let o = run(d, "twilight", CFG);
+    assert!(o.status.success() && o.stderr.is_empty());
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("Proposed native name: studio.ink/twilight (2)\n"), "{out}");
+    assert!(out.contains("Reserved name choices skipped: 1\n"));
+    assert!(!out.contains("inK"));
+    assert_eq!(snapshot(d), before);
+}
