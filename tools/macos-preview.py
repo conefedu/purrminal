@@ -193,7 +193,7 @@ NATIVE_SUITES = {
                   ("refused_port_is_a_network_error",)),
 }
 SUMMARY = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
-                     r"\d+ measured; (\d+) filtered out; finished in [\d.]+s")
+                     r"(\d+) measured; (\d+) filtered out; finished in [\d.]+s")
 TEST_ID = r"[A-Za-z_][A-Za-z0-9_:]{0,200}"
 TEST_ROW = re.compile(rf"test ({TEST_ID}) \.\.\. (ok|FAILED|ignored)(?:, .*)?")
 PANIC = re.compile(rf"thread '({TEST_ID})'(?: \(\d+\))? panicked at (.+\.rs):([1-9]\d{{0,7}}):([1-9]\d{{0,5}}):")
@@ -201,7 +201,7 @@ PANIC = re.compile(rf"thread '({TEST_ID})'(?: \(\d+\))? panicked at (.+\.rs):([1
 
 def scan_cargo_log(lines, tracked=()):
     """Extract harness metadata, never forward arbitrary fixture/compiler text."""
-    from collections import deque
+    from collections import Counter, deque
     # Later passing targets must not evict all failure locations in a
     # --no-fail-fast run. Bound both classes of diagnostics independently.
     notes = deque(maxlen=35)
@@ -237,28 +237,40 @@ def scan_cargo_log(lines, tracked=()):
             for label, (header, cases) in NATIVE_SUITES.items():
                 if header.fullmatch(heading):
                     target = {"rows": {name: [] for name in cases}, "summary": None}
+                    starts, names, outcomes = [], set(), Counter()
                     runs[label].append(target)
                     break
-        elif suite and re.fullmatch(r"running \d+ tests?", line):
+        elif suite and (start := re.fullmatch(r"running (\d+) tests?", line)):
             listing = True
+            if target is not None:
+                starts.append(start[1])
         elif suite and line in ("successes:", "failures:"):
             listing, block = False, None
         elif suite and (sm := SUMMARY.fullmatch(line)):
-            result, passed, failures, ignored, filtered = sm.groups()
+            result, passed, failures, ignored, measured, filtered = sm.groups()
             summary = (f"test result: {result}. {passed} passed; {failures} failed; "
                        f"{ignored} ignored; {filtered} filtered out")
+            if target is not None:
+                target["summary"] = sm.groups()
+                target["consistent"] = (
+                    starts == [str(len(names))] and len(names) == outcomes.total() and measured == "0"
+                    and (passed, failures, ignored) == tuple(str(outcomes[s]) for s in ("ok", "FAILED", "ignored"))
+                )
             if result != "ok" or failures != "0":
                 failed_targets += 1
                 problem(summary)
+            elif target is not None and not target["consistent"]:
+                problem("inconsistent native test counts or outcomes")
             else:
                 notes.append(summary)
-            if target is not None:
-                target["summary"] = sm.groups()
             suite, listing, block = False, False, None
         elif listing and (row := TEST_ROW.fullmatch(line)):
             name, status = row.groups()
-            if target is not None and name in target["rows"]:
-                target["rows"][name].append(status)
+            if target is not None:
+                names.add(name)
+                outcomes[status] += 1
+                if name in target["rows"]:
+                    target["rows"][name].append(status)
             if status == "FAILED":
                 failed.add(name)
                 problem(f"test {name} ... FAILED")
@@ -297,7 +309,8 @@ def confirm_workspace_run(log):
         require(len(runs[label]) == 1 and runs[label][0]["summary"],
                 f"missing or ambiguous native {label} test target")
         target = runs[label][0]
-        outcome, passed, failures, ignored, filtered = target["summary"]
+        outcome, passed, failures, ignored, _, filtered = target["summary"]
+        require(target["consistent"], f"inconsistent native {label} test counts or outcomes")
         require(outcome == "ok" and failures == filtered == "0" and int(passed) >= len(cases)
                 and all(target["rows"][name] == ["ok"] for name in cases),
                 f"expected named tests to pass exactly once in the unfiltered native {label} suite")

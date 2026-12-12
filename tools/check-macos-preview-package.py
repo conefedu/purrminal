@@ -353,6 +353,42 @@ class MacPreview(unittest.TestCase):
             preview.confirm_workspace_run(path)
         self.assertIn(f"native config test {case} ... ok", report.getvalue())
 
+    def test_named_workspace_counts_match_complete_individual_results(self):
+        path = self.root / "tests.log"
+        app = self.workspace_record()
+        config = self.config_record()
+        others = config + self.refusal_records()
+        extra = "test tests::optional ... ignored, timing only\n"
+        mixed = app.replace("running 3 tests", "running 4 tests").replace(
+            "test result:", extra + "test result:").replace("0 ignored", "1 ignored")
+        path.write_text(mixed + others)
+        with redirect_stdout(io.StringIO()) as report:
+            preview.confirm_workspace_run(path)
+        self.assertIn("native app target 3 passed, 0 failed, 1 ignored", report.getvalue())
+        for bad in (app.replace("3 passed", "333 passed"),
+                    app.replace("running 3 tests", "running 4 tests"),
+                    app.replace("running 3 tests", "running 3 tests\nrunning 3 tests"),
+                    app.replace("0 measured", "1 measured"),
+                    mixed.replace(extra, ""),
+                    mixed.replace(extra, "test tests::optional ... FAILED\n"),
+                    mixed.replace(extra, "test tests::optional ... ok\n"),
+                    mixed.replace(extra, extra * 2).replace("4 tests", "5 tests").replace("1 ignored", "2 ignored"),
+                    app.split("test result:")[0]):
+            with self.subTest(bad=bad), redirect_stdout(io.StringIO()) as report:
+                path.write_text(bad + others)
+                with self.assertRaises(ValueError):
+                    preview.confirm_workspace_run(path)
+                self.assertNotIn("native app target", report.getvalue())
+
+        out = self.root / "incomplete-config"
+        with self.assertRaisesRegex(ValueError, "native config"):
+            self.fake_build(out, workspace_transcript=app + others.replace("2 passed", "20 passed"))
+        self.assertEqual(list(out.glob("*.zip*")), [])
+        with redirect_stdout(io.StringIO()) as report:
+            preview.diagnose(out)
+        self.assertIn("inconsistent native test counts", report.getvalue())
+        self.assertNotIn("20 passed", report.getvalue())
+
     def test_all_target_failures_block_packaging_and_early_failures_survive_later_successes(self):
         # Both named targets pass. A different crate fails, and the remaining targets run.
         failed = ("     Running tests/example.rs (/tmp/private/example-abc123)\nrunning 1 test\n"
