@@ -5,6 +5,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+mod names;
+pub use names::{NameClaim, NamePlanError, NativeNamePreview, MAX_NAME_CHOICES};
+
 pub const MAX_BYTES: usize = 32 * 1024;
 const FORMAT: &str = "purrminal-theme-pack-v1";
 
@@ -56,6 +59,14 @@ fn slug(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn pack_id(s: &str) -> bool {
+    s.len() <= 64 && s.contains('.') && s.split('.').all(slug)
+}
+
+fn theme_id(s: &str) -> bool {
+    s.len() <= 48 && slug(s)
+}
+
 fn label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 96
@@ -97,7 +108,7 @@ pub fn preview(bytes: &[u8]) -> Result<Preview, &'static str> {
     if pack.format != FORMAT {
         return Err("Unsupported theme pack format.");
     }
-    if pack.id.len() > 64 || !pack.id.contains('.') || !pack.id.split('.').all(slug) {
+    if !pack_id(&pack.id) {
         return Err("Use a lowercase dotted pack ID, for example studio.ocean.");
     }
     if !release(&pack.version) {
@@ -112,7 +123,7 @@ pub fn preview(bytes: &[u8]) -> Result<Preview, &'static str> {
     let mut ids = HashSet::new();
     let mut themes = Vec::with_capacity(pack.themes.len());
     for item in pack.themes {
-        if item.id.len() > 48 || !slug(&item.id) || !ids.insert(item.id.clone()) {
+        if !theme_id(&item.id) || !ids.insert(item.id.clone()) {
             return Err("Use distinct lowercase theme IDs within the pack.");
         }
         if !label(&item.name) {
@@ -151,30 +162,52 @@ pub fn preview(bytes: &[u8]) -> Result<Preview, &'static str> {
 /// Linux 5.6+ with procfs; there is intentionally no less restrictive fallback.
 #[cfg(target_os = "linux")]
 pub fn read_file(path: &std::path::Path) -> Result<Preview, &'static str> {
+    let bytes = read_bytes(path, MAX_BYTES)
+        .map_err(|_| "Select one regular local file (no symlink in the path), at most 32 KiB.")?;
+    preview(&bytes)
+}
+
+/// Load only the explicitly passed, versioned native settings snapshot for name-impact
+/// preview. Do not discover a config path, substitute defaults on failure, or persist.
+#[cfg(target_os = "linux")]
+pub fn read_name_preview_config(path: &std::path::Path) -> Result<crate::Config, &'static str> {
+    const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+    const BAD: &str = "Select a regular native settings file with a supported version (no links; at most 1 MiB).";
+    let bytes = read_bytes(path, MAX_CONFIG_BYTES).map_err(|_| BAD)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| BAD)?;
+    let table: toml::Table = text.parse().map_err(|_| BAD)?;
+    // Unknown/empty files without a version might otherwise parse as legacy defaults.
+    if !table.contains_key("version") { return Err(BAD); }
+    let version = crate::supported_version(&table).map_err(|_| BAD)?;
+    crate::Config::from_versioned_table(table, version).map_err(|_| BAD)
+}
+
+#[cfg(target_os = "linux")]
+fn read_bytes(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, ()> {
     use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
     use std::fs::File;
     use std::io::Read as _;
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 
-    const BAD_FILE: &str = "Select one regular local file (no symlink in the path), at most 32 KiB.";
     // First pin the object without opening a device or FIFO for I/O. Resolve
     // all user path components without following links, not just the basename.
     let pinned = File::from(openat2(
         CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS,
-    ).map_err(|_| BAD_FILE)?);
-    let meta = pinned.metadata().map_err(|_| BAD_FILE)?;
-    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-        return Err(BAD_FILE);
+    ).map_err(|_| ())?);
+    let meta = pinned.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(());
     }
     // Reopen the same pinned inode via procfs, not the potentially replaced filename.
-    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| BAD_FILE)?;
-    let opened = file.metadata().map_err(|_| BAD_FILE)?;
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).map_err(|_| ())?;
+    let opened = file.metadata().map_err(|_| ())?;
     if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-        return Err(BAD_FILE);
+        return Err(());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| BAD_FILE)?;
-    preview(&bytes)
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| ())?;
+    if bytes.len() > limit { return Err(()); }
+    Ok(bytes)
 }
 
 #[cfg(not(target_os = "linux"))]

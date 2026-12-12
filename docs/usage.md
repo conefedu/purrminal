@@ -294,11 +294,28 @@ cargo run --locked -p purrminal-config --bin purrminal-theme-preview -- ./my-pac
 Try the [complete example](../crates/purrminal-config/tests/fixtures/theme-pack.toml).
 The command shows local IDs, version, exact file SHA-256, foreground, background,
 cursor and all 16 ANSI colors. Sharing a name with a bundled theme never makes a
-local theme bundled. The hash is not a publisher signature. No settings are read
+local theme bundled. The hash is not a publisher signature. In this one-file mode no settings are read
 or changed; nothing is installed, selected or executed. This isn't a Tabby plugin
 loader. Both entry points require Linux 5.6+ with procfs for the file reader.
 
-Use one regular UTF-8 TOML file (32 KiB max, no symlinks in its path); no
+To check which native name a single contribution could use *without installing it*,
+supply its theme ID and a versioned native settings snapshot explicitly:
+
+```sh
+cargo run --locked -p purrminal-config --bin purrminal-theme-preview -- --name-impact twilight --config ./settings.toml ./my-pack.toml
+```
+
+Only those two regular files are read. Neither path may contain a symlink; the settings
+file must include a supported integer `version` and be at most 1 MiB. The command never
+looks up default settings. It proposes `pack.id/theme-id`, skipping names already used
+by a catalog entry or saved selection, including a selection that currently matches
+no theme. It checks at most 128 choices and reports counts, not profile names.
+The proposed name is for this snapshot only, not a reservation, install or update.
+
+想预先检查主题包里的配色会用什么名称，可按上例传入主题 ID 和带版本号的本地配置文件。
+这个命令只读两个指定文件，不安装或选中主题，也不会覆盖已有配色；原有的单文件预览仍不读取配置。
+
+For the theme pack itself, use one regular UTF-8 TOML file (32 KiB max, no symlinks in its path); no
 archives, scripts, network catalogs, external palettes or unknown fields.
 The format is `purrminal-theme-pack-v1`. Pack IDs are up to 64 ASCII bytes:
 two or more dot-separated slugs; each starts with a lowercase letter, then
