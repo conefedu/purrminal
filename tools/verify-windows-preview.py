@@ -69,9 +69,19 @@ FORMATS = (("io", (IO_OLD, NO_GUI)), ("geometry", (IO, SIZE, NO_GUI)),
            ("staged-cli", (IO, SIZE, CLI, NO_GUI)))
 
 
-def receipt_lines(lines):
+def labeled_lines(lines, keys):
     return [line for line in lines if ":" in line and
-            line.partition(":")[0].strip().casefold() in RECEIPT_KEYS]
+            line.partition(":")[0].strip().casefold() in keys]
+
+
+def check_field(lines, key, expected):
+    matches = labeled_lines(lines, {key.casefold()})
+    prefix = key + ": "
+    if len(matches) == 1 and matches[0].startswith(prefix):
+        value = matches[0][len(prefix):]
+        if (value.lower() if key == "EXE SHA-256" else value) == expected:
+            return
+    raise ValueError(f"missing, ambiguous or mismatched build-info field: {key}")
 
 
 def check_receipts(builder, metadata, minimum):
@@ -79,11 +89,11 @@ def check_receipts(builder, metadata, minimum):
     # Detect missing, duplicate, upgraded, conflicting or unfamiliar assertions.
     literals = [line[1:-1] for line in (s.strip() for s in builder.splitlines())
                 if line.startswith("'") and line.endswith("'")]
-    from_source = sorted(receipt_lines(literals))
+    from_source = sorted(labeled_lines(literals, RECEIPT_KEYS))
     for rank, (name, expected) in enumerate(FORMATS):
         if from_source != sorted(expected):
             continue
-        if sorted(receipt_lines(metadata)) != from_source:
+        if sorted(labeled_lines(metadata, RECEIPT_KEYS)) != from_source:
             raise ValueError("missing, ambiguous or mismatched native acceptance receipt")
         if rank < [fmt for fmt, _ in FORMATS].index(minimum):
             raise ValueError(f"reviewed builder does not provide requested {minimum} receipt")
@@ -129,12 +139,7 @@ def verify(path, commit, sha256, minimum="io", *, installed_exe=None):
             for key, expected in (("Repository", REPOSITORY), ("Commit", commit),
                                   ("Source revision", f"{REPOSITORY}/tree/{commit}"),
                                   ("Target", TARGET), ("EXE SHA-256", exe_hash)):
-                prefix = key + ": "
-                values = [line[len(prefix):] for line in lines if line.startswith(prefix)]
-                if key == "EXE SHA-256":
-                    values = [v.lower() for v in values]
-                if values != [expected]:
-                    raise ValueError(f"missing, ambiguous or mismatched build-info field: {key}")
+                check_field(lines, key, expected)
             for name, source in SOURCE_FILES.items():
                 blob = git("cat-file", "blob", f"{commit}:{source}")
                 # The packager copies text from a native checkout: Git may convert EOLs.

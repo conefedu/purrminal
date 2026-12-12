@@ -135,6 +135,22 @@ class PreviewChecks(unittest.TestCase):
         self.files["build-info.txt"] = self.metadata(target="i686-pc-windows-msvc")
         self.run_check("field: Target")
 
+    def test_required_fields_must_be_unambiguous(self):
+        for key, extra in (("Repository", "repository: different"),
+                           ("Commit", " Commit: " + "a" * 40),
+                           ("Source revision", "Source revision : other"),
+                           ("Target", "Target:i686-pc-windows-msvc"),
+                           ("EXE SHA-256", " exe sha-256:\t" + "0" * 64)):
+            with self.subTest(key=key):
+                self.files["build-info.txt"] = self.metadata() + (extra + "\r\n").encode()
+                self.run_check(f"field: {key}")
+
+    def test_required_fields_keep_canonical_spelling_and_allow_other_metadata(self):
+        self.files["build-info.txt"] = self.metadata().replace(b"Target: ", b"target: ")
+        self.run_check("field: Target")
+        self.files["build-info.txt"] = self.metadata() + b"FXC SHA-256: other\r\ncommit-hash: compiler\r\n"
+        self.run_check()
+
     def test_missing_or_inconsistent_native_receipts(self):
         for record in self.receipts:
             with self.subTest(missing=record):
