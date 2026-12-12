@@ -196,10 +196,13 @@ saving a font change; a newer build reopening that file then uses English.
 When returning to the newer build, reopen the untouched original, not the
 copy saved by the older build.
 
-When saving a loaded config at the current schema, builds with this safeguard
-carry forward unrecognized top-level keys and direct keys under `[appearance]`.
-It does not preserve comments or formatting, merge profile arrays or other
-known tables, or fix older binaries. Keep a separate copy for rollback anyway.
+In this build, **Save changes** refuses to overwrite a file if it detects a
+change on disk. When saving a loaded `version = 1` file, Purrminal keeps
+the values of unknown keys at the top level or directly under `[appearance]`,
+`[terminal]` or the global `[ssh]` table. This safeguard does not cover unknown
+fields inside known arrays or subtables such as `[profiles.options]`. Comments
+and formatting are not preserved. Older builds may lack this safeguard, so
+test with a copy.
 
 回退测试应隔离配置、会话和最近使用记录。先确认旧版支持上面的四个环境变量；无法确认时，用独立的操作系统账户测试。
 如需测试会话恢复，将存档复制到临时目录中的 `session.toml`，在临时配置中开启会话恢复，并在命令中设置 `PURRMINAL_NO_RESTORE=0`。
@@ -207,8 +210,10 @@ known tables, or fix older binaries. Keep a separate copy for rollback anyway.
 即使两版都使用 `version = 1`，旧版保存时也可能丢弃不认识的配置项。
 例如，不支持界面语言设置的旧版保存字号后，可能移除 `appearance.language`，
 新版随后打开这份副本会退回英文。切回新版时，请使用未被旧版保存过的原文件。
-当前版本保存同一配置版本时会保留顶层及 `[appearance]` 下不认识的键，但不会保留注释和格式，
-也不会合并配置列表或其他已识别的子表。
+在本版中点击**保存更改**时，如果检测到磁盘上的文件已变动，Purrminal 会拒绝覆盖。
+如果加载的是 `version = 1` 文件，应用会保留文件顶层以及 `[appearance]`、`[terminal]`
+和全局 `[ssh]` 表第一层的未知键及其值。已识别的数组或子表（如 `[profiles.options]`）
+内的未知字段不在保护范围内，注释和格式也不会保留。旧版可能没有这项保护，请用副本测试。
 
 ### Keyboard, panes and profiles / 键盘、分屏与配置
 
