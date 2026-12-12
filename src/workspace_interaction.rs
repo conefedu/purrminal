@@ -21,6 +21,21 @@ fn live_shortcut_label(matcher: &Matcher, id: &str) -> Option<String> {
 #[path = "workspace_interaction/shortcut_label_tests.rs"]
 mod shortcut_label_tests;
 
+fn palette_profiles(config: &Config) -> impl Iterator<Item = &Profile> {
+    let profiles = &config.profiles;
+    let mut by_id: Vec<_> = (0..profiles.len()).collect();
+    by_id.sort_unstable_by_key(|&row| &profiles[row].id);
+    let mut conflicts = vec![false; profiles.len()];
+    for pair in by_id.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if profiles[a].id == profiles[b].id {
+            conflicts[a] = true;
+            conflicts[b] = true;
+        }
+    }
+    profiles.iter().zip(conflicts).filter_map(|(p, duplicate)| (!duplicate).then_some(p))
+}
+
 /// Interface colors for this layer, read live from the design system tokens
 /// (`design::tk()`), so a UI theme switch restyles palette, menus and toasts too.
 #[allow(non_snake_case)]
@@ -450,6 +465,7 @@ impl Workspace {
             let enabled = match a {
                 Action::DuplicateTab => duplicate == Some(Ok(())),
                 Action::ReopenTab => !self.ix.closed.is_empty(),
+                Action::ToggleLastTab => self.tabs.has_last_tab(),
                 Action::WidenPane | Action::NarrowPane | Action::TallerPane | Action::ShorterPane => self.pane_resize_plan(*a).is_some(),
                 Action::Copy => self.active_terminal().is_some(),
                 _ => true,
@@ -482,10 +498,7 @@ impl Workspace {
             }
         }
         items.extend(self.named_palette_rows(save_layout_target));
-        for p in &self.config.profiles {
-            if self.config.profile(&p.id).is_none() {
-                continue;
-            }
+        for p in palette_profiles(&self.config) {
             let (kind, detail) = match &p.kind {
                 purrminal_config::ProfileKind::Local(o) => {
                     ("local", if o.command.is_empty() { "default shell".to_string() } else { o.command.clone() })
@@ -1609,6 +1622,32 @@ mod named_layout_row_tests {
             assert_eq!(mixed.detail, review);
             assert_eq!(local.detail, open);
             assert!(mixed.enabled && local.enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod palette_profile_tests {
+    use super::{Config, Profile, palette_profiles};
+
+    #[test]
+    fn palette_profiles_match_unique_id_resolution_in_saved_order() {
+        for size in [0, 1, 8, 64, 65, 256] {
+            let mut config = Config::default();
+            config.profiles.clear();
+            for i in 0..size {
+                let mut p = Profile::default_local();
+                p.id = match i {
+                    0 | 4 | 63 => "重复".into(),
+                    1 | 64 => "A".into(),
+                    2 => "a".into(),
+                    3 => String::new(),
+                    _ => i.to_string(),
+                };
+                config.profiles.push(p);
+            }
+            let expected = config.profiles.iter().filter(|p| config.profile(&p.id).is_some());
+            assert!(palette_profiles(&config).eq(expected), "size {size}");
         }
     }
 }

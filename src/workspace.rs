@@ -380,6 +380,7 @@ impl Workspace {
             _sftp_events: None,
         };
         ws.apply_seed(seed, window, cx);
+        ws.tabs.clear_last_tab();
         if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
             ws.home = true;
         }
@@ -1394,6 +1395,11 @@ impl Workspace {
                 self.tabs.previous();
                 self.focus_active(window, cx);
             }
+            Action::ToggleLastTab => {
+                if self.tabs.toggle_last() {
+                    self.focus_active(window, cx);
+                }
+            }
             Action::MoveTabLeft => {
                 let before = self.tab_order();
                 self.tabs.move_active_left();
@@ -1911,7 +1917,7 @@ impl Workspace {
                 Some(action) => {
                     cx.stop_propagation();
                     let moves_focus = matches!(action, Action::NewWindow | Action::DuplicateTab | Action::Settings | Action::ProfileSelector | Action::Search
-                        | Action::Workbench | Action::CommandPalette | Action::RenameTab);
+                        | Action::Workbench | Action::CommandPalette | Action::RenameTab | Action::ToggleLastTab);
                     // Settings holds focus while the PTY is hidden. Do not
                     // activate terminal shortcuts in a pane the user cannot see.
                     if (!settings_open || allowed_in_settings(action))

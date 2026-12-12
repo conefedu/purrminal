@@ -12,6 +12,7 @@ pub enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    ToggleLastTab,
     MoveTabLeft,
     MoveTabRight,
     /// 0-based tab index.
@@ -82,6 +83,7 @@ impl Action {
             Action::CloseTab => "close-tab".into(),
             Action::NextTab => "next-tab".into(),
             Action::PreviousTab => "previous-tab".into(),
+            Action::ToggleLastTab => "toggle-last-tab".into(),
             Action::MoveTabLeft => "move-tab-left".into(),
             Action::MoveTabRight => "move-tab-right".into(),
             Action::SelectTab(i) => format!("tab-{}", i + 1),
@@ -156,6 +158,7 @@ pub const ALL: &[Action] = &[
     Action::CloseTab,
     Action::NextTab,
     Action::PreviousTab,
+    Action::ToggleLastTab,
     Action::MoveTabLeft,
     Action::MoveTabRight,
     Action::Copy,
@@ -288,6 +291,7 @@ impl Action {
             Action::CloseTab => ("Close tab", "Tabs", "close remove 关闭 标签"),
             Action::NextTab => ("Next tab", "Tabs", "switch forward 下一个 标签"),
             Action::PreviousTab => ("Previous tab", "Tabs", "switch back 上一个 标签"),
+            Action::ToggleLastTab => ("Toggle last tab", "Tabs", "switch back last active recent 上次使用 最近 标签页"),
             Action::MoveTabLeft => ("Move tab left", "Tabs", "reorder 左移 标签"),
             Action::MoveTabRight => ("Move tab right", "Tabs", "reorder 右移 标签"),
             Action::SelectTab(_) => ("Select tab", "Tabs", "选择 标签"),
@@ -354,6 +358,23 @@ mod tests {
             assert_eq!(Action::from_id(id), None);
         }
         assert_eq!(Action::from_id("bogus"), None);
+    }
+
+    #[test]
+    fn toggle_last_tab_uses_only_the_configured_shortcut() {
+        use purrminal_config::{Config, import::import_tabby_yaml};
+        use purrminal_keymap::{Keystroke, MatchResult, Matcher, Platform};
+
+        let id = "toggle-last-tab";
+        let imported = import_tabby_yaml("version: 8\nhotkeys: {toggle-last-tab: [[F17, F18]]}\n").unwrap();
+        assert_eq!(Action::from_id(id), Some(Action::ToggleLastTab));
+        assert!(ALL.contains(&Action::ToggleLastTab));
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOS] {
+            assert!(effective_keymap(&Config::default(), platform).get(id).is_empty());
+            let mut matcher = Matcher::new(effective_keymap(&imported.config, platform));
+            assert_eq!(matcher.push(Keystroke::parse("F17").unwrap()), MatchResult::Pending);
+            assert_eq!(matcher.push(Keystroke::parse("F18").unwrap()), MatchResult::Action(id.into()));
+        }
     }
 
     #[test]

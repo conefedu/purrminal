@@ -5,6 +5,7 @@
 pub struct TabModel<T> {
     tabs: Vec<T>,
     active: usize,
+    last: Option<usize>,
     /// Pinned tabs always occupy the first `pinned` slots.
     pinned: usize,
     /// Tabby `appearance.cycleTabs`: wrap around at the ends.
@@ -13,7 +14,7 @@ pub struct TabModel<T> {
 
 impl<T> Default for TabModel<T> {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, pinned: 0, cycle: true }
+        Self { tabs: Vec::new(), active: 0, last: None, pinned: 0, cycle: true }
     }
 }
 
@@ -50,6 +51,7 @@ impl<T> TabModel<T> {
     /// New tabs never land inside the pinned group.
     pub fn open(&mut self, tab: T) -> usize {
         let at = if self.tabs.is_empty() { 0 } else { (self.active + 1).max(self.pinned) };
+        self.last = self.active_index();
         self.tabs.insert(at, tab);
         self.active = at;
         at
@@ -61,6 +63,8 @@ impl<T> TabModel<T> {
             return None;
         }
         let t = self.tabs.remove(i);
+        self.last = self.last.filter(|&last| i != last && i != self.active)
+            .map(|last| if i < last { last - 1 } else { last });
         if i < self.pinned {
             self.pinned -= 1;
         }
@@ -78,11 +82,26 @@ impl<T> TabModel<T> {
 
     pub fn select(&mut self, i: usize) -> bool {
         if i < self.tabs.len() {
-            self.active = i;
+            if self.active != i {
+                self.last = Some(self.active);
+                self.active = i;
+            }
             true
         } else {
             false
         }
+    }
+
+    pub fn has_last_tab(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn clear_last_tab(&mut self) {
+        self.last = None;
+    }
+
+    pub fn toggle_last(&mut self) -> bool {
+        self.last.is_some_and(|i| self.select(i))
     }
 
     pub fn next(&mut self) {
@@ -91,9 +110,9 @@ impl<T> TabModel<T> {
             return;
         }
         if self.active + 1 < n {
-            self.active += 1;
+            self.select(self.active + 1);
         } else if self.cycle {
-            self.active = 0;
+            self.select(0);
         }
     }
 
@@ -103,9 +122,9 @@ impl<T> TabModel<T> {
             return;
         }
         if self.active > 0 {
-            self.active -= 1;
+            self.select(self.active - 1);
         } else if self.cycle {
-            self.active = n - 1;
+            self.select(n - 1);
         }
     }
 
@@ -146,18 +165,7 @@ impl<T> TabModel<T> {
         if to == from {
             return Some(from);
         }
-        let active_was = self.active;
-        let t = self.tabs.remove(from);
-        self.tabs.insert(to, t);
-        self.active = if active_was == from {
-            to
-        } else if from < active_was && to >= active_was {
-            active_was - 1
-        } else if from > active_was && to <= active_was {
-            active_was + 1
-        } else {
-            active_was
-        };
+        self.relocate(from, to);
         Some(to)
     }
 
@@ -173,27 +181,25 @@ impl<T> TabModel<T> {
         if i >= self.tabs.len() || self.is_pinned(i) == pinned {
             return (i < self.tabs.len()).then_some(i);
         }
-        if pinned {
-            // Grow the zone first so move_to may cross into it.
-            let to = self.pinned;
-            let active_was = self.active;
-            let t = self.tabs.remove(i);
-            self.tabs.insert(to, t);
+        let to = if pinned {
             self.pinned += 1;
-            self.active = Self::shift_active(active_was, i, to);
-            Some(to)
+            self.pinned - 1
         } else {
-            let to = self.pinned - 1;
-            let active_was = self.active;
-            let t = self.tabs.remove(i);
-            self.tabs.insert(to, t);
             self.pinned -= 1;
-            self.active = Self::shift_active(active_was, i, to);
-            Some(to)
-        }
+            self.pinned
+        };
+        self.relocate(i, to);
+        Some(to)
     }
 
-    fn shift_active(active: usize, from: usize, to: usize) -> usize {
+    fn relocate(&mut self, from: usize, to: usize) {
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = Self::shift_index(self.active, from, to);
+        self.last = self.last.map(|i| Self::shift_index(i, from, to));
+    }
+
+    fn shift_index(active: usize, from: usize, to: usize) -> usize {
         if active == from {
             to
         } else if from < active && to >= active {
@@ -282,6 +288,56 @@ mod tests {
         m.previous();
         assert_eq!(m.active_index(), Some(0));
         assert!(!m.select(7));
+    }
+
+    #[test]
+    fn last_tab_follows_real_switches_not_adjacent_slots_or_refocus() {
+        let mut m = model(4);
+        assert!(m.select(0));
+        assert!(m.select(0));
+        assert!(!m.select(9));
+        m.cycle = false;
+        m.previous();
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&3));
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&0));
+        m.next();
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&0));
+        m.open(9);
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&0));
+        m.clear_last_tab();
+        assert!(!m.toggle_last());
+    }
+
+    #[test]
+    fn last_tab_survives_reorder_and_pinning_but_never_reuses_a_closed_slot() {
+        let mut m = model(5);
+        m.select(1);
+        m.move_to(4, 0);
+        m.set_pinned(2, true);
+        m.set_pinned(1, true);
+        m.set_pinned(0, false);
+        assert_eq!(order(&m), [4, 1, 0, 2, 3]);
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&4));
+        m.close(1);
+        assert!(!m.has_last_tab());
+        assert!(!m.toggle_last());
+        m.select(3);
+        m.select(1);
+        m.close(0);
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&3));
+        m.close_active();
+        assert!(!m.toggle_last());
+        let mut single = model(1);
+        single.next();
+        assert!(!single.toggle_last());
+        single.close_active();
+        assert!(!single.toggle_last());
     }
 
     #[test]

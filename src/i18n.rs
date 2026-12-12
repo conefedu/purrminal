@@ -715,6 +715,7 @@ impl Locale {
             "Next tab" => "下一标签页",
             "Switch to the next tab" => "切换到下一标签页",
             "Previous tab" => "上一标签页",
+            "Toggle last tab" => "切换到上次使用的标签页",
             "Switch to the previous tab" => "切换到上一标签页",
             "Preferences" => "偏好设置",
             "Open Settings" => "打开设置",
