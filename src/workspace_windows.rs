@@ -583,6 +583,7 @@ impl Workspace {
     fn detach_tab(&mut self, i: usize, cx: &mut Context<Self>) -> Option<TabTransfer> {
         let pinned = self.tabs.is_pinned(i);
         let tab = self.tabs.close(i)?;
+        self.observe_named_review_source();
         if self.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab.id) {
             self.ix.rename = None;
         }
@@ -638,6 +639,7 @@ impl Workspace {
             index = self.tabs.set_pinned(index, true).unwrap_or(index);
         }
         self.tabs.select(index);
+        self.observe_named_review_source();
         self.ix.tab_born.insert(tab_id, Instant::now());
         self.sync_broadcast(cx);
         self.sync_window_title(window, cx);

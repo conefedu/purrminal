@@ -583,6 +583,7 @@ impl Workspace {
                         // The click already moved GPUI focus; compare pane identity.
                         this.matcher.reset();
                         t.focused = id;
+                        this.observe_named_review_source();
                         this.sync_window_title(window, cx);
                     }
                 }
@@ -907,6 +908,7 @@ impl Workspace {
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.observe_named_review_source();
         drop(self.named_layout_pending.take());
         self.bell_context_since = Instant::now();
         if self.bell_cue.is_some_and(|(pane, _)| !self.is_terminal_pointer_target(pane)) {
@@ -2111,6 +2113,7 @@ impl Workspace {
                         this.close_gallery(window, cx);
                         this.tabs.select(index);
                         if ev.click_count() == 2 && !this.ix.rename.as_ref().is_some_and(|r| r.tab_id == tab_id) {
+                            this.observe_named_review_source();
                             this.begin_rename(tab_id, window, cx);
                             return;
                         }
