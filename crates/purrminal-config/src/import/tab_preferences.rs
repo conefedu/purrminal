@@ -38,9 +38,10 @@ impl TabPreferences<'_> {
         lookup(self.globals, &[self.provider, key])
     }
 
-    pub(super) fn fixed_title(&self) -> Result<bool, ()> {
+    pub(super) fn fixed_title(&self, default: bool) -> Result<bool, ()> {
         match self.field("disableDynamicTitle")? {
-            None | Some(Value::Null) => Ok(false),
+            None => Ok(default),
+            Some(Value::Null) => Ok(false),
             Some(Value::Bool(v)) => Ok(*v),
             _ => Err(()),
         }

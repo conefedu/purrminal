@@ -295,3 +295,99 @@ profiles:
         assert!(warnings.contains(expected), "{warnings}");
     }
 }
+
+#[test]
+fn ssh_titles_follow_profile_direct_group_then_provider_not_endpoint_options() {
+    let (cfg, warnings) = import(r#"version: 8
+profileDefaults:
+  ssh: {disableDynamicTitle: true, options: {host: fixture.invalid}}
+groups:
+  - {id: direct, name: Office, defaults: {ssh: {disableDynamicTitle: false}}}
+  - {id: child, parentGroupId: direct}
+  - {id: reset, defaults: {ssh: {disableDynamicTitle: null}}}
+  - {id: pinned, defaults: {ssh: {disableDynamicTitle: true}}}
+profiles:
+  - {type: ssh, id: global}
+  - {type: ssh, id: grouped, group: direct}
+  - {type: ssh, id: own, group: direct, disableDynamicTitle: true}
+  - {type: ssh, id: allow, group: pinned, disableDynamicTitle: false}
+  - {type: ssh, id: clear, group: pinned, disableDynamicTitle: null}
+  - {type: ssh, id: reset, group: reset}
+  - {type: ssh, id: no-ancestors, group: child}
+  - {type: ssh, id: by-name, group: Office}
+  - {type: ssh, id: wrong-layer, options: {disableDynamicTitle: false}}
+"#);
+    for (id, fixed) in [
+        ("global", true), ("grouped", false), ("own", true),
+        ("allow", false), ("clear", false), ("reset", false),
+        ("no-ancestors", true), ("by-name", true), ("wrong-layer", true),
+        ("local:default", false),
+    ] {
+        assert_eq!(cfg.profile(id).unwrap().disable_dynamic_title, fixed, "{id}");
+    }
+    assert!(warnings.is_empty(), "{warnings}");
+}
+
+#[test]
+fn ssh_title_ignores_discarded_groups_without_changing_legacy_endpoints() {
+    let body = r#"profileDefaults: {ssh: {disableDynamicTitle: false}}
+groups:
+  - id: lab
+    name: Other
+    defaults: {ssh: {disableDynamicTitle: true, options: {host: direct.invalid, port: 2201}}}
+profiles: [{type: ssh, id: host, group: lab}]
+"#;
+    for (version, modern) in [("version: 4\n", false), ("version: 5\n", true), ("", true)] {
+        let (cfg, warnings) = import(&format!("{version}{body}"));
+        let profile = cfg.profile("host").unwrap();
+        assert_eq!(profile.disable_dynamic_title, modern, "{version}");
+        let purrminal_config::ProfileKind::Ssh(ssh) = &profile.kind else { panic!() };
+        assert_eq!((ssh.host.as_str(), ssh.port), ("direct.invalid", 2201));
+        assert_eq!(warnings.contains("some SSH defaults were not inherited"), !modern);
+    }
+}
+
+#[test]
+fn ssh_title_diagnostics_are_effective_only_and_keep_other_default_warnings() {
+    let (cfg, warnings) = import(r#"version: 8
+profileDefaults: {ssh: {disableDynamicTitle: UNREADABLE_FIXTURE, options: {host: fixture.invalid}}}
+groups:
+  - {id: clear, defaults: {ssh: {disableDynamicTitle: false}}}
+  - {id: extra, defaults: {ssh: {disableDynamicTitle: true, options: {disableDynamicTitle: false}}}}
+profiles:
+  - {type: ssh, id: invalid}
+  - {type: ssh, id: masked, group: clear}
+  - {type: ssh, id: reset, disableDynamicTitle: null}
+  - {type: ssh, id: extra, name: Unsupported, group: extra}
+"#);
+    assert!(cfg.profile("invalid").unwrap().disable_dynamic_title);
+    assert!(!cfg.profile("masked").unwrap().disable_dynamic_title);
+    assert!(!cfg.profile("reset").unwrap().disable_dynamic_title);
+    assert!(cfg.profile("extra").unwrap().disable_dynamic_title);
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    assert!(warnings.contains("ssh profile at source row 1: disableDynamicTitle"), "{warnings}");
+    assert!(warnings.contains(r#"profile "Unsupported": some SSH defaults were not inherited"#), "{warnings}");
+}
+
+#[test]
+fn ssh_title_distinguishes_missing_from_null_and_explicit_dynamic_defaults() {
+    for (defaults, fixed) in [
+        ("{}", true), ("{disableDynamicTitle: null}", false), ("{disableDynamicTitle: false}", false),
+    ] {
+        let (cfg, warnings) = import(&format!(
+            "version: 8\nprofileDefaults: {{ssh: {defaults}}}\nprofiles: [{{type: ssh, id: host, options: {{host: fixture.invalid}}}}]\n"
+        ));
+        assert!(warnings.is_empty(), "{warnings}");
+        assert_eq!(cfg.profile("host").unwrap().disable_dynamic_title, fixed, "{defaults}");
+    }
+}
+
+#[test]
+fn legacy_ssh_connections_still_reject_non_endpoint_defaults() {
+    let yaml = r#"version: 2
+profileDefaults: {ssh: {disableDynamicTitle: true}}
+ssh: {connections: [{name: Legacy, host: fixture.invalid}]}
+"#;
+    let result = purrminal_config::import::import_tabby_yaml(yaml);
+    assert!(matches!(result, Err(purrminal_config::ConfigError::LegacyTabbySource(_))));
+}

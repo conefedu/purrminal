@@ -332,25 +332,32 @@ const SSH_ENDPOINT_KEYS: [&str; 3] = ["host", "user", "port"];
 // Pre-v3 connections keep their stricter, endpoint-only policy: a
 // name-based jump in a legacy default is not a modern profile ID.
 fn has_other_ssh_defaults(layer: &Value) -> bool {
-    unhandled_ssh_defaults(layer, |_| false)
+    unhandled_ssh_defaults(layer, SshDefaults::EndpointOnly)
 }
 
-fn unhandled_ssh_defaults(layer: &Value, handles_additional: impl Fn(&str) -> bool) -> bool {
+enum SshDefaults {
+    EndpointOnly,
+    Transport,
+    Profile,
+}
+
+fn unhandled_ssh_defaults(layer: &Value, scope: SshDefaults) -> bool {
     let Some(fields) = layer.as_mapping() else {
         return !layer.is_null();
     };
-    fields.iter().any(|(key, value)| {
-        if key.as_str() == Some("options") {
-            if let Some(options) = value.as_mapping() {
-                options.keys().any(|key| {
-                    !key.as_str().is_some_and(|s| SSH_ENDPOINT_KEYS.contains(&s) || handles_additional(s))
-                })
-            } else {
-                !value.is_null()
-            }
-        } else {
-            true
+    fields.iter().any(|(key, value)| match key.as_str() {
+        Some("disableDynamicTitle") => !matches!(scope, SshDefaults::Profile),
+        Some("options") => {
+            let Some(options) = value.as_mapping() else { return !value.is_null() };
+            options.keys().any(|key| match key.as_str() {
+                Some(k) if SSH_ENDPOINT_KEYS.contains(&k) => false,
+                Some(k) if !matches!(scope, SshDefaults::EndpointOnly) => {
+                    k != "term" && !ssh_route::KEYS.contains(&k) && !ssh_auth::KEYS.contains(&k)
+                }
+                _ => true,
+            })
         }
+        _ => true,
     })
 }
 
@@ -883,8 +890,17 @@ impl Importer {
                     }
                     let group = group_id.and_then(|id| source_groups.get(id)).map(|&(group, _)| group);
                     ssh_route::check_sources(i + 1, p, group, global)?;
-                    let options = self.ssh(p, &name, group.and_then(|g| get(g, "defaults.ssh")),
-                        global.and_then(|g| get(g, "ssh")), i + 1)?;
+                    let group_defaults = group.and_then(|g| get(g, "defaults.ssh"));
+                    let global_defaults = global.and_then(|g| get(g, "ssh"));
+                    let scope = if defaults_group_id.is_some() { SshDefaults::Profile } else { SshDefaults::Transport };
+                    if group_defaults.is_some_and(|g| unhandled_ssh_defaults(g, scope))
+                        || global_defaults.is_some_and(|g| unhandled_ssh_defaults(g, SshDefaults::Profile))
+                    {
+                        self.warn(format!(
+                            "profile {name:?}: some SSH defaults were not inherited; review settings before connecting"
+                        ));
+                    }
+                    let options = self.ssh(p, group_defaults, global_defaults, i + 1)?;
                     if options.jump_host.is_some() && p.get("options").and_then(|o| o.get("jumpHost")).is_none() {
                         // Do not guess whether an old by-name default denotes
                         // a modern ID even if an unrelated row happens to match.
@@ -962,14 +978,10 @@ impl Importer {
                 globals: global,
                 uncertain_group,
             };
-            if ty == "local" || serial_or_telnet {
-                prof.disable_dynamic_title = preferences.fixed_title().unwrap_or_else(|()| {
-                    self.warn(format!("{ty} profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
-                    true
-                });
-            } else if let Some(x) = b(p, "disableDynamicTitle") {
-                prof.disable_dynamic_title = x;
-            }
+            prof.disable_dynamic_title = preferences.fixed_title(prof.disable_dynamic_title).unwrap_or_else(|()| {
+                self.warn(format!("{ty} profile at source row {}: disableDynamicTitle could not be read; keeping the profile title. Set the flag explicitly to true or false in a copy of the YAML", i + 1));
+                true
+            });
             if ty == "local" {
                 prof.behavior_on_session_end = preferences.session_end().unwrap_or_else(|()| {
                     self.warn(format!("local profile at source row {}: behaviorOnSessionEnd is unreadable or unsupported for a local shell; keeping the ended tab open. Set auto, keep or close explicitly in a copy of the YAML", i + 1));
@@ -999,18 +1011,11 @@ impl Importer {
     fn ssh(
         &mut self,
         p: &Value,
-        name: &str,
         group_defaults: Option<&Value>,
         global_defaults: Option<&Value>,
         row: usize,
     ) -> Result<SshOptions, ConfigError> {
         let d = SshOptions::default();
-        if [group_defaults, global_defaults].into_iter().flatten().any(|l| unhandled_ssh_defaults(l,
-            |k| k == "term" || ssh_route::KEYS.contains(&k) || ssh_auth::KEYS.contains(&k))) {
-            self.warn(format!(
-                "profile {name:?}: some SSH defaults were not inherited; review settings before connecting"
-            ));
-        }
         let endpoint = ProfileOptionFields {
             layers: [Some(p), group_defaults, global_defaults]
                 .map(|layer| layer.and_then(|l| l.get("options"))),
