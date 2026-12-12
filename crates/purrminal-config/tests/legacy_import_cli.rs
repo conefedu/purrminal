@@ -182,3 +182,48 @@ serial:
     let src = "version: 3\nprofiles: [{type: local, id: current}]\nserial: {connections: [{port: PRIVATE_STALE}]}";
     assert!(!import_tabby_yaml(src).unwrap().config.to_toml_string().unwrap().contains("PRIVATE_STALE"));
 }
+
+#[test]
+fn pre_v5_serial_options_ignore_discarded_group_defaults() {
+    use purrminal_config::{Parity, SerialOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let body = r#"profileDefaults:
+  serial: {options: {port: global-device, baudrate: 9600, parity: odd}}
+groups:
+  - id: Desk
+    name: Elsewhere
+    defaults:
+      serial: {options: {port: group-device, baudrate: 57600, parity: even}}
+profiles:
+  - {id: inherited, type: serial, group: Desk}
+  - {id: other, type: telnet, group: desk, options: {host: fixture.invalid}}
+"#;
+    let flat = "serial: {connections: [{name: Cable, group: Desk, port: fixed-device}]}";
+    for (header, extra, modern) in [
+        ("version: 4\n", "", false),
+        ("version: 2\n", flat, false),
+        ("", flat, false),
+        ("version: 5\n", "", true),
+        ("", "", true),
+    ] {
+        let yaml = format!("{header}{body}{extra}");
+        fs::write(tmp.path().join("old.yaml"), &yaml).unwrap();
+        let out = invoke(tmp.path(), "-");
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        let cfg = Config::from_toml_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let (port, baudrate, parity) = if modern {
+            ("group-device", 57600, Parity::Even)
+        } else {
+            ("global-device", 9600, Parity::Odd)
+        };
+        let device = |port: &str| ProfileKind::Serial(SerialOptions {
+            port: port.into(), baudrate, parity, ..Default::default()
+        });
+        assert_eq!(cfg.profile("inherited").unwrap().kind, device(port), "{yaml}");
+        assert_eq!(cfg.profile("other").unwrap().group.as_deref(), Some("imported:desk"));
+        if !extra.is_empty() {
+            let cable = cfg.profiles.iter().find(|p| p.name == "Cable").unwrap();
+            assert_eq!(cable.kind, device("fixed-device"));
+        }
+    }
+}

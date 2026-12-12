@@ -928,7 +928,7 @@ impl Importer {
                     ProfileKind::Ssh(options)
                 }
                 "serial" => {
-                    let group = defaults("serial", p.get("group").and_then(Value::as_str));
+                    let group = defaults("serial", defaults_group_id);
                     let layers = [Some(p), group, global.and_then(|g| g.get("serial"))]
                         .map(|layer| layer.and_then(|l| l.get("options")));
                     let (options, review) = self.serial(ProfileOptionFields {
