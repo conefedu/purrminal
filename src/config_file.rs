@@ -28,6 +28,7 @@ pub(crate) enum SaveFailure {
     Blocked,
     Changed,
     Busy,
+    UnsupportedEdit,
     Other,
 }
 
@@ -36,6 +37,7 @@ impl From<ConfigError> for SaveFailure {
         match error {
             ConfigError::Changed => Self::Changed,
             ConfigError::SaveBusy => Self::Busy,
+            ConfigError::UnsupportedEdit => Self::UnsupportedEdit,
             _ => Self::Other,
         }
     }
@@ -48,6 +50,7 @@ impl SaveFailure {
             Self::Blocked => "Save unavailable",
             Self::Changed => "The settings file changed on disk. Your changes are temporary. Restart Purrminal to load the latest file.",
             Self::Busy => "Another Purrminal process is saving settings. Try again.",
+            Self::UnsupportedEdit => "This edit would discard unsupported fields. Use a compatible version to save it.",
             Self::Other => "Check that the settings folder is writable, then try again.",
         }
     }
@@ -215,6 +218,24 @@ mod tests {
         assert_eq!(actual.profiles, original.profiles);
         assert_eq!(actual.hotkeys, original.hotkeys);
         assert_eq!(actual.appearance.font_size, config.appearance.font_size);
+    }
+
+    #[test]
+    fn unsupported_profile_edits_do_not_advance_the_shared_save_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let text = "version = 1\nprofiles = [{id='1', name='Test', type='local', options={future='private'}}]\n";
+        fs::write(&path, text).unwrap();
+        let (mut config, file) = ConfigFile::load(Some(path.clone()));
+        let mut edited = config.clone();
+        edited.profiles[0].favorite = true;
+        assert_eq!(file.clone().save(&edited), Err(SaveFailure::UnsupportedEdit));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        edit_font(&mut config);
+        file.save(&config).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table["profiles"][0]["options"]["future"].as_str(), Some("private"));
+        assert_eq!(Config::load(&path).unwrap(), config);
     }
 
     #[test]

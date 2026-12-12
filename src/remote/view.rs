@@ -1108,6 +1108,7 @@ impl RemoteHub {
             Changed if draft => l10n.t("Settings changed on disk. Note your edits before restarting."),
             Changed => l10n.t("Settings changed on disk. Restart to reload."),
             Busy => l10n.t("Settings are being saved elsewhere; try again"),
+            UnsupportedEdit => l10n.t("This edit would discard unsupported fields. Use a compatible version to save it."),
             Other => l10n.t("Check settings folder permissions and retry."),
         };
         let tc = tk();

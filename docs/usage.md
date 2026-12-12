@@ -199,10 +199,11 @@ copy saved by the older build.
 In this build, **Save changes** refuses to overwrite a file if it detects a
 change on disk. When saving a loaded `version = 1` file, Purrminal keeps
 the values of unknown keys at the top level or directly under `[appearance]`,
-`[terminal]` or the global `[ssh]` table. This safeguard does not cover unknown
-fields inside known arrays or subtables such as `[profiles.options]`. Comments
-and formatting are not preserved. Older builds may lack this safeguard, so
-test with a copy.
+`[terminal]` or the global `[ssh]` table. If a profile, group or custom color
+scheme contains unknown fields, Purrminal preserves that entire list when
+saving unrelated changes. Editing any entry in that list blocks the whole
+save to avoid losing those fields. Use a compatible build to edit the list.
+Comments and formatting are not preserved. Test older builds with a copy.
 
 回退测试应隔离配置、会话和最近使用记录。先确认旧版支持上面的四个环境变量；无法确认时，用独立的操作系统账户测试。
 如需测试会话恢复，将存档复制到临时目录中的 `session.toml`，在临时配置中开启会话恢复，并在命令中设置 `PURRMINAL_NO_RESTORE=0`。
@@ -212,8 +213,9 @@ test with a copy.
 新版随后打开这份副本会退回英文。切回新版时，请使用未被旧版保存过的原文件。
 在本版中点击**保存更改**时，如果检测到磁盘上的文件已变动，Purrminal 会拒绝覆盖。
 如果加载的是 `version = 1` 文件，应用会保留文件顶层以及 `[appearance]`、`[terminal]`
-和全局 `[ssh]` 表第一层的未知键及其值。已识别的数组或子表（如 `[profiles.options]`）
-内的未知字段不在保护范围内，注释和格式也不会保留。旧版可能没有这项保护，请用副本测试。
+和全局 `[ssh]` 表第一层的未知键及其值。如果连接配置、分组或自定义配色方案含有未知字段，
+保存其他改动时会保留对应的整个列表。为避免丢失这些字段，只要改动了该列表中的任意项目，
+本次保存就会被拒绝。请使用兼容版本编辑该列表。注释和格式不会保留，请用副本测试旧版。
 
 ### Keyboard, panes and profiles / 键盘、分屏与配置
 

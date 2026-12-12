@@ -38,6 +38,8 @@ pub enum ConfigError {
     Changed,
     #[error("Another Purrminal process is saving settings. Try again.")]
     SaveBusy,
+    #[error("This edit would discard unsupported fields. Use a compatible version to save it.")]
+    UnsupportedEdit,
     #[error("config version {0} is newer than this build supports ({CURRENT_VERSION})")]
     TooNew(i64),
     #[error("settings version must be a non-negative integer")]
@@ -171,7 +173,8 @@ impl Config {
 
     /// Compare the current file with the loaded or last saved snapshot before
     /// replacing it. For current-schema snapshots, retain unknown keys directly
-    /// at the root or in appearance, terminal and ssh, not inside known arrays.
+    /// at the root or in appearance, terminal and ssh. Retain opaque profile,
+    /// group and palette lists as a whole, refusing edits to those lists.
     /// Return the exact new snapshot on success.
     pub fn save_if_unchanged(
         &self,
@@ -246,7 +249,32 @@ impl Config {
         // model, not the edited one: a recognized Option may now be cleared.
         let old = Self::from_versioned_table(original.clone(), version)
             .map_err(|_| ConfigError::Changed)?;
+        let collections = [
+            ("profiles", old.profiles == self.profiles),
+            ("groups", old.groups == self.groups),
+            (
+                "custom_color_schemes",
+                old.appearance.custom_color_schemes == self.appearance.custom_color_schemes,
+            ),
+        ];
         let mut known = toml::Table::try_from(old)?;
+        let mut protected = Vec::new();
+        for (key, unchanged) in collections {
+            let Some(raw) = collection_table(&mut original, key).and_then(|t| t.remove(key)) else {
+                continue;
+            };
+            let model = collection_table(&mut known, key)
+                .and_then(|t| t.get(key))
+                .ok_or(ConfigError::Changed)?;
+            let scope = if key == "profiles" { RowScope::Profiles } else { RowScope::Other };
+            if has_unrecognized_keys(&raw, model, scope) {
+                if !unchanged {
+                    return Err(ConfigError::UnsupportedEdit);
+                }
+                protected.push((key, raw));
+            }
+        }
+
         fn take_table(table: &mut toml::Table, key: &str) -> toml::Table {
             match table.remove(key) {
                 Some(toml::Value::Table(table)) => table,
@@ -261,12 +289,20 @@ impl Config {
         });
         original.retain(|key, _| !known.contains_key(key));
 
-        if original.is_empty() && sections.iter().all(|(_, fields)| fields.is_empty()) {
+        if protected.is_empty()
+            && original.is_empty()
+            && sections.iter().all(|(_, fields)| fields.is_empty())
+        {
             return Ok(self.to_toml_string()?);
         }
 
         // Treat unknown values as opaque; do not merge known tables or arrays.
         let mut saved = toml::Table::try_from(self)?;
+        for (key, rows) in protected {
+            collection_table(&mut saved, key)
+                .ok_or(ConfigError::Changed)?
+                .insert(key.into(), rows);
+        }
         for (name, fields) in sections {
             if fields.is_empty() {
                 continue;
@@ -460,6 +496,50 @@ impl CustomColorScheme {
             cursor: s.cursor.to_string(),
             colors: s.colors.iter().map(|c| c.to_string()).collect(),
         }
+    }
+}
+
+fn collection_table<'a>(root: &'a mut toml::Table, key: &str) -> Option<&'a mut toml::Table> {
+    if key == "custom_color_schemes" {
+        root.get_mut("appearance")?.as_table_mut()
+    } else {
+        Some(root)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowScope {
+    Profiles,
+    Profile,
+    TelnetOptions,
+    Other,
+}
+
+fn has_unrecognized_keys(raw: &toml::Value, model: &toml::Value, scope: RowScope) -> bool {
+    use toml::Value;
+    match (raw, model) {
+        (Value::Table(source), Value::Table(known)) => source.iter().any(|(key, value)| {
+            let Some(field) = known.get(key) else {
+                // Explicit defaults for these fields are skipped by Serialize.
+                return !matches!((scope, key.as_str()),
+                    (RowScope::Profile, "tags" | "favorite") | (RowScope::TelnetOptions, "output_mode")
+                );
+            };
+            let next = match (scope, key.as_str()) {
+                (RowScope::Profile, "options")
+                    if known.get("type").and_then(Value::as_str) == Some("telnet") =>
+                    RowScope::TelnetOptions,
+                _ => RowScope::Other,
+            };
+            has_unrecognized_keys(value, field, next)
+        }),
+        (Value::Array(source), Value::Array(known)) => {
+            let row = if matches!(scope, RowScope::Profiles) { RowScope::Profile } else { RowScope::Other };
+            source.len() != known.len()
+                || source.iter().zip(known).any(|(a, b)| has_unrecognized_keys(a, b, row))
+        }
+        (Value::Table(_) | Value::Array(_), _) => true,
+        _ => false,
     }
 }
 

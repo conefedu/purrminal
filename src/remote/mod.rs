@@ -812,6 +812,7 @@ impl RemoteHub {
                     crate::config_file::SaveFailure::Blocked => self.translator().t("Saved for this session only (settings file is read-only)"),
                     crate::config_file::SaveFailure::Changed => self.translator().t("Settings file changed on disk; change kept for this session"),
                     crate::config_file::SaveFailure::Busy => self.translator().t("Settings are being saved elsewhere; try again"),
+                    crate::config_file::SaveFailure::UnsupportedEdit => self.translator().t("Unsupported fields would be lost; changes are temporary"),
                     crate::config_file::SaveFailure::Other => self.translator().t("Could not write the settings file"),
                 };
                 self.flash(msg);

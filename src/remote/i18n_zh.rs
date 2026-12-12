@@ -187,6 +187,8 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("Server refused request", "服务器拒绝了请求"),
     ("Session ended", "会话已结束"),
     ("Sessions", "会话数"),
+    ("This edit would discard unsupported fields. Use a compatible version to save it.", "这次更改会丢失当前版本不支持的字段，请改用兼容版本保存。"),
+    ("Unsupported fields would be lost; changes are temporary", "保存会丢失不支持的字段，更改仅在本次运行中生效"),
     ("Settings are being saved elsewhere; try again", "设置正在别处保存，请重试"),
     ("Settings changed on disk. Note your edits before restarting.", "磁盘上的设置已变更，请先记下修改内容再重启。"),
     ("Settings changed on disk. Restart to reload.", "磁盘上的设置已变更，请重启以重新加载。"),

@@ -464,6 +464,8 @@ impl Locale {
                 "设置文件已被外部修改。更改仅在本次运行中生效。请重启 Purrminal 以加载最新设置。",
             "Another Purrminal process is saving settings. Try again." =>
                 "另一个 Purrminal 进程正在保存设置，请稍后重试。",
+            "This edit would discard unsupported fields. Use a compatible version to save it." =>
+                "这次更改会丢失当前版本不支持的字段，请改用兼容版本保存。",
             "Check that the settings folder is writable, then try again." =>
                 "请检查设置文件所在的文件夹是否可写，然后重试。",
             "Waiting for file..." => "正在等待选择文件…",
@@ -1021,6 +1023,17 @@ mod tests {
         assert_eq!(Locale::English.text(message), "Another Purrminal process is saving settings. Try again.");
         assert_eq!(ConfigError::SaveBusy.to_string(), message);
         assert_eq!(Locale::SimplifiedChinese.text(message), "另一个 Purrminal 进程正在保存设置，请稍后重试。");
+    }
+
+    #[cfg(feature = "settings-ui")]
+    #[test]
+    fn unsupported_edits_have_a_distinct_save_message_in_both_languages() {
+        use crate::config_file::SaveFailure;
+        use purrminal_config::ConfigError;
+
+        let message = SaveFailure::from(ConfigError::UnsupportedEdit).message();
+        assert_eq!(Locale::English.text(message), ConfigError::UnsupportedEdit.to_string());
+        assert_eq!(Locale::SimplifiedChinese.text(message), "这次更改会丢失当前版本不支持的字段，请改用兼容版本保存。");
     }
 
     #[test]
