@@ -620,8 +620,11 @@ impl Importer {
             if let Some(x) = b(t, "ligatures") {
                 a.ligatures = x;
             }
-            if let Some(x) = b(t, "cursorBlink") {
-                a.cursor_blink = x;
+            // Tabby defaults a missing leaf to true; xterm treats explicit null as off.
+            match t.get("cursorBlink") {
+                Some(Value::Bool(blink)) => a.cursor_blink = *blink,
+                Some(Value::Null) => a.cursor_blink = false,
+                _ => {}
             }
             if let Some(x) = b(t, "hideTabIndex") {
                 a.hide_tab_index = x;

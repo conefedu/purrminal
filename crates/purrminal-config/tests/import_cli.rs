@@ -98,6 +98,35 @@ fn tabby_cursor_import_accepts_the_xterm_bar_spelling() {
 }
 
 #[test]
+fn tabby_cursor_blink_distinguishes_a_missing_preference_from_null() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (fields, expected) in [
+        ("", true),
+        ("cursorBlink: true", true),
+        ("cursorBlink: false", false),
+        ("cursorBlink: null", false),
+        ("cursorBlink: 'false'", true),
+    ] {
+        let yaml = format!("terminal: {{{fields}}}\n");
+        fs::write(&source, &yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{fields}: {:?}", output.stderr);
+        assert!(output.stderr.is_empty(), "{fields}: {:?}", output.stderr);
+        let config = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&output.stdout).unwrap(),
+        ).unwrap();
+        assert_eq!(config.appearance.cursor_blink, expected, "{fields}");
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn legacy_root_language_is_preserved_as_an_explicit_string() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.yaml");
