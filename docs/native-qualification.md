@@ -18,3 +18,19 @@ GitHub 使用[推送差异来匹配路径](https://docs.github.com/en/actions/re
 **怎样确认通过：** 保存推送的完整 SHA。在 Actions 中按该 SHA 和开发分支找三个不同的 `push` 运行，而不是取每个平台最近一次绿色记录。逐一核对工作流路径、事件 SHA、运行 ID、尝试次数和各验收步骤的实际结果。记录失败、忽略及平台提前返回的用例；跳过的作业不是通过。任一平台缺失或失败，只报告部分验收，不要[重跑旧提交](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)充数。将三个运行链接和结果写入普通文档，不要为记录结果再次改动标记。本次验收不覆盖 Windows/macOS 桌面输入法、Wayland、正式安装包、签名或发布。
 
 改动触发规则前可在本地运行 `python3 tools/check-native-qualification.py`（需 PyYAML）。首次引入标记时加 `--before <变更前的干净源码目录>`，还会确认三个原有作业保持原样。
+
+### 离线核对同一提交的三份运行记录
+
+从独立可信的 GitHub 记录取得已审查的 40 位小写提交 SHA 和三个运行 ID。将各自的
+[运行详情](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run)
+（`GET /repos/conefedu/purrminal/actions/runs/{run_id}`）和[对应尝试的作业清单](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+（同一路径后加 `/attempts/{run_attempt}/jobs`）的原始 JSON 分别保存为 `<pilot>.run.json`、`<pilot>.jobs.json`。
+`<pilot>` 依次为 `linux-native-pilot`、`windows-preview-pilot`、`macos-native-pilot`。在含该提交和所需对象的可信源码库运行（回执检查和合成测试要求 Git 支持 `--no-lazy-fetch`，缺少对象时停止，不自动补取）：
+
+```sh
+python3 -B tools/check-native-qualification.py --commit "$reviewed_commit" --receipts "$receipt_dir"
+```
+
+这只核对六个文件是否与该提交的工作流及彼此一致，不联网、不启动作业。要求运行记录包含与本地提交一致的 `head_commit.tree_id`，且 `repository` 和 `head_repository` 都是公开项目 `conefedu/purrminal`（ID `1485449005`）。每个平台须有独立的成功推送运行，运行与作业的尝试号必须一致；仅失败时才运行的三项诊断应为跳过，其余步骤都须成功。
+旧提交只核对当时的步骤。输出不是签名或执行证明；仍需从 GitHub 核验来源和日志，按上表检查实际回执、跳过的测试及验收范围。
+维护者可用 `python3 -B tools/test-native-qualification.py` 运行离线合成回归。
