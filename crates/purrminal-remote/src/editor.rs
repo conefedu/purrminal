@@ -17,6 +17,19 @@ pub fn cycle_baud_preset(text: &str, delta: i32) -> u32 {
     BAUD_PRESETS[(index + delta.rem_euclid(count as i32) as usize) % count]
 }
 
+const DATA_BITS: [&str; 4] = ["5", "6", "7", "8"];
+
+pub fn cycle_data_bits(text: &str, delta: i32) -> &str {
+    if delta == 0 {
+        return text;
+    }
+    let count = DATA_BITS.len();
+    let current = text.trim();
+    let start = DATA_BITS.iter().position(|&bits| bits == current)
+        .unwrap_or(if delta > 0 { count - 1 } else { 0 });
+    DATA_BITS[(start + delta.rem_euclid(count as i32) as usize) % count]
+}
+
 pub fn cycle_serial_parity(current: Parity, delta: i32) -> Parity {
     use Parity::{Even, Mark, None, Odd, Space};
     const CHOICES: [Parity; 3] = [None, Even, Odd];
@@ -356,7 +369,7 @@ impl Draft {
                 if !self.baud.trim().parse::<u32>().is_ok_and(|b| b > 0) {
                     err(Field::Baud, "a positive number".into());
                 }
-                if !matches!(self.databits.trim(), "5" | "6" | "7" | "8") {
+                if !DATA_BITS.contains(&self.databits.trim()) {
                     err(Field::DataBits, "5, 6, 7 or 8".into());
                 }
             }
@@ -607,6 +620,26 @@ mod tests {
         for text in ["", "fast", "12345", "4294967296", " 115200 "] {
             assert_eq!(cycle_baud_preset(text, -1), 57_600);
             assert_eq!(cycle_baud_preset(text, 1), 230_400);
+        }
+    }
+
+    #[test]
+    fn data_bits_allow_manual_input_and_arrows_only_step_through_supported_widths() {
+        let mut draft = Draft::new(DraftKind::Serial);
+        assert_eq!(draft.text(Field::DataBits), Some("8"));
+        *draft.text_mut(Field::DataBits).unwrap() = " 7 ".into();
+        assert_eq!(cycle_data_bits(&draft.databits, 1), "8");
+        for (current, left, right) in [("5", "8", "6"), ("6", "5", "7"), ("7", "6", "8"), ("8", "7", "5")] {
+            assert_eq!(cycle_data_bits(current, -1), left);
+            assert_eq!(cycle_data_bits(current, 1), right);
+        }
+        for text in ["", "0", "9", " 255 ", "07", "7x", "７"] {
+            assert_eq!(cycle_data_bits(text, 0), text);
+            assert_eq!(cycle_data_bits(text, -1), "8");
+            assert_eq!(cycle_data_bits(text, 1), "5");
+            for delta in [i32::MIN, -4, 4, i32::MAX] {
+                assert!(matches!(cycle_data_bits(text, delta), "5" | "6" | "7" | "8"));
+            }
         }
     }
 

@@ -142,10 +142,13 @@ pub struct EditState {
 }
 
 impl EditState {
-    /// Arrow keys, Space and the two pointer buttons share this draft-only edit.
     fn step_transport_choice(&mut self, field: Field, delta: i32) -> bool {
-        use purrminal_remote::editor::{cycle_serial_parity, cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
+        use purrminal_remote::editor::{cycle_data_bits, cycle_serial_parity, cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
         match field {
+            Field::DataBits => {
+                self.draft.databits = cycle_data_bits(self.buffer.text(), delta).to_owned();
+                self.buffer = FieldInput::draft(field, &self.draft.databits);
+            }
             Field::StopBits => self.draft.stopbits = cycle_stop_bits(self.draft.stopbits, delta),
             Field::Parity => self.draft.parity = cycle_serial_parity(self.draft.parity, delta),
             Field::FlowControl => self.draft.serial_flow = self.draft.serial_flow.step(delta),
@@ -271,6 +274,40 @@ mod profile_write_tests {
             let reopened = Config::load(&path).unwrap();
             assert_eq!(reopened.profile("rig"), Some(&expected));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn data_bits_arrows_correct_the_focused_text_without_saving_or_changing_other_options() {
+        use purrminal_config::import::import_tabby_yaml;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        import_tabby_yaml("profiles:\n  - {type: serial, id: rig, name: Rig, options: {port: fixture, baudrate: 9600, databits: 9, stopbits: 2, parity: even, xon: true}}")
+            .unwrap().config.save(&path).unwrap();
+        let (current, file) = ConfigFile::load(Some(path.clone()));
+        let mut expected = current.profile("rig").unwrap().clone();
+        let mut edit = editor(Draft::from_profile(&expected).unwrap(), &expected.name);
+        let before = fs::read(&path).unwrap();
+        assert!(edit.save(&current, &file).is_none());
+        assert_eq!(edit.draft.fields()[edit.field], Field::DataBits);
+        assert_eq!(edit.buffer.text(), "9");
+        assert_eq!(edit.draft.to_profile(&current), expected);
+        for (delta, value) in [(-1, "8"), (1, "5"), (1, "6")] {
+            assert!(edit.step_transport_choice(Field::DataBits, delta));
+            assert_eq!(edit.buffer.text(), value);
+            edit.sync_buffer();
+            assert_eq!(edit.draft.databits, value);
+            assert!(edit.draft.validate(&current).is_empty());
+        }
+        edit.buffer.backspace(false);
+        edit.buffer.insert("7", false);
+        edit.sync_buffer();
+        assert!(edit.step_transport_choice(Field::DataBits, -1));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let ProfileKind::Serial(options) = &mut expected.kind else { panic!("serial profile") };
+        options.databits = 6;
+        assert_eq!(edit.save(&current, &file).unwrap().1, expected);
+        assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));
     }
 
     #[::core::prelude::v1::test]
