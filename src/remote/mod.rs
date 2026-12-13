@@ -144,9 +144,10 @@ pub struct EditState {
 impl EditState {
     /// Arrow keys, Space and the two pointer buttons share this draft-only edit.
     fn step_transport_choice(&mut self, field: Field, delta: i32) -> bool {
-        use purrminal_remote::editor::{cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
+        use purrminal_remote::editor::{cycle_serial_parity, cycle_stop_bits, cycle_telnet_input_mode, cycle_telnet_output_mode};
         match field {
             Field::StopBits => self.draft.stopbits = cycle_stop_bits(self.draft.stopbits, delta),
+            Field::Parity => self.draft.parity = cycle_serial_parity(self.draft.parity, delta),
             Field::FlowControl => self.draft.serial_flow = self.draft.serial_flow.step(delta),
             Field::TelnetInputMode => self.draft.telnet_input_mode = cycle_telnet_input_mode(self.draft.telnet_input_mode, delta),
             Field::TelnetOutputMode => self.draft.telnet_output_mode = cycle_telnet_output_mode(self.draft.telnet_output_mode, delta),
@@ -299,6 +300,40 @@ mod profile_write_tests {
             options.stopbits = after;
             let (_, saved) = edit.save(&current, &file).unwrap();
             assert_eq!(saved, expected);
+            assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn imported_serial_parity_survives_rename_then_changes_only_on_save() {
+        use purrminal_config::{import::import_tabby_yaml, Parity};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (text, parity, delta, replacement) in [
+            ("mark", Parity::Mark, 1, Parity::None),
+            ("space", Parity::Space, -1, Parity::Odd),
+        ] {
+            let path = dir.path().join(format!("{text}.toml"));
+            let yaml = format!("profiles:\n  - {{type: serial, id: rig, name: Rig, options: {{port: fixture, parity: {text}, databits: 7, stopbits: 2, xoff: true}}}}");
+            import_tabby_yaml(&yaml).unwrap().config.save(&path).unwrap();
+            let (current, file) = ConfigFile::load(Some(path.clone()));
+            let mut expected = current.profile("rig").unwrap().clone();
+            let mut edit = editor(Draft::from_profile(&expected).unwrap(), "Renamed");
+            assert_eq!(edit.draft.parity, parity);
+            expected.name = "Renamed".into();
+            assert_eq!(edit.save(&current, &file).unwrap().1, expected);
+
+            let (current, file) = ConfigFile::load(Some(path.clone()));
+            assert_eq!(current.profile("rig"), Some(&expected));
+            let mut edit = editor(Draft::from_profile(&expected).unwrap(), &expected.name);
+            edit.field = edit.draft.fields().iter().position(|f| *f == Field::Parity).unwrap();
+            edit.buffer = FieldInput::draft(Field::Parity, "");
+            let before = fs::read(&path).unwrap();
+            assert!(edit.step_transport_choice(Field::Parity, delta));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let ProfileKind::Serial(options) = &mut expected.kind else { panic!("serial profile") };
+            options.parity = replacement;
+            assert_eq!(edit.save(&current, &file).unwrap().1, expected);
             assert_eq!(Config::load(&path).unwrap().profile("rig"), Some(&expected));
         }
     }
@@ -1317,12 +1352,6 @@ impl RemoteHub {
                 opts.extend(jump_candidates(config, edit.draft.id.as_deref()).into_iter().map(|(id, _)| id.to_string()));
                 let cur = opts.iter().position(|g| *g == edit.draft.jump_host).unwrap_or(0);
                 edit.draft.jump_host = opts[step(opts.len(), cur)].clone();
-            }
-            Field::Parity => {
-                use purrminal_config::Parity::*;
-                let opts = [None, Even, Odd, Mark, Space];
-                let cur = opts.iter().position(|a| *a == edit.draft.parity).unwrap_or(0);
-                edit.draft.parity = opts[step(opts.len(), cur)];
             }
             field if edit.step_transport_choice(field, delta) => self.short_edit_scroll.scroll_to_item(edit.field),
             Field::Baud => {

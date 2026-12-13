@@ -92,6 +92,13 @@ impl Translator {
         })
     }
 
+    pub(super) fn serial_parity_help(self, parity: Parity) -> &'static str {
+        self.t(match parity {
+            Parity::Mark | Parity::Space => "Unsupported parity. Choose None, Even or Odd to connect.",
+            Parity::None | Parity::Even | Parity::Odd => "Match the device’s parity.",
+        })
+    }
+
     pub(super) fn serial_flow_choice(self, mode: purrminal_remote::editor::SerialFlow) -> (&'static str, &'static str) {
         let (label, help) = match mode.flags() {
             (false, false, false) => ("Off", "No flow control."),
@@ -330,6 +337,13 @@ mod tests {
         ] {
             assert_eq!(en.serial_parity_label(parity), old_name);
             assert_eq!(zh.serial_parity_label(parity), localized);
+            if matches!(parity, Parity::Mark | Parity::Space) {
+                assert_eq!(en.serial_parity_help(parity), "Unsupported parity. Choose None, Even or Odd to connect.");
+                assert_eq!(zh.serial_parity_help(parity), "不支持此校验方式。连接前请选择无校验、偶校验或奇校验。");
+            } else {
+                assert_eq!(en.serial_parity_help(parity), "Match the device’s parity.");
+                assert_eq!(zh.serial_parity_help(parity), "请与设备的校验方式保持一致。");
+            }
         }
     }
 

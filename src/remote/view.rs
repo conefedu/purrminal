@@ -1473,7 +1473,6 @@ impl RemoteHub {
                 Some(a) => l10n.ssh_auth_label(a).into(),
             }),
             Field::JumpHost => choice(if d.jump_host.is_empty() { l10n.t("direct").into() } else { self.config.profile(&d.jump_host).map(|p| p.name.clone()).unwrap_or(d.jump_host.clone()) }),
-            Field::Parity => choice(l10n.serial_parity_label(d.parity).into()),
             _ => {
                 let text = if focused { edit.buffer.text().to_owned() } else { d.text(f).unwrap_or("").to_string() };
                 (text, false)
@@ -1500,6 +1499,12 @@ impl RemoteHub {
                 } else {
                     l10n.t("Match the device’s stop bits.")
                 };
+                (label(0), label(-1), label(1), help, help)
+            }
+            Field::Parity => {
+                let mode = edit.draft.parity;
+                let label = |delta| l10n.serial_parity_label(purrminal_remote::editor::cycle_serial_parity(mode, delta));
+                let help = l10n.serial_parity_help(mode);
                 (label(0), label(-1), label(1), help, help)
             }
             Field::FlowControl => {
@@ -1533,6 +1538,7 @@ impl RemoteHub {
         };
         let (prev_id, value_id, next_id) = match field {
             Field::StopBits => ("edit-stop-bits-prev", "edit-stop-bits-value", "edit-stop-bits-next"),
+            Field::Parity => ("edit-parity-prev", "edit-parity-value", "edit-parity-next"),
             Field::FlowControl => ("edit-flow-prev", "edit-flow-value", "edit-flow-next"),
             _ => ("edit-telnet-mode-prev", "edit-telnet-mode-value", "edit-telnet-mode-next"),
         };
@@ -1695,7 +1701,7 @@ impl RemoteHub {
             if *f == Field::SerialPort {
                 return self.serial_device_field(edit, i, compact_footer, short, cx);
             }
-            if matches!(f, Field::StopBits | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode) {
+            if matches!(f, Field::StopBits | Field::Parity | Field::FlowControl | Field::TelnetInputMode | Field::TelnetOutputMode) {
                 return self.transport_choice_field(edit, *f, i, compact_footer, short, cx);
             }
             let focused = i == edit.field;

@@ -17,6 +17,20 @@ pub fn cycle_baud_preset(text: &str, delta: i32) -> u32 {
     BAUD_PRESETS[(index + delta.rem_euclid(count as i32) as usize) % count]
 }
 
+pub fn cycle_serial_parity(current: Parity, delta: i32) -> Parity {
+    use Parity::{Even, Mark, None, Odd, Space};
+    const CHOICES: [Parity; 3] = [None, Even, Odd];
+    let start = match current {
+        None => 0,
+        Even => 1,
+        Odd => 2,
+        Mark | Space if delta == 0 => return current,
+        Mark | Space if delta > 0 => 2,
+        Mark | Space => 0,
+    };
+    CHOICES[(start + delta.rem_euclid(3) as usize) % 3]
+}
+
 pub fn cycle_stop_bits(current: StopBits, delta: i32) -> StopBits {
     use StopBits::{One, OnePointFive, Two};
     let start = match current {
@@ -593,6 +607,22 @@ mod tests {
         for text in ["", "fast", "12345", "4294967296", " 115200 "] {
             assert_eq!(cycle_baud_preset(text, -1), 57_600);
             assert_eq!(cycle_baud_preset(text, 1), 230_400);
+        }
+    }
+
+    #[test]
+    fn parity_preserves_imports_but_steps_only_through_openable_values() {
+        use Parity::{Even, Mark, None, Odd, Space};
+        for (current, left, right) in [
+            (None, Odd, Even), (Even, None, Odd), (Odd, Even, None),
+            (Mark, Odd, None), (Space, Odd, None),
+        ] {
+            assert_eq!(cycle_serial_parity(current, 0), current);
+            assert_eq!(cycle_serial_parity(current, -1), left);
+            assert_eq!(cycle_serial_parity(current, 1), right);
+            for delta in [i32::MIN, -3, 3, i32::MAX] {
+                assert!(matches!(cycle_serial_parity(current, delta), None | Even | Odd));
+            }
         }
     }
 

@@ -155,6 +155,8 @@ const ZH_TABLE: &[(&str, &str)] = &[
     ("Out", "出"),
     ("Owner", "所有者"),
     ("Parity", "校验位"),
+    ("Unsupported parity. Choose None, Even or Odd to connect.", "不支持此校验方式。连接前请选择无校验、偶校验或奇校验。"),
+    ("Match the device’s parity.", "请与设备的校验方式保持一致。"),
     ("Pass", "密码"),
     ("Passphrase", "口令"),
     ("Password required", "需要密码"),
