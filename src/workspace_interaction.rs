@@ -116,6 +116,12 @@ pub(super) struct Toast {
     presence: Presence,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PalettePress {
+    Row(usize, usize),
+    Source(Option<Source>),
+}
+
 pub(super) struct PaletteOverlay {
     pub model: Palette,
     pub entry: Entry,
@@ -124,8 +130,7 @@ pub(super) struct PaletteOverlay {
     pub pane: u64,
     /// Refresh may hide and restore Save, but cannot retarget it to another tab or name.
     save_layout_target: Option<(u64, String)>,
-    /// Mouse-down binds a visible position to its immutable catalog identity.
-    pressed: Option<(usize, usize)>,
+    pressed: Option<PalettePress>,
     /// XIM can unmark before GPUI receives the click that dismissed preedit.
     /// The first named command gesture following a mark cannot also launch.
     composition_accept_guard: bool,
@@ -137,6 +142,35 @@ pub(super) struct PaletteOverlay {
     layout_detail_offsets: HashMap<usize, usize>,
     /// Theme to restore if the palette closes without accepting a preview.
     theme_before: Option<PaletteTheme>,
+}
+
+impl PaletteOverlay {
+    fn selected_preview(&mut self, config: &Config) -> Option<PaletteTheme> {
+        let command = self.model.selected().filter(|item| item.enabled).map(|item| &item.command);
+        PaletteTheme::preview(config, &mut self.theme_before, command)
+    }
+
+    fn press_source(&mut self, source: Option<Source>, interactive: bool) {
+        self.pressed = (interactive && !self.presence.is_exiting() && !self.entry.composition.active())
+            .then_some(PalettePress::Source(source));
+    }
+
+    fn take_source_press(&mut self, source: Option<Source>, event: &ClickEvent) -> bool {
+        let pressed = self.pressed.take();
+        match event {
+            ClickEvent::Mouse(click) => click.down.button == MouseButton::Left
+                && click.up.button == MouseButton::Left
+                && pressed == Some(PalettePress::Source(source)),
+            ClickEvent::Keyboard(_) => true,
+        }
+    }
+
+    fn click_source(&mut self, source: Option<Source>, config: &Config) -> Option<PaletteTheme> {
+        if self.presence.is_exiting() || self.entry.composition.active() { return None; }
+        self.pressed = None;
+        self.model.set_filter(source);
+        self.selected_preview(config)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -648,8 +682,7 @@ impl Workspace {
 
     fn palette_preview_selected(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.ix.palette.as_mut() else { return };
-        let command = p.model.selected().map(|i| &i.command);
-        if let Some(theme) = PaletteTheme::preview(&self.config, &mut p.theme_before, command) {
+        if let Some(theme) = p.selected_preview(&self.config) {
             self.set_color_scheme(theme, cx);
         }
     }
@@ -860,9 +893,13 @@ impl Workspace {
         };
         let scope = p.model.scope();
         let counts = p.model.counts();
-        let mut chips = div().flex().flex_row().gap(px(4.)).flex_shrink_0();
-        // Scope chips: small cut-corner tabs in the design system's micro type.
-        let chip = move |label: String, active: bool, id: ElementId| {
+        let generation = self.ix.palette_generation;
+        let composing = p.entry.composition.active();
+        // GPUI carries a pending mouse-down across redraws by element ID.
+        let namespace: SharedString = format!("palette-{generation}-{}", u8::from(composing)).into();
+        let mut chips = div().id(namespace.clone()).flex().flex_row().gap(px(4.)).flex_shrink_0();
+        let chip = |label: String, source: Option<Source>, id: ElementId| {
+            let active = scope == source;
             let stroke = if active { c.accent } else { c.line_strong };
             dc::text_style(div(), typ::MICRO).id(id).relative().h(px(20.)).px(px(7.)).flex().items_center()
                 .bg(rgb(if active { c.accent_wash } else { c.sunken }))
@@ -872,23 +909,26 @@ impl Workspace {
                 .active(|d| d.bg(rgb(c.pressed)))
                 .child(dc::caps(label))
                 .child(dc::chamfer(Cuts::tab(cut::XS), Some(c.raised), Some(stroke), Some(c.text_faint)))
-        };
-        chips = chips.child(chip(locale.text("All").to_string(), scope.is_none(), "pal-chip-all".into())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(p) = this.ix.palette.as_mut() { p.pressed = None; p.model.set_filter(None); }
-                cx.notify();
-            })));
-        for (src, n) in counts {
-            chips = chips.child(chip(format!("{} {n}", src.sigil()), scope == Some(src),
-                ElementId::NamedInteger("pal-chip".into(), src as u64))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = this.ix.palette.as_mut() { p.pressed = None; p.model.set_filter(Some(src)); }
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, _| {
+                    if this.ix.palette_generation == generation && let Some(p) = this.ix.palette.as_mut() {
+                        p.press_source(source, !composing && this.ix.palette_focus.is_focused(window));
+                    }
+                }))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if this.ix.palette_generation != generation { return; }
+                    let Some(p) = this.ix.palette.as_mut() else { return };
+                    if !p.take_source_press(source, event) || composing || !this.ix.palette_focus.is_focused(window) { return; }
+                    if let Some(theme) = p.click_source(source, &this.config) {
+                        this.set_color_scheme(theme, cx);
+                    }
                     cx.notify();
-                })));
+                }))
+        };
+        chips = chips.child(chip(locale.text("All").to_string(), None, "pal-chip-all".into()));
+        for (src, n) in counts {
+            chips = chips.child(chip(format!("{} {n}", src.sigil()), Some(src),
+                ElementId::NamedInteger("pal-chip".into(), src as u64)));
         }
-        let generation = self.ix.palette_generation;
-        let composing = p.entry.composition.active();
-        let row_namespace: SharedString = format!("palette-{generation}-{}", u8::from(composing)).into();
         let hits = p.model.hits();
         let selected = p.model.selected_index().unwrap_or(0);
         let page = 9usize;
@@ -927,7 +967,7 @@ impl Workspace {
                 .when_some(theme_swatch, |d, sw| d.child(sw))
                 .when_some(item.shortcut.clone(), |d, sc| d.child(dc::keys(&sc)));
             let catalog_index = hit.item;
-            let row_id = ElementId::NamedInteger(row_namespace.clone(), catalog_index as u64);
+            let row_id = ElementId::NamedInteger(namespace.clone(), catalog_index as u64);
             let mut detail = p.model.display_detail(hit.item);
             if window.viewport_size().width <= px(640.)
                 && let Some(&start) = p.layout_detail_offsets.get(&catalog_index)
@@ -947,7 +987,7 @@ impl Workspace {
                             p.pressed = None;
                             if p.model.items()[catalog_index].command.is_named_layout()
                                 && std::mem::take(&mut p.composition_accept_guard) { return; }
-                            if !p.entry.composition.active() { p.pressed = Some((row, catalog_index)); }
+                            if !p.entry.composition.active() { p.pressed = Some(PalettePress::Row(row, catalog_index)); }
                         }
                     }))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -958,7 +998,7 @@ impl Workspace {
                             || p.model.hits().get(row).is_none_or(|hit| hit.item != catalog_index)
                         { return; }
                         let authorized = match ev {
-                            ClickEvent::Mouse(_) => pressed == Some((row, catalog_index)),
+                            ClickEvent::Mouse(_) => pressed == Some(PalettePress::Row(row, catalog_index)),
                             ClickEvent::Keyboard(_) => !p.model.items()[catalog_index].command.is_named_layout(),
                         };
                         if authorized && p.model.select(row) { this.palette_accept(window, cx); }
@@ -1687,8 +1727,101 @@ mod palette_profile_tests {
 
 #[cfg(test)]
 mod palette_theme_tests {
-    use super::{Config, PaletteCommand, PaletteTheme};
+    use super::{Config, Palette, PaletteCommand, PaletteItem, PaletteOverlay, PalettePress, PaletteTheme, Presence, Source};
+    use gpui::{ClickEvent, MouseButton, MouseClickEvent};
     use purrminal_config::ColorSchemeMode::{Auto, Dark, Light};
+
+    fn overlay() -> PaletteOverlay {
+        PaletteOverlay {
+            model: Palette::new(vec![
+                PaletteItem::new(Source::Action, "Settings", PaletteCommand::Action("settings".into())),
+                PaletteItem::new(Source::Theme, "Dracula", PaletteCommand::ApplyTheme("Dracula".into())),
+            ]),
+            entry: Default::default(),
+            presence: Presence::Shown,
+            pane: 1,
+            save_layout_target: None,
+            pressed: Some(PalettePress::Row(0, 0)),
+            composition_accept_guard: true,
+            enter_after_layout_revocation: true,
+            layout_detail_offsets: Default::default(),
+            theme_before: None,
+        }
+    }
+
+    #[test]
+    fn source_chip_requires_a_matching_uninterrupted_left_click() {
+        let source = Some(Source::Theme);
+        let mut p = overlay();
+        let click = ClickEvent::Mouse(MouseClickEvent::default());
+        assert!(!p.take_source_press(source, &click));
+        for target in [None, source] {
+            p.press_source(target, true);
+            assert!(p.take_source_press(target, &click));
+            assert!(!p.take_source_press(target, &click));
+        }
+        p.press_source(source, true);
+        assert!(!p.take_source_press(None, &click));
+        p.press_source(source, true);
+        let mut mixed = MouseClickEvent::default();
+        mixed.up.button = MouseButton::Right;
+        assert!(!p.take_source_press(source, &ClickEvent::Mouse(mixed)));
+        assert!(!p.take_source_press(source, &click));
+        p.press_source(source, true);
+        p.pressed = None;
+        assert!(!p.take_source_press(source, &click));
+        p.press_source(source, false);
+        assert!(!p.take_source_press(source, &click));
+        p.entry.composition.mark("你", None);
+        p.press_source(source, true);
+        p.entry.composition.clear();
+        assert!(!p.take_source_press(source, &click));
+        assert!(p.composition_accept_guard && p.enter_after_layout_revocation);
+    }
+
+    #[test]
+    fn source_chip_previews_the_selected_theme_and_restores_on_non_theme_or_empty_results() {
+        for mode in [Light, Dark, Auto] {
+            let mut config = Config::default();
+            config.appearance.color_scheme_mode = mode;
+            let original = config.clone();
+            let mut p = overlay();
+            p.click_source(Some(Source::Theme), &config).unwrap().apply(&mut config);
+            assert_eq!(PaletteTheme::effective_name(&config), "Dracula");
+            assert!(p.pressed.is_none());
+            assert!(p.composition_accept_guard && p.enter_after_layout_revocation);
+            assert!(p.click_source(None, &config).is_none());
+            assert_eq!(p.model.selected().unwrap().source, Source::Theme);
+            p.click_source(Some(Source::Action), &config).unwrap().apply(&mut config);
+            assert_eq!(config, original);
+            p.click_source(Some(Source::Theme), &config).unwrap().apply(&mut config);
+            p.click_source(Some(Source::Recent), &config).unwrap().apply(&mut config);
+            assert!(p.model.selected().is_none());
+            assert_eq!(config, original);
+            p.model.set_query("Dracula");
+            p.click_source(None, &config).unwrap().apply(&mut config);
+            assert_eq!(PaletteTheme::effective_name(&config), "Dracula");
+            p.theme_before.take().unwrap().apply(&mut config);
+            assert_eq!(config, original);
+        }
+    }
+
+    #[test]
+    fn source_chip_respects_typed_scope_composition_and_exit() {
+        let config = Config::default();
+        let mut p = overlay();
+        p.model.set_query(">Settings");
+        assert!(p.click_source(Some(Source::Theme), &config).is_none());
+        assert_eq!(p.model.scope(), Some(Source::Action));
+        assert_eq!(p.model.filter(), Some(Source::Theme));
+        p.entry.composition.mark("你", None);
+        assert!(p.click_source(None, &config).is_none());
+        assert_eq!(p.model.filter(), Some(Source::Theme));
+        p.entry = Default::default();
+        p.presence.exit(std::time::Instant::now());
+        assert!(p.click_source(None, &config).is_none());
+        assert_eq!(p.model.filter(), Some(Source::Theme));
+    }
 
     #[test]
     fn preview_cancel_and_accept_follow_the_active_slot_without_touching_profile_overrides() {
