@@ -62,8 +62,9 @@ class Lifecycle(unittest.TestCase):
                       p.SEAL: b"synthetic seal", p.RECORD: json.dumps(dict(
                           repository=p.REPO, commit=commit, target=arch, version="0.1.0",
                           cargo_lock_sha256=sha(source(commit, "Cargo.lock")), executable_sha256=sha(data),
-                          signature=p.LOCAL_SIGNATURE, channel="local-preview", sdk="fixture",
-                          cargo="cargo fixture", rustc="rustc fixture\nhost: " + arch)).encode()})
+                          signature=p.LOCAL_SIGNATURE, channel="local-preview", sdk="15.5",
+                          cargo="cargo 1.89.0",
+                          rustc=f"rustc 1.89.0\nbinary: rustc\nhost: {arch}\nrelease: 1.89.0")).encode()})
         path = self.root / (commit[:6] + ".zip")
         with zipfile.ZipFile(path, "w") as z:
             for name, contents in files.items():

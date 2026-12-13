@@ -30,6 +30,11 @@ sys.dont_write_bytecode = True
 spec.loader.exec_module(preview)
 
 
+def compiler_report(target, release="1.89.0"):
+    return (f"rustc {release} (aaaaaaaaa 2025-08-01)\nbinary: rustc\n"
+            f"host: {target}\nrelease: {release}\nLLVM version: 20.1.7")
+
+
 def image(cpu, kind=2):
     return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, 0, 0, 0, 0) + b"fixture only"
 
@@ -59,7 +64,7 @@ class MacPreview(unittest.TestCase):
                        "version": self.version, "commit": self.commit, "target": self.target,
                        "cargo_lock_sha256": sha(preview.source(self.commit, "Cargo.lock")),
                        "executable_sha256": sha(self.files[preview.BIN]), "signature": preview.LOCAL_SIGNATURE,
-                       "sdk": "fixture", "cargo": "cargo fixture", "rustc": f"rustc fixture\nhost: {self.target}"}
+                       "sdk": "15.5", "cargo": "cargo 1.89.0", "rustc": compiler_report(self.target)}
 
     def bundle(self, *, duplicate=False, bin_mode=stat.S_IFREG | 0o755):
         self.files[preview.RECORD] = json.dumps(self.record).encode()
@@ -84,12 +89,13 @@ class MacPreview(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
+            self.assertNotIn("PRIVATE", result.stderr + result.stdout)
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_cross_platform_reader_for_each_arch_and_independent_hash(self):
         for arch, (target, cpu) in preview.TARGETS.items():
             self.files[preview.BIN] = image(cpu)
-            self.record.update(target=target, rustc=f"rustc fixture\nhost: {target}", executable_sha256=sha(self.files[preview.BIN]))
+            self.record.update(target=target, rustc=compiler_report(target), executable_sha256=sha(self.files[preview.BIN]))
             self.bundle()
             self.check(arch=arch)
         self.check("ZIP SHA-256", digest="0" * 64)
@@ -100,14 +106,53 @@ class MacPreview(unittest.TestCase):
         for report in (None, "", other, f"{host}\n{host}", f"{other}\n{host}",
                        f"{host}\n{other}", f"{host}\n  HOST : x86_64-apple-darwin"):
             with self.subTest(report=report):
-                self.record["rustc"] = None if report is None else f"rustc fixture\n{report}"
+                self.record["rustc"] = None if report is None else compiler_report(self.target).replace(host, report)
                 self.bundle()
                 self.check("toolchain information")
+
+    def test_toolchain_captures_are_single_and_consistent(self):
+        host = f"host: {self.target}"
+        report = self.record["rustc"]
+        for field, values in (
+            ("rustc", [host, f"rustc 1.89.0\n{host}", report.splitlines()[0],
+                       report.replace("release: 1.89.0", "release: 1.87.0"),
+                       report + "\nrelease: 1.89.0", report + "\n RELEASE : PRIVATE",
+                       report + "\nrustc 1.89.1", report + "\n CARGO 1.89.1",
+                       report.replace("binary: rustc", "binary: other"), report + "\n BINARY : rustc",
+                       report.replace("2025-08-01)", "2025-08-01) rustc 1.90.0 (PRIVATE)")]),
+            ("cargo", ["cargo ", "cargo PRIVATE", "cargo 1.89.0\ncargo 1.87.0",
+                       "cargo 1.89.0 (vendor) cargo 1.87.0 (PRIVATE)"]),
+            ("sdk", ["15.5\n16.1", "PRIVATE", 15.5]),
+        ):
+            saved = self.record[field]
+            for bad in values:
+                with self.subTest(field=field, bad=bad):
+                    self.record[field] = bad
+                    self.bundle()
+                    self.check("toolchain information")
+            self.record[field] = saved
+
+    def test_release_requires_canonical_numbers_in_rustc_and_cargo(self):
+        for bad in ("01.2.3", "1.02.3", "1.2.03", "1.2.3-beta.02", "18446744073709551616.1.0"):
+            for field in ("rustc", "cargo"):
+                with self.subTest(field=field, bad=bad):
+                    self.record.update(rustc=compiler_report(self.target), cargo="cargo 1.89.0")
+                    self.record[field] = compiler_report(self.target, bad) if field == "rustc" else f"cargo {bad}"
+                    self.bundle()
+                    self.check("toolchain information")
+
+    def test_toolchain_captures_allow_different_releases_and_vendor_descriptions(self):
+        for release in ("1.91.0-beta.3", "1.91.0-nightly", "1.91.0-dev", "1.91.0-beta.02a+vendor.02",
+                        "1.91.0-18446744073709551616", "18446744073709551615.0.0"):
+            self.record.update(rustc=compiler_report(self.target, release),
+                               cargo="cargo 1.90.0 (bbbbbbbbb 2025-09-10) (vendor (build))", sdk="26.0.1")
+            self.bundle()
+            self.check()
 
     def test_ambiguous_rustc_host_stops_before_staging(self):
         out = self.root / "ambiguous-host"
         with self.assertRaisesRegex(ValueError, "Rust host"):
-            self.fake_build(out, rustc=f"rustc fixture\nhost: {self.target}\nhost: x86_64-apple-darwin")
+            self.fake_build(out, rustc=compiler_report(self.target) + "\nhost: x86_64-apple-darwin")
         self.assertFalse(out.exists())
 
     def test_architecture_not_just_label_or_digest(self):
@@ -156,9 +201,11 @@ class MacPreview(unittest.TestCase):
             if cmd[0] == "/usr/sbin/sysctl":
                 return "0"
             if cmd == ("rustc", "-vV"):
-                return rustc if rustc is not None else f"rustc fixture\nhost: {self.target}"
+                return rustc if rustc is not None else compiler_report(self.target)
             if cmd == ("cargo", "-V"):
-                return "cargo fixture"
+                return "cargo 1.89.0"
+            if cmd == ("xcrun", "--sdk", "macosx", "--show-sdk-version"):
+                return "15.5"
             if cmd[:2] == ("xcrun", "--sdk"):
                 return "fixture"
             if cmd[:3] == ("xcrun", "lipo", "-archs"):

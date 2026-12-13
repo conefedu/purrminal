@@ -81,11 +81,42 @@ def distinct_fields(pairs):
     return fields
 
 
-def rustc_host_matches(report, target):
-    if not isinstance(report, str):
+def banner_release(name, line):
+    if not isinstance(line, str) or not line.isprintable():
+        return None
+    match = re.fullmatch(name + r" ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+                         r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)( \(.+\))?", line)
+    if not match:
+        return None
+    core, _, prerelease = match[1].partition("+")[0].partition("-")
+    for part in core.split("."):
+        if (len(part) > 1 and part.startswith("0")) or len(part) > 20 or int(part) >= 2**64:
+            return None
+    if any(tag.isdigit() and tag.startswith("0") and len(tag) > 1 for tag in prerelease.split(".")):
+        return None
+    depth = 0
+    for char in match[2] or "":
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+        elif not depth and char != " ":
+            return None
+    return match[1] if not depth else None
+
+
+def rustc_report_matches(report, target):
+    if not isinstance(report, str) or not report:
         return False
-    hosts = [line for line in report.splitlines() if re.match(r"\s*host\s*:", line, re.IGNORECASE)]
-    return hosts == [f"host: {target}"]
+    lines = report.splitlines()
+    release = banner_release("rustc", lines[0])
+    if not release or any(re.match(r"\s*(?:rustc|cargo)(?:\s|$)", line, re.IGNORECASE) for line in lines[1:]):
+        return False
+    for name, value in (("host", target), ("release", release), ("binary", "rustc")):
+        fields = [line for line in lines[1:] if re.match(rf"\s*{name}\s*:", line, re.IGNORECASE)]
+        if fields != [f"{name}: {value}"]:
+            return False
+    return True
 
 
 def verify(path, commit, arch, expected):
@@ -124,9 +155,9 @@ def verify(path, commit, arch, expected):
                       "cargo_lock_sha256": hashlib.sha256(source(commit, "Cargo.lock")).hexdigest(),
                       "executable_sha256": image_hash, "channel": "local-preview", "signature": LOCAL_SIGNATURE}
             require(set(record) == set(fields) | {"sdk", "rustc", "cargo"}, "unexpected or missing build fields")
-            require(rustc_host_matches(record["rustc"], target)
-                    and isinstance(record["cargo"], str) and record["cargo"].startswith("cargo ")
-                    and isinstance(record["sdk"], str) and record["sdk"].strip(),
+            require(rustc_report_matches(record["rustc"], target)
+                    and banner_release("cargo", record["cargo"])
+                    and isinstance(record["sdk"], str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", record["sdk"]),
                     "missing or mismatched toolchain information")
             for key, value in fields.items():
                 require(record.get(key) == value, f"build record mismatch: {key}")
@@ -346,7 +377,7 @@ def build(commit, out):
     pin(commit)
     require(git("rev-parse", "HEAD").decode().strip() == commit, "HEAD differs from the reviewed commit")
     rust = output("rustc", "-vV")
-    require(rustc_host_matches(rust, target), "expected exactly one Rust host matching the native target")
+    require(rustc_report_matches(rust, target), "expected a Rust host and version matching the compiler report")
     sdk = output("xcrun", "--sdk", "macosx", "--show-sdk-version")
     for tool in ("metal", "metallib"):
         output("xcrun", "--sdk", "macosx", "--find", tool)
