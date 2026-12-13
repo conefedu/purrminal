@@ -30,7 +30,10 @@ python3 tools/cargo-notices.py --commit "$PIN" --crate-cache "$CACHE" \
 
 生成结果中的 `files` 仍只表示包内文件。`archive_review` 保留包内原文缺失的事实；`supplement` 单独记录上游提交、清单路径及补充文件的原路径、Git blob ID 和 SHA-256。只消除“未找到包级许可原文”这一项，其他复核项保持原样。如某个上游只有部分完整条款，则记录 `unverified_full_texts` 并保留 `upstream-full-texts-incomplete` 复核，不把找到原文等同于该包可以放行。上游仓库的声明不等于对仓库内每个文件的许可判定。
 
-目录中的 `archive_headers` 是另一类证据：按包名、版本、归档摘要及许可字段绑定，从已核验的 `.crate` 内指定 Rust 文件开头读取连续的 `//` 注释，保留换行并核对每段 SHA-256。清单按文件原路径单列这些摘要，原文同样存入 `texts/`。现收录 `pathfinder_geometry 0.5.1` 的 9 个文件头；它们不是整份包级许可，也不是来自已验证 Git 提交的补充文件，**不清除任何复核标记**。
+目录中的 `archive_headers` 从经过校验的 `.crate` 读取指定 Rust 源文件的文件头。按原路径核对每段 SHA-256，原始字节（包括换行）按摘要去重存入 `texts/`，**不清除任何复核标记**。
+
+- `pathfinder_geometry 0.5.1`：9 个连续 `//` 注释头；不是已核验的上游 Git 补充文件。
+- `zune-inflate 0.2.54`：3 个文件开头的块注释，共 2 份不同原文。仅允许这一核定的完整记录同时列出文件头和上游补充证据；仍缺 MIT 和 Apache-2.0 完整条款。旧版配套 ZIP 校验器不接受两类证据并列，请使用新版；新版仍可核对旧清单。
 
 **独立复核一条上游记录：** 从对应的公开上游取得列明的提交，在其检出目录中运行以下只读命令（`REV`、`MANIFEST`、`NOTICE` 取自对应记录）。检查清单和原文的 SHA-256、原文的 Git blob ID，并将清单与已核对摘要的 `.crate` 中 `Cargo.toml.orig` 的原始字节比对。
 

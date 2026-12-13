@@ -225,27 +225,47 @@ def supplement_review(info, ident):
     return reasons
 
 
+# Only the reviewed zune-inflate 0.2.54 row may combine these two evidence types.
+ZUNE_COMBINED_ROW = 'd6f74e8c194a696f402b472ab409b0e68cab501007756f0ecdb0adc220c4b9b9'
+
+
 def archive_headers(info):
     if 'archive_headers' not in info:
         return {}
     rows = info['archive_headers']
-    require(isinstance(rows, dict) and rows and 'supplement' not in info
-            and isinstance(info['review'], list) and 'no-package-license-text-detected' in info['review']
+    if 'supplement' in info:
+        raw = json.dumps(info, sort_keys=True, separators=(',', ':')).encode()
+        require(sha(raw) == ZUNE_COMBINED_ROW, 'unreviewed combined archive header evidence')
+    else:
+        require(isinstance(info['review'], list) and 'no-package-license-text-detected' in info['review'],
+                'archive header must retain review')
+    require(isinstance(rows, dict) and rows
             and all(safe_git_path(p) and p.startswith('src/') and p.endswith('.rs')
                     and isinstance(k, str) and HEX256.fullmatch(k) for p, k in rows.items()),
             'invalid archive header evidence')
     return rows
 
 
-def add_archive_headers(record, info, archive, files, get, blobs):
-    require(set(record) == {'name', 'version', 'crate_sha256', 'declaration', 'archive_headers'}
-            and record['crate_sha256'] == archive and record['declaration'] == info['license'],
+def block_header(data):
+    body, end, rest = data.partition(b'*/')
+    require(body.startswith((b'/*\n', b'/*\r\n')) and b'/*' not in body[2:] and end
+            and (not rest or rest.startswith((b'\n', b'\r\n'))), 'invalid archive block header')
+    return body + end + rest[:2 if rest.startswith(b'\r\n') else 1]
+
+
+def add_archive_headers(record, info, files, get, blobs):
+    combined = 'supplement' in info
+    require((combined or set(record) == {'name', 'version', 'crate_sha256', 'declaration', 'archive_headers'})
+            and record['crate_sha256'] == info['crate_sha256'] and record['declaration'] == info['license'],
             'archive header package mismatch')
     info['archive_headers'] = record['archive_headers']
-    for path, key in archive_headers(info).items():
+    for path, key in archive_headers(dict(info, name=record['name'], version=record['version'])).items():
         require(path in files, f'archive header source unavailable: {path}')
-        lines = get(path).splitlines(keepends=True)
-        header = b''.join(takewhile(lambda line: line.startswith(b'//'), lines))
+        data = get(path)
+        if combined:
+            header = block_header(data)
+        else:
+            header = b''.join(takewhile(lambda line: line.startswith(b'//'), data.splitlines(keepends=True)))
         require(header and sha(header) == key, f'archive header digest mismatch: {path}')
         blobs[key] = header
 
@@ -273,7 +293,7 @@ def crate_info(path, name, version, expected, blobs, supplement=None, supplement
 
             pkg = tomllib.loads(get('Cargo.toml').decode())['package']
             require((pkg['name'], pkg['version']) == (name, version), f'crate identity mismatch: {ident}')
-            info = package_info(pkg, files, get, blobs)
+            info = dict(source=REGISTRY, crate_sha256=expected, **package_info(pkg, files, get, blobs))
             # Save reviewers a lookup, but never fetch a URL or follow instructions
             # in the package. Only plain public GitHub coordinates may enter the ZIP.
             if info['review'] and '.cargo_vcs_info.json' in files:
@@ -286,15 +306,15 @@ def crate_info(path, name, version, expected, blobs, supplement=None, supplement
             if supplement is not None:
                 require((supplement['name'], supplement['version']) == (name, version),
                         f'different supplemental package identity: {ident}')
-                if 'archive_headers' in supplement:
-                    add_archive_headers(supplement, info, expected, files, get, blobs)
-                else:
+                if 'archive_headers' not in supplement or 'notices' in supplement:
                     require('.cargo_vcs_info.json' in files and 'Cargo.toml.orig' in files,
                             f'missing supplemental package identity: {ident}')
                     vcs = json.loads(get('.cargo_vcs_info.json'))
                     repo = supplement_upstream(pkg, vcs, supplement.get('repository_field', 'repository'))
                     add_supplement(supplement, info, expected, repo, vcs, get('Cargo.toml.orig'), supplement_root, blobs)
-            return {'source': REGISTRY, 'crate_sha256': expected, **info}
+                if 'archive_headers' in supplement:
+                    add_archive_headers(supplement, info, files, get, blobs)
+            return info
 
 
 def local_info(src, p, members, blobs):

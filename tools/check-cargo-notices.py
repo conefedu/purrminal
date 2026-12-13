@@ -144,6 +144,35 @@ class Checks(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 inventory.crate_info(path, 'example', '1.2.3', digest, {}, {**row, **bad}, self.work)
 
+    def test_block_header_stops_before_code_and_preserves_bytes(self):
+        header = b'/*\r\n * source notice\r\n */'
+        for suffix in (b'', b'\n', b'\r\n'):
+            body = header + suffix
+            self.assertEqual(inventory.block_header(body), body)
+            if suffix:
+                self.assertEqual(inventory.block_header(body + b'//! docs\nfn example() {}'), body)
+        for bad in (b'no header', b' /*\n */', b'/*\n', b'/*\n/* nested */\n */', header + b' fn example() {}'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inventory.block_header(bad)
+
+    def test_combined_evidence_binds_the_whole_reviewed_record(self):
+        data = inventory.load_supplement(inventory.ROOT)[0]['zune-inflate', '0.2.54']
+        supplement = dict(upstream=f"https://github.com/{data['repository']}/tree/{data['revision']}",
+                          package_manifest=data['manifest'], manifest_sha256=data['manifest_sha256'],
+                          repository_field=data['repository_field'], unverified_full_texts=data['unverified_full_texts'],
+                          files={r['path']: dict(sha256=r['sha256'], git_blob=r['git_blob']) for r in data['notices']})
+        row = dict(name=data['name'], version=data['version'], source=inventory.REGISTRY, files={},
+                   crate_sha256=data['crate_sha256'], license=data['declaration'], license_file=None,
+                   archive_review=['no-package-license-text-detected'], review=['upstream-full-texts-incomplete'],
+                   supplement=supplement, archive_headers=data['archive_headers'])
+        self.assertEqual(inventory.archive_headers(row), data['archive_headers'])
+        self.assertEqual(inventory.supplement_review(row, data['name']), row['review'])
+        for bad in (dict(review=[]), dict(name='other'), dict(crate_sha256='0' * 64),
+                    dict(archive_headers={'src/lib.rs': data['archive_headers']['src/lib.rs']}),
+                    dict(supplement=dict(supplement, unverified_full_texts=['MIT']))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inventory.archive_headers({**row, **bad})
+
     def supplemental_fixture(self, *, dirty=False, declaration=b'license="MIT"', orig=None):
         rev = 'b' * 40
         if orig is None:
@@ -285,9 +314,10 @@ class Checks(unittest.TestCase):
         referenced = set()
         for row in records.values():
             if 'archive_headers' in row:
-                self.assertNotIn('notices', row)
                 self.assertTrue(inventory.archive_headers({**row, 'review': ['no-package-license-text-detected']}))
-                continue
+                if 'notices' not in row:
+                    continue
+                self.assertTrue(row['unverified_full_texts'])
             for notice in row['notices']:
                 key = notice['sha256']
                 self.assertRegex(key, r'^[a-f0-9]{64}$')

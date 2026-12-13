@@ -616,6 +616,11 @@
       "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
       "manifest": "zune-inflate/Cargo.toml",
       "manifest_sha256": "a7e3d8fd82218e7f9f2172d41a048e4879abc81228589539e1ec750d72811f90",
+      "archive_headers": {
+        "src/encoder.rs": "82dadd3c4a4df0d55d055f78f0fbb14e2fc3f66516a45d57dbcc5aadf32ebbb0",
+        "src/encoder/fast_match_finder.rs": "46bf4a3cf8bcf22124b4404bd8a640d684399f3f3229a116594a64acae3b2091",
+        "src/lib.rs": "82dadd3c4a4df0d55d055f78f0fbb14e2fc3f66516a45d57dbcc5aadf32ebbb0"
+      },
       "declaration": "MIT OR Apache-2.0 OR Zlib",
       "notices": [
         {
