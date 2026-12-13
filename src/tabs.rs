@@ -193,8 +193,12 @@ impl<T> TabModel<T> {
     }
 
     fn relocate(&mut self, from: usize, to: usize) {
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
+        match from.abs_diff(to) {
+            0 => return,
+            1 => self.tabs.swap(from, to),
+            _ if from < to => self.tabs[from..=to].rotate_left(1),
+            _ => self.tabs[to..=from].rotate_right(1),
+        }
         self.active = Self::shift_index(self.active, from, to);
         self.last = self.last.map(|i| Self::shift_index(i, from, to));
     }
@@ -405,6 +409,31 @@ mod tests {
         assert_eq!(order(&m), vec![4, 3, 0, 1, 2]);
         assert_eq!(m.pinned_count(), 1);
         assert_eq!(m.active(), Some(&3));
+    }
+
+    #[test]
+    fn pin_changes_and_clamped_drags_keep_active_and_last_tabs() {
+        let mut m = model(8);
+        for i in 0..4 {
+            assert_eq!(m.set_pinned(i, true), Some(i));
+        }
+        m.select(3);
+        m.select(4);
+        assert_eq!(m.set_pinned(0, false), Some(3));
+        assert_eq!(m.set_pinned(7, true), Some(3));
+        assert_eq!(m.pinned_count(), 4);
+        assert_eq!(order(&m), [1, 2, 3, 7, 0, 4, 5, 6]);
+        assert_eq!(m.active(), Some(&4));
+        assert_eq!(m.move_to(2, 7), Some(3));
+        assert_eq!(m.move_to(5, 0), Some(4));
+        assert_eq!(order(&m), [1, 2, 7, 3, 4, 0, 5, 6]);
+        assert_eq!(m.active(), Some(&4));
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&3));
+        assert_eq!(m.set_pinned(3, false), Some(3));
+        assert_eq!(m.pinned_count(), 3);
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&4));
     }
 
     #[test]
