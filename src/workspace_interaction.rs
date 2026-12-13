@@ -136,7 +136,7 @@ pub(super) struct PaletteOverlay {
     /// Computed on catalog changes, never while typing or painting rows.
     layout_detail_offsets: HashMap<usize, usize>,
     /// Theme to restore if the palette closes without accepting a preview.
-    pub theme_before: Option<String>,
+    theme_before: Option<PaletteTheme>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,6 +293,38 @@ impl Interaction {
 const TAB_W: f32 = 152.;
 const TAB_W_ACTIVE: f32 = 184.;
 const TAB_W_PINNED: f32 = 52.;
+
+struct PaletteTheme {
+    dark: bool,
+    name: String,
+}
+
+impl PaletteTheme {
+    fn effective_name(config: &Config) -> String {
+        config.color_scheme_for(None, config.appearance.terminal_palette_uses_dark_slot()).name
+    }
+
+    fn selected(config: &Config, name: String) -> Self {
+        Self { dark: config.appearance.terminal_palette_uses_dark_slot(), name }
+    }
+
+    fn preview(config: &Config, before: &mut Option<Self>, command: Option<&PaletteCommand>) -> Option<Self> {
+        let Some(PaletteCommand::ApplyTheme(name)) = command else { return before.take(); };
+        let a = &config.appearance;
+        // A preview belongs to the original slot. Undo it before switching slots.
+        let dark = a.terminal_palette_uses_dark_slot();
+        if before.as_ref().is_some_and(|saved| saved.dark != dark) { return before.take(); }
+        let current = if dark { &a.color_scheme } else { &a.light_color_scheme };
+        if current.eq_ignore_ascii_case(name) { return None; }
+        before.get_or_insert_with(|| Self::selected(config, current.clone()));
+        Some(Self::selected(config, name.clone()))
+    }
+
+    fn apply(self, config: &mut Config) {
+        let a = &mut config.appearance;
+        if self.dark { a.color_scheme = self.name; } else { a.light_color_scheme = self.name; }
+    }
+}
 
 impl Workspace {
     // ───────────────────────────── toasts ─────────────────────────────
@@ -517,7 +549,7 @@ impl Workspace {
                     .keywords(format!("{} {group} {kind}", p.id)),
             );
         }
-        let current = self.config.appearance.color_scheme.clone();
+        let current = PaletteTheme::effective_name(&self.config);
         let mut names: Vec<String> = self.config.appearance.custom_color_schemes.iter().map(|c| c.name.clone()).collect();
         names.extend(purrminal_themes::builtin_schemes().iter().map(|s| s.name.clone()));
         names.dedup();
@@ -587,35 +619,28 @@ impl Workspace {
     /// Start the exit transition. `restore_theme` undoes a live theme preview.
     pub(super) fn close_palette(&mut self, restore_theme: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.ix.palette.as_mut() else { return };
-        let restore = p.theme_before.take().filter(|_| restore_theme);
+        let restore = p.theme_before.take().filter(|saved| {
+            restore_theme || saved.dark != self.config.appearance.terminal_palette_uses_dark_slot()
+        });
         p.presence.exit(Instant::now());
-        if let Some(name) = restore {
-            self.set_color_scheme(&name, cx);
+        if let Some(theme) = restore {
+            self.set_color_scheme(theme, cx);
         }
         self.focus_active(window, cx);
         cx.notify();
     }
 
-    fn set_color_scheme(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn set_color_scheme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
         let mut config = self.config.clone();
-        config.appearance.color_scheme = name.to_owned();
+        theme.apply(&mut config);
         self.apply_config(config, cx);
     }
 
     fn palette_preview_selected(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.ix.palette.as_mut() else { return };
-        let Some(PaletteCommand::ApplyTheme(name)) = p.model.selected().map(|i| i.command.clone()) else {
-            // Moving off a theme restores the original.
-            if let Some(before) = p.theme_before.take() {
-                self.set_color_scheme(&before, cx);
-            }
-            return;
-        };
-        if p.theme_before.is_none() {
-            p.theme_before = Some(self.config.appearance.color_scheme.clone());
-        }
-        if !self.config.appearance.color_scheme.eq_ignore_ascii_case(&name) {
-            self.set_color_scheme(&name, cx);
+        let command = p.model.selected().map(|i| &i.command);
+        if let Some(theme) = PaletteTheme::preview(&self.config, &mut p.theme_before, command) {
+            self.set_color_scheme(theme, cx);
         }
     }
 
@@ -626,9 +651,7 @@ impl Workspace {
         if cmd.is_named_layout() && p.composition_accept_guard { return; }
         if (cmd.is_named_layout() || matches!(&cmd, PaletteCommand::Action(id) if id == "duplicate-tab"))
             && !self.tabs.active().is_some_and(|tab| tab.focused == p.pane) { return; }
-        // Accepting keeps whatever theme is previewed.
-        p.theme_before = None;
-        self.close_palette(false, window, cx);
+        self.close_palette(!matches!(cmd, PaletteCommand::ApplyTheme(_)), window, cx);
         self.run_palette_command(cmd, window, cx);
     }
 
@@ -654,7 +677,7 @@ impl Workspace {
             }
             PaletteCommand::OpenNamedLayout(name) => self.open_named_layout(&name, window, cx),
             PaletteCommand::ApplyTheme(name) => {
-                self.set_color_scheme(&name, cx);
+                self.set_color_scheme(PaletteTheme::selected(&self.config, name.clone()), cx);
                 self.toast(
                     format!("{} · {name}", self.tr("Color scheme")),
                     Some(self.tr("Open Settings and Save changes to keep it").to_string()),
@@ -1648,6 +1671,62 @@ mod palette_profile_tests {
             }
             let expected = config.profiles.iter().filter(|p| config.profile(&p.id).is_some());
             assert!(palette_profiles(&config).eq(expected), "size {size}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod palette_theme_tests {
+    use super::{Config, PaletteCommand, PaletteTheme};
+    use purrminal_config::ColorSchemeMode::{Auto, Dark, Light};
+
+    #[test]
+    fn preview_cancel_and_accept_follow_the_active_slot_without_touching_profile_overrides() {
+        for mode in [Dark, Auto, Light] {
+            let mut config = Config::default();
+            config.appearance.color_scheme_mode = mode;
+            config.profiles[0].color_scheme = Some("Solarized Dark".into());
+            let original = config.clone();
+            let mut before = None;
+            let (current, other) = if mode == Light {
+                ("Tabby Default Light", "Tabby Default")
+            } else {
+                ("Tabby Default", "Tabby Default Light")
+            };
+            assert_eq!(PaletteTheme::effective_name(&config), current);
+            for name in [other, "Dracula"] {
+                let command = PaletteCommand::ApplyTheme(name.into());
+                PaletteTheme::preview(&config, &mut before, Some(&command)).unwrap().apply(&mut config);
+                assert_eq!(PaletteTheme::effective_name(&config), name);
+                assert_eq!(config.color_scheme_for(Some(&config.profiles[0]), mode != Light).name, "Solarized Dark");
+            }
+            PaletteTheme::preview(&config, &mut before, None).unwrap().apply(&mut config);
+            assert_eq!(config, original);
+            assert!(before.is_none());
+            PaletteTheme::selected(&config, "Dracula".into()).apply(&mut config);
+            let mut expected = original;
+            if mode == Light { expected.appearance.light_color_scheme = "Dracula".into(); }
+            else { expected.appearance.color_scheme = "Dracula".into(); }
+            assert_eq!(config, expected);
+        }
+    }
+
+    #[test]
+    fn cancel_restores_the_raw_light_name_even_if_the_mode_changes() {
+        for (raw, shown) in [("  dRaCuLa ", "Dracula"), ("not-installed", "Tabby Default Light")] {
+            let mut config = Config::from_toml_str("[appearance]\ncolor_scheme_mode = 'light'").unwrap();
+            assert_eq!(PaletteTheme::effective_name(&config), "Tabby Default Light");
+            config.appearance.light_color_scheme = raw.into();
+            assert_eq!(PaletteTheme::effective_name(&config), shown);
+            let mut expected = config.clone();
+            let mut before = None;
+            let cmd = PaletteCommand::ApplyTheme("Solarized Dark".into());
+            PaletteTheme::preview(&config, &mut before, Some(&cmd)).unwrap().apply(&mut config);
+            config.appearance.color_scheme_mode = Dark;
+            expected.appearance.color_scheme_mode = Dark;
+            PaletteTheme::preview(&config, &mut before, Some(&cmd)).unwrap().apply(&mut config);
+            assert!(before.is_none());
+            assert_eq!(config, expected);
         }
     }
 }
