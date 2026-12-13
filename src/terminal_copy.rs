@@ -149,6 +149,33 @@ fn serialization_end<T>(term: &Term<T>, end: Point, next_block_start: Option<Col
     Some(Point::new(next, Column(0)))
 }
 
+/// Alacritty copies concealed cells and backs up one column for a trailing
+/// spacer. Check the final custom word, including both halves of each glyph.
+fn visible_word_span<T>(term: &Term<T>, start: Point, end: Point) -> Option<()> {
+    let shape = Flags::HIDDEN | Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+    let last = term.last_column();
+    for line in (start.line.0..=end.line.0).map(Line) {
+        let row = &term.grid()[line];
+        let first = if line == start.line { start.column } else { Column(0) };
+        let finish = if line == end.line { end.column } else { last };
+        for col in (first.0..=finish.0).map(Column) {
+            let flags = row[col].flags & shape;
+            if flags.is_empty() { continue; }
+            if flags == Flags::WIDE_CHAR_SPACER {
+                let primary = Column(col.0.checked_sub(1)?);
+                if row[primary].flags & shape != Flags::WIDE_CHAR { return None; }
+            } else if flags == Flags::WIDE_CHAR {
+                if col == last || row[col + 1].flags & shape != Flags::WIDE_CHAR_SPACER { return None; }
+            } else if flags == Flags::LEADING_WIDE_CHAR_SPACER && col == last && line < end.line {
+                serialization_end(term, Point::new(line, col), None)?;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn explicit_selection_text<T>(term: &Term<T>) -> Option<String> {
     let selection = term.selection.as_ref()?;
     let range = selection.to_range(term)?;
@@ -169,7 +196,20 @@ pub(crate) fn explicit_selection_text<T>(term: &Term<T>) -> Option<String> {
         return Some(text);
     }
 
-    let mut text = term.bounds_to_string(start, serialization_end(term, end, None)?);
+    let mut to = serialization_end(term, end, None)?;
+    if selection.ty == SelectionType::Semantic
+        && !crate::session::same_word_separators(
+            term.semantic_escape_chars(), alacritty_terminal::term::SEMANTIC_ESCAPE_CHARS,
+        )
+    {
+        // Semantic search stops on synthetic padding just before a wide delimiter.
+        if to.line != end.line && term.semantic_escape_chars().contains(term.grid()[to].c) {
+            to = Point::new(end.line, end.column - 1);
+            if start > to { return None; }
+        }
+        visible_word_span(term, start, to)?;
+    }
+    let mut text = term.bounds_to_string(start, to);
     if selection.ty == SelectionType::Lines { text.push('\n'); }
     Some(text)
 }
@@ -279,6 +319,85 @@ mod tests {
             assert_eq!(explicit_selection_text(&term).as_deref(), Some("中"));
             assert_eq!(bounded_simple_text(&term).as_deref(), Some("中"));
         }
+    }
+
+    #[test]
+    fn semantic_copy_stops_before_wide_separators_even_at_soft_wraps() {
+        for (input, y) in [
+            ("ABCDEFG中\u{301}XYZ", 0), ("ABCDEFG中\u{301}XYZ\r\nx\r\ny\r\nz", -1),
+            ("ABCDEFG\r\n中\u{301}XYZ", 0),
+        ] {
+            let mut term = selected(input, SelectionType::Semantic, (y, 2), (y, 2));
+            term.set_options(alacritty_terminal::term::Config {
+                semantic_escape_chars: " 中".into(),
+                ..Default::default()
+            });
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some("ABCDEFG"));
+            assert_eq!(bounded_simple_text(&term), None);
+            let after = Point::new(Line(y + 1), Column(3));
+            term.selection = Some(Selection::new(SelectionType::Semantic, after, Side::Left));
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some("XYZ"));
+        }
+    }
+
+    #[test]
+    fn seam_padding_is_not_a_semantic_word_but_does_select_explicitly() {
+        for ty in [SelectionType::Simple, SelectionType::Block, SelectionType::Semantic] {
+            let mut term = selected("ABCDEFG中\u{301}XYZ", ty, (0, 7), (0, 7));
+            term.set_options(alacritty_terminal::term::Config {
+                semantic_escape_chars: " 中".into(),
+                ..Default::default()
+            });
+            let expected = if ty == SelectionType::Semantic { "ABCDEFG" } else { "中\u{301}" };
+            assert_eq!(explicit_selection_text(&term).as_deref(), Some(expected));
+            assert_eq!(bounded_simple_text(&term).as_deref(),
+                (ty == SelectionType::Simple).then_some("中\u{301}"));
+        }
+    }
+
+    #[test]
+    fn custom_word_copy_rejects_the_whole_concealed_range() {
+        for (input, from, to) in [
+            ("abc:\x1b[8mHID\x1b[0m ", (0, 1), (0, 1)),
+            ("\x1b[8mHID\x1b[0m:abc ", (0, 5), (0, 5)),
+            ("a\x1b[8m中\u{301}\x1b[0mb ", (0, 1), (0, 1)),
+            ("(\x1b[8mHID\x1b[0m)", (0, 0), (0, 0)),
+            ("a \x1b[8mHID\x1b[0m b", (0, 6), (0, 0)),
+            ("ABCDEFG\x1b[8m中\u{301}\x1b[0mX ", (0, 1), (0, 1)),
+            ("ABCDEFG中\u{301}\x1b[8mX\x1b[0m \r\n1\r\n2\r\n3", (-1, 1), (-1, 1)),
+        ] {
+            for separators in [" /", " ()[]{}'\"", " ()[]{}',\"\x60"] {
+                let mut term = selected(input, SelectionType::Semantic, from, to);
+                term.set_options(alacritty_terminal::term::Config {
+                    semantic_escape_chars: separators.into(),
+                    ..Default::default()
+                });
+                assert!(term.selection_to_string().is_some_and(|s| s.contains("HID")
+                    || s.contains("中\u{301}") || s.contains('X')));
+                assert_eq!(explicit_selection_text(&term), None);
+                assert_eq!(bounded_simple_text(&term), None);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_word_copy_checks_glyph_expansion_but_not_neighbors() {
+        let mut term = selected("abc:ok \x1b[8mH\x1b[0m", SelectionType::Semantic, (0, 1), (0, 1));
+        term.set_options(alacritty_terminal::term::Config {
+            semantic_escape_chars: " /".into(),
+            ..Default::default()
+        });
+        assert_eq!(explicit_selection_text(&term).as_deref(), Some("abc:ok"));
+        term.grid_mut()[Line(0)][Column(0)].flags.insert(Flags::WIDE_CHAR_SPACER);
+        assert_eq!(explicit_selection_text(&term), None);
+
+        let mut wide = selected("a中\u{301}x", SelectionType::Semantic, (0, 2), (0, 2));
+        let trailing = Point::new(Line(0), Column(2));
+        assert!(super::visible_word_span(&wide, trailing, trailing).is_some());
+        wide.grid_mut()[Line(0)][Column(1)].flags.insert(Flags::HIDDEN);
+        assert!(super::visible_word_span(&wide, trailing, trailing).is_none());
+        wide.grid_mut()[Line(0)][Column(1)].flags = Flags::empty();
+        assert!(super::visible_word_span(&wide, trailing, trailing).is_none());
     }
 
     #[test]

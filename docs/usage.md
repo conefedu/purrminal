@@ -334,6 +334,40 @@ Include 1–16 `[[themes]]` entries, each with its own distinct slug ID
 and must include a letter or number; spaces, hyphens, underscores, dots and
 parentheses are also allowed. A single invalid theme rejects the whole pack.
 
+**Double-click word selection / 双击选词.** To split a path at spaces and
+slashes, edit the two keys below in the existing `[terminal]` section of
+`config.toml` and restart. There is no Settings editor for this option yet.
+
+```toml
+[terminal]
+use_word_separator = true
+word_separator = " /"
+```
+
+Double-clicking the **b** in `foo/bar:baz` now selects `bar:baz`. Set
+`use_word_separator = false` or omit it to keep the original Alacritty
+boundaries, even if an old file already contains `word_separator`.
+New Tabby imports opt in only for a string `terminal.wordSeparator` of at
+most 256 UTF-8 bytes. Longer values are retained but disabled. An explicit
+empty string uses xterm's fallback set (including comma and backtick);
+Tabby's explicit standard set omits those two. The selection engine is
+still Alacritty: bracket matching and clicks directly on wide separators
+can differ from Tabby. A live pane moved to a different window takes its
+destination's boundaries. Changing the set clears an existing word
+selection, not ordinary text selections. This does not enable auto-copy.
+With non-default word boundaries, copying a word selection that includes
+concealed cells leaves the clipboard unchanged. This safeguard does not
+apply to other selection types or the original Alacritty boundaries.
+
+在现有 `[terminal]` 段中按上例设置两项并重启，双击 `foo/bar:baz` 中的
+`b` 就会选中 `bar:baz`。暂不支持在设置界面编辑。关闭或省略
+`use_word_separator` 可保留原有行为，旧配置不会自动启用。新导入的
+Tabby 字符串最多支持 256 个 UTF-8 字节，超长时保留原值但不启用。
+显式空串按 xterm 的分隔符处理，包括逗号和反引号；Tabby 的标准值不含这两项。
+切换分隔符会清除已有的双击选词，不会开启自动复制。
+使用与 Alacritty 默认值不同的分隔符时，如果双击选词范围含隐藏单元格，
+复制操作不会改写剪贴板。这项保护不适用于默认分隔符或其他类型的选择。
+
 On the ordinary terminal screen, a paste containing line breaks asks for
 confirmation before sending. Esc cancels; choose **Paste** or use
 `Ctrl-Enter` to send the captured text to the same pane. Fullscreen

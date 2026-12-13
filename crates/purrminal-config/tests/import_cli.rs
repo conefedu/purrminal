@@ -948,3 +948,44 @@ fn scrollback_import_keeps_explicit_zero_but_rejects_lossy_counts() {
         assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
     }
 }
+
+#[test]
+fn imported_word_separators_preserve_explicit_strings_only() {
+    use purrminal_config::{Config, DEFAULT_WORD_SEPARATOR, MAX_WORD_SEPARATOR_BYTES};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let limit = "é".repeat(MAX_WORD_SEPARATOR_BYTES / 2);
+    let over = format!("{limit}x");
+    for (setting, expected, flag, warn) in [
+        ("", DEFAULT_WORD_SEPARATOR, None, false),
+        ("wordSeparator: null", DEFAULT_WORD_SEPARATOR, None, false),
+        ("wordSeparator: false", DEFAULT_WORD_SEPARATOR, None, true),
+        ("wordSeparator: 42", DEFAULT_WORD_SEPARATOR, None, true),
+        ("wordSeparator: [PRIVATE]", DEFAULT_WORD_SEPARATOR, None, true),
+        ("wordSeparator: {key: PRIVATE}", DEFAULT_WORD_SEPARATOR, None, true),
+        ("wordSeparator: !tag 'PRIVATE'", DEFAULT_WORD_SEPARATOR, None, true),
+        ("wordSeparator: 'false'", "false", Some(true), false),
+        ("wordSeparator: ''", "", Some(true), false),
+        ("wordSeparator: ' /'", " /", Some(true), false),
+        ("wordSeparator: ' ／'", " ／", Some(true), false),
+        (&format!("wordSeparator: {DEFAULT_WORD_SEPARATOR:?}"), DEFAULT_WORD_SEPARATOR, Some(true), false),
+        (&format!("wordSeparator: '{limit}'"), limit.as_str(), Some(true), false),
+        (&format!("wordSeparator: '{over}'"), over.as_str(), Some(false), true),
+    ] {
+        let yaml = format!("terminal: {{{setting}}}");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path()).args(["source.yaml", "-"]).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let warnings = std::str::from_utf8(&out.stderr).unwrap();
+        assert_eq!(warnings.matches("terminal.wordSeparator").count(), usize::from(warn));
+        assert!(!warnings.contains("PRIVATE") && !warnings.contains('é'));
+        let config = Config::from_toml_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(config.terminal.word_separator, expected);
+        assert_eq!(config.terminal.use_word_separator, flag);
+        assert_eq!(config.terminal.configured_word_separator(), (flag == Some(true)).then_some(expected));
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

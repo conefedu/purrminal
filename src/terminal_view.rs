@@ -294,13 +294,31 @@ fn terminal_palette(config: &Config, profile_scheme: Option<&str>) -> Palette {
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
+fn preferred_word_separators(config: &Config) -> &str {
+    match config.terminal.configured_word_separator() {
+        None => alacritty_terminal::term::SEMANTIC_ESCAPE_CHARS,
+        // xterm 5.5 resets an explicit empty option to its built-in separators.
+        Some("") => " ()[]{}',\"\x60",
+        Some(chars) => chars,
+    }
+}
+
 pub(crate) fn session_options(config: &Config) -> TermConfig {
     let mut options = TermConfig {
         scrolling_history: config.terminal.effective_scrollback_lines() as usize,
         ..Default::default()
     };
     options.default_cursor_style.shape = preferred_cursor_shape(config);
+    preferred_word_separators(config).clone_into(&mut options.semantic_escape_chars);
     options
+}
+
+/// Moved panes take the destination boundaries, not its cursor or history cap.
+/// Retained exit snapshots keep their original selection semantics.
+pub(crate) fn refresh_view_preferences(
+    term: &SharedTerm, exited: bool, config: &Config, shape: Option<CursorShape>,
+) -> bool {
+    !exited && term.lock().unwrap().set_view_preferences(shape, preferred_word_separators(config))
 }
 
 impl TerminalView {
@@ -462,8 +480,9 @@ impl TerminalView {
         self.reduced_motion = crate::motion::reduced(config);
         self.smooth_scroll = config.appearance.smooth_scroll;
         self.blink_task = None;
-        if !self.exited {
-            self.session.term.lock().unwrap().set_default_cursor_shape(preferred_cursor_shape(config));
+        if refresh_view_preferences(&self.session.term, self.exited, config, Some(preferred_cursor_shape(config))) {
+            self.selecting = false;
+            self.copy_drag.cancel_owner(self.pane_id);
         }
     }
 
@@ -638,13 +657,15 @@ impl TerminalView {
 
     /// Move this pane to another window's workspace: adopt its copy-drag
     /// arbiter and re-register window-bound listeners on next render.
-    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>, motion: crate::motion::Motion) {
+    pub fn rehome(&mut self, copy_drag: Rc<CopyDrag>, motion: crate::motion::Motion, config: &Config) {
         // Moving a view adopts the destination workspace motion policy.
         self.reduced_motion = motion.reduced;
         self.blink_task = None;
         self.cursor_glide = None;
         self.copy_drag.cancel_owner(self.pane_id);
+        self.selecting = false;
         self.copy_drag = copy_drag;
+        refresh_view_preferences(&self.session.term, self.exited, config, None);
         self.ime_blur = None;
     }
 

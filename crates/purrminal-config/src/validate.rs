@@ -216,6 +216,13 @@ impl Config {
         }
 
         let t = &self.terminal;
+        if t.use_word_separator == Some(true) && t.configured_word_separator().is_none() {
+            push(
+                Warning,
+                "terminal.word_separator".into(),
+                "exceeds 256 UTF-8 bytes; using default selection boundaries".into(),
+            );
+        }
         if t.scrollback_lines != t.effective_scrollback_lines() {
             push(
                 Warning,

@@ -1404,3 +1404,39 @@ profiles:
     let legacy: TelnetOptions = toml::from_str("host = 'fixture.invalid'").unwrap();
     assert_eq!(legacy.output_mode, Normal);
 }
+
+#[test]
+fn guarded_save_keeps_legacy_word_separator_inert_without_reviving_cleared_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for legacy in [DEFAULT_WORD_SEPARATOR, "", "false", " /"] {
+        let text = format!("version = 1\n[terminal]\nword_separator = {legacy:?}\nfuture_flag = 42\n");
+        std::fs::write(&path, &text).unwrap();
+        let (mut config, mut snapshot) = Config::load_with_snapshot(&path).unwrap();
+        assert_eq!(config.terminal.use_word_separator, None);
+        for flag in [None, Some(true), Some(false), Some(true), None] {
+            config.terminal.use_word_separator = flag;
+            config.appearance.font_size += 1.0;
+            let saved = config.save_if_unchanged(&path, snapshot.as_deref()).unwrap();
+            assert_eq!(saved.contains("use_word_separator"), flag.is_some());
+            assert_eq!(saved.parse::<toml::Table>().unwrap()["terminal"]["future_flag"].as_integer(), Some(42));
+            (config, snapshot) = Config::load_with_snapshot(&path).unwrap();
+            assert_eq!(config.terminal.word_separator, legacy);
+            assert_eq!(config.terminal.use_word_separator, flag);
+            assert_eq!(config.terminal.configured_word_separator(), (flag == Some(true)).then_some(legacy));
+        }
+    }
+}
+
+#[test]
+fn native_oversize_word_separator_is_preserved_but_inactive() {
+    let value = "私".repeat(MAX_WORD_SEPARATOR_BYTES / 3 + 1);
+    let text = format!("version = 1\n[terminal]\nuse_word_separator = true\nword_separator = '{value}'");
+    let config = Config::from_toml_str(&text).unwrap();
+    assert_eq!(config.terminal.word_separator, value);
+    assert_eq!(config.terminal.configured_word_separator(), None);
+    let issues = config.validate();
+    let warning = issues.iter().find(|i| i.path == "terminal.word_separator").unwrap();
+    assert_eq!(warning.severity, Severity::Warning);
+    assert!(!warning.message.contains('私'));
+}

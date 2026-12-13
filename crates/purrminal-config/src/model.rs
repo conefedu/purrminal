@@ -8,6 +8,8 @@ pub const FONT_SIZE_MIN: f32 = 4.0;
 pub const FONT_SIZE_MAX: f32 = 128.0;
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 pub const MAX_SCROLLBACK_LINES: u32 = 1_000_000;
+pub const DEFAULT_WORD_SEPARATOR: &str = " ()[]{}'\"";
+pub const MAX_WORD_SEPARATOR_BYTES: usize = 256;
 
 /// Runtime font sizing policy. Invalid input does not change the stored configuration.
 pub fn effective_font_size(raw: f32) -> f32 {
@@ -283,6 +285,10 @@ pub struct TerminalOptions {
     pub alt_is_meta: bool,
     pub scroll_on_input: bool,
     pub word_separator: String,
+    /// Old settings always stored a string, even when absent in the source.
+    /// Only an explicit opt-in makes it a live selection preference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_word_separator: Option<bool>,
     pub warn_on_multiline_paste: bool,
     pub trim_whitespace_on_paste: bool,
     pub draw_bold_text_in_bright_colors: bool,
@@ -306,6 +312,11 @@ impl TerminalOptions {
         self.pane_resize_step = ((step * 100.).round() + delta).clamp(10., 90.) / 100.;
     }
 
+    pub fn configured_word_separator(&self) -> Option<&str> {
+        (self.use_word_separator == Some(true) && self.word_separator.len() <= MAX_WORD_SEPARATOR_BYTES)
+            .then_some(self.word_separator.as_str())
+    }
+
     pub fn effective_scrollback_lines(&self) -> u32 {
         effective_scrollback_lines(self.scrollback_lines)
     }
@@ -323,7 +334,8 @@ impl Default for TerminalOptions {
             bracketed_paste: true,
             alt_is_meta: false,
             scroll_on_input: true,
-            word_separator: " ()[]{}'\"".into(),
+            word_separator: DEFAULT_WORD_SEPARATOR.into(),
+            use_word_separator: None,
             warn_on_multiline_paste: true,
             trim_whitespace_on_paste: true,
             draw_bold_text_in_bright_colors: true,

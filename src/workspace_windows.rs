@@ -623,7 +623,7 @@ impl Workspace {
         for (id, view) in t.views {
             let copy_drag = self.copy_drag.clone();
             view.update(cx, |v, cx| {
-                v.rehome(copy_drag, self.ix.motion);
+                v.rehome(copy_drag, self.ix.motion, &self.config);
                 if t.configured_font != font { v.font_size = font; }
                 cx.notify();
             });

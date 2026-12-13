@@ -735,8 +735,17 @@ impl Importer {
                 "terminal.replaceNewlinesWithSpacesOnPaste was not imported; pasted line breaks may submit commands instead of becoming spaces.{tip}"
             ));
         }
-        if let Some(x) = s(t, "wordSeparator") {
-            o.word_separator = x;
+        match get(t, "wordSeparator") {
+            Some(Value::String(chars)) => {
+                o.word_separator.clone_from(chars);
+                let supported = chars.len() <= MAX_WORD_SEPARATOR_BYTES;
+                o.use_word_separator = Some(supported);
+                if !supported {
+                    self.warn("terminal.wordSeparator exceeds 256 UTF-8 bytes; retained but disabled");
+                }
+            }
+            Some(_) => self.warn("invalid terminal.wordSeparator; expected a string, using default selection boundaries"),
+            None => {}
         }
         if let Some(x) = f(t, "minimumContrastRatio") {
             o.minimum_contrast_ratio = x as f32;

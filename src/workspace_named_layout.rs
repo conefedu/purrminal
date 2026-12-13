@@ -624,11 +624,7 @@ fn stage_local(path: PathBuf, record: Record, config: &Config, cancelled: &Atomi
         planned.push((profile, spec, dir));
         Ok(())
     })?;
-    let mut options = alacritty_terminal::term::Config {
-        scrolling_history: config.terminal.effective_scrollback_lines() as usize,
-        ..Default::default()
-    };
-    options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(config);
+    let options = crate::terminal_view::session_options(config);
     let mut staged = Vec::with_capacity(planned.len());
     for (profile, spec, dir) in planned {
         if cancelled.load(Ordering::Acquire) { return Err(WORKSPACE_CHANGED.into()); }

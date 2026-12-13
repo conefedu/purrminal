@@ -594,11 +594,7 @@ impl Workspace {
     }
 
     fn prepared_session(&self, prepared: PreparedLink) -> crate::session::Session {
-        let mut options = alacritty_terminal::term::Config {
-            scrolling_history: self.config.terminal.effective_scrollback_lines() as usize,
-            ..Default::default()
-        };
-        options.default_cursor_style.shape = crate::terminal_view::preferred_cursor_shape(&self.config);
+        let options = crate::terminal_view::session_options(&self.config);
         crate::session::Session::spawn_prepared_remote(
             prepared.description,
             prepared.parts,

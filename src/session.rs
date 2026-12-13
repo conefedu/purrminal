@@ -231,6 +231,11 @@ impl Deref for VersionedTerm {
     fn deref(&self) -> &Self::Target { &self.term }
 }
 
+/// Selection and copy must agree even after moving between equivalent settings.
+pub(crate) fn same_word_separators(a: &str, b: &str) -> bool {
+    a == b || (a.chars().all(|c| b.contains(c)) && b.chars().all(|c| a.contains(c)))
+}
+
 impl VersionedTerm {
     /// Read while holding the same lock as the cells. This is a per-grid
     /// in-memory stamp, not a terminal ID.
@@ -243,13 +248,26 @@ impl VersionedTerm {
     /// mutators must opt into mutation under the stamped lock below.
     pub(crate) fn view_mut(&mut self) -> &mut Term<Listener> { &mut self.term }
 
-    pub(crate) fn set_default_cursor_shape(&mut self, shape: CursorShape) {
+    /// Returns true when the caller must stop a pending semantic drag.
+    pub(crate) fn set_view_preferences(&mut self, shape: Option<CursorShape>, separators: &str) -> bool {
+        let changed = !same_word_separators(&self.options.semantic_escape_chars, separators);
+        let clear = changed && self.term.selection.as_ref()
+            .is_some_and(|s| s.ty == alacritty_terminal::selection::SelectionType::Semantic);
+        if clear {
+            // Semantic ranges expand on every read; never silently widen a pending copy.
+            self.term.selection = None;
+        }
+        if changed {
+            separators.clone_into(&mut self.options.semantic_escape_chars);
+        }
         // Compare against the preference, not the application's effective cursor.
-        if self.options.default_cursor_style.shape != shape {
+        let shape = shape.unwrap_or(self.options.default_cursor_style.shape);
+        if changed || self.options.default_cursor_style.shape != shape {
             self.options.default_cursor_style.shape = shape;
             // Reapply this pane's original history cap and other launch options.
             self.term.set_options(self.options.clone());
         }
+        clear
     }
 
     fn apply_output(&mut self, parser: &mut Processor, bytes: &[u8]) {
@@ -1143,8 +1161,91 @@ mod tests {
     }
 
     #[test]
+    fn word_selection_distinguishes_legacy_empty_and_explicit_standard() {
+        use alacritty_terminal::{
+            index::{Column, Line, Point, Side},
+            selection::{Selection, SelectionType},
+        };
+        use crate::terminal_copy::{bounded_simple_text, explicit_selection_text};
+        use crate::terminal_view::session_options;
+        use purrminal_config::DEFAULT_WORD_SEPARATOR;
+
+        for (setting, expected) in [
+            ("", "A"),
+            ("wordSeparator: null", "A"),
+            ("wordSeparator: ''", "A:B/C"),
+            (&format!("wordSeparator: {DEFAULT_WORD_SEPARATOR:?}"), "A:B/C,D"),
+            ("wordSeparator: ' /'", "A:B"),
+        ] {
+            let yaml = format!("terminal: {{{setting}}}");
+            let imported = purrminal_config::import::import_tabby_yaml(&yaml).unwrap().config;
+            let config = Config::from_toml_str(&imported.to_toml_string().unwrap()).unwrap();
+            let (term, _, _) = new_term(GridSize { cols: 28, rows: 3 }, session_options(&config));
+            let mut pane = term.lock().unwrap();
+            pane.apply_output(&mut Processor::new(), b"A:B/C,D rest");
+            let point = Point::new(Line(0), Column(0));
+            pane.view_mut().selection = Some(Selection::new(SelectionType::Semantic, point, Side::Left));
+            assert_eq!(explicit_selection_text(&pane).as_deref(), Some(expected));
+            assert_eq!(bounded_simple_text(&pane), None);
+        }
+    }
+
+    #[test]
+    fn word_selection_refresh_and_transfer_preserve_other_pane_state() {
+        use alacritty_terminal::{
+            index::{Column, Line, Point, Side},
+            selection::{Selection, SelectionType},
+            term::SEMANTIC_ESCAPE_CHARS,
+        };
+        use crate::terminal_view::{refresh_view_preferences, session_options};
+        let mut config = purrminal_config::import::import_tabby_yaml(
+            "terminal: {wordSeparator: ' /', scrollbackLines: 13}",
+        ).unwrap().config;
+        let (term, _, rx) = new_term(GridSize { cols: 28, rows: 3 }, session_options(&config));
+        let mut pane = term.lock().unwrap();
+        pane.apply_output(&mut Processor::new(), b"\x1b]2;Example\x07alpha/beta:gamma rest");
+        let point = Point::new(Line(0), Column(7));
+        let select = |ty| Selection::new(ty, point, Side::Left);
+        pane.view_mut().selection = Some(select(SelectionType::Semantic));
+        assert_eq!(pane.selection_to_string().as_deref(), Some("beta:gamma"));
+        let stamp = pane.find_stamp();
+        assert!(!pane.set_view_preferences(Some(CursorShape::Beam), " /"));
+        rx.drain().for_each(drop);
+        drop(pane);
+
+        // Reordered/duplicated sets are a no-op, not even a title refresh.
+        config.terminal.word_separator = "/ /".into();
+        assert!(!refresh_view_preferences(&term, false, &config, Some(CursorShape::Beam)));
+        let destination = Config::default();
+        assert!(!refresh_view_preferences(&term, true, &destination, None));
+        assert_eq!(term.lock().unwrap().selection_to_string().as_deref(), Some("beta:gamma"));
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+
+        // Live transfer adopts the destination set, but not unrelated launch preferences.
+        assert!(refresh_view_preferences(&term, false, &destination, None));
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Title(s)) if s == "Example"));
+        assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+        let mut pane = term.lock().unwrap();
+        assert!(pane.selection.is_none());
+        assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
+        pane.view_mut().selection = Some(select(SelectionType::Semantic));
+        assert_eq!(pane.selection_to_string().as_deref(), Some("alpha/beta"));
+        for ty in [SelectionType::Simple, SelectionType::Lines, SelectionType::Block] {
+            let mut sel = select(ty);
+            sel.update(Point::new(Line(0), Column(10)), Side::Right);
+            pane.view_mut().selection = Some(sel.clone());
+            assert!(!pane.set_view_preferences(Some(CursorShape::Beam), " /"));
+            assert_eq!(pane.selection.as_ref(), Some(&sel));
+            assert!(!pane.set_view_preferences(None, SEMANTIC_ESCAPE_CHARS));
+            assert_eq!(pane.selection.as_ref(), Some(&sel));
+        }
+        assert_eq!(pane.options.scrolling_history, 13);
+        assert_eq!(pane.find_stamp(), stamp);
+    }
+
+    #[test]
     fn default_cursor_keeps_application_override_and_launch_history() {
-        use alacritty_terminal::{grid::Scroll, index::{Column, Line}, term::TermMode};
+        use alacritty_terminal::{grid::Scroll, index::{Column, Line}, term::{TermMode, SEMANTIC_ESCAPE_CHARS}};
 
         let size = GridSize { cols: 24, rows: 4 };
         let (term, _, rx) = new_term(size, test_options(12));
@@ -1158,22 +1259,22 @@ mod tests {
         let offset = pane.grid().display_offset();
         let revision = pane.content_revision();
 
-        pane.set_default_cursor_shape(CursorShape::Underline);
+        pane.set_view_preferences(Some(CursorShape::Underline), SEMANTIC_ESCAPE_CHARS);
         assert_eq!(pane.cursor_style().shape, CursorShape::Underline);
         assert_eq!(pane.history_size(), history);
         assert_eq!(pane.grid().display_offset(), offset);
         assert_eq!(pane.content_revision(), revision);
         rx.drain().for_each(drop);
-        pane.set_default_cursor_shape(CursorShape::Underline);
+        pane.set_view_preferences(Some(CursorShape::Underline), SEMANTIC_ESCAPE_CHARS);
         assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
 
         pane.apply_output(&mut parser, b"\x1b[?1049h\x1b[6 q");
         assert!(pane.mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
-        pane.set_default_cursor_shape(CursorShape::Block);
+        pane.set_view_preferences(Some(CursorShape::Block), " /");
         assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
         // An effective Beam isn't evidence that the stored default is Beam.
-        pane.set_default_cursor_shape(CursorShape::Beam);
+        pane.set_view_preferences(Some(CursorShape::Beam), SEMANTIC_ESCAPE_CHARS);
         pane.apply_output(&mut parser, b"\x1b[0 q\x1b[?1049l");
         assert_eq!(pane.cursor_style().shape, CursorShape::Beam);
         assert_eq!(pane.history_size(), history);
