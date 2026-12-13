@@ -786,6 +786,42 @@ fn unsupported_mouse_focus_warns_without_changing_the_imported_config() {
 }
 
 #[test]
+fn explicitly_requested_html_copy_warns_without_changing_copy_on_select() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for auto in [true, false] {
+        let import = |field: &str| {
+            let yaml = format!("terminal:\n  copyOnSelect: {auto}\n  {field}\n");
+            fs::write(&source, &yaml).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+                .current_dir(temp.path())
+                .args(["source.yaml", "-"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{field}: {:?}", out.stderr);
+            assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+            out
+        };
+        let baseline = import("");
+        assert!(baseline.stderr.is_empty());
+        let config = purrminal_config::Config::from_toml_str(
+            std::str::from_utf8(&baseline.stdout).unwrap(),
+        ).unwrap();
+        assert_eq!(config.terminal.copy_on_select, auto);
+        for value in ["true", "false", "null", "'true'", "[PRIVATE_VALUE]"] {
+            let out = import(&format!("copyAsHTML: {value}"));
+            assert_eq!(out.stdout, baseline.stdout, "{auto} / {value}");
+            let warning = if value == "true" {
+                "warning: terminal.copyAsHTML was not imported; terminal selections are copied as plain text only."
+            } else {
+                ""
+            };
+            assert_eq!(std::str::from_utf8(&out.stderr).unwrap().trim_end(), warning);
+        }
+    }
+}
+
+#[test]
 fn unsupported_paste_flattening_warns_without_changing_the_confirmation_choice() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.yaml");

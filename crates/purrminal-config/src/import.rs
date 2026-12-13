@@ -715,6 +715,11 @@ impl Importer {
                 *slot = x;
             }
         }
+        if b(t, "copyAsHTML") == Some(true) {
+            self.warn(
+                "terminal.copyAsHTML was not imported; terminal selections are copied as plain text only.",
+            );
+        }
         if get(t, "replaceNewlinesWithSpacesOnPaste").is_some_and(|v| v.as_bool() != Some(false)) {
             let tip = if o.warn_on_multiline_paste {
                 ""
