@@ -72,7 +72,8 @@ class PreviewChecks(unittest.TestCase):
                 f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n"
                 + "\r\n".join(self.receipts if receipts is None else receipts) + "\r\n").encode("utf-8")
 
-    def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io", installed_exe=None):
+    def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io", installed_exe=None,
+                  portable_dir=None):
         with zipfile.ZipFile(self.path, "w", zipfile.ZIP_DEFLATED) as z:
             for name, data in self.files.items():
                 z.writestr(name, data)
@@ -84,6 +85,8 @@ class PreviewChecks(unittest.TestCase):
                 "--sha256", archive_hash or sha(self.path.read_bytes()), "--require-receipt", minimum]
         if installed_exe is not None:
             args.extend(["--installed-exe", str(installed_exe)])
+        if portable_dir is not None:
+            args.extend(["--portable-dir", str(portable_dir)])
         result = subprocess.run(args,
                                 cwd=self.tmp.name, capture_output=True, text=True)
         if error:
@@ -94,6 +97,7 @@ class PreviewChecks(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("not a native run", result.stdout)
             self.assertEqual("Installed EXE matches" in result.stdout, installed_exe is not None)
+        self.assertEqual("Portable directory matches" in result.stdout, not error and portable_dir is not None)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     def test_matching_bundle_with_lf_or_windows_checkout(self):
@@ -125,6 +129,50 @@ class PreviewChecks(unittest.TestCase):
             # Never treat a matching local file as a substitute for a trusted ZIP.
             self.run_check("ZIP SHA-256", installed_exe=missing, archive_hash="0" * 64)
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def portable_copy(self):
+        tmp = tempfile.TemporaryDirectory(prefix="Portable preview ")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        for name, data in self.files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return root
+
+    def test_portable_copy_must_match_zip_even_after_exe_only_copy_passes(self):
+        root = self.portable_copy()
+        self.run_check(portable_dir=root)
+        for name in ("windows-preview.md", "patches/xattr-0.2.3/LICENSE-MIT", "build-info.txt", "purrminal.exe"):
+            with self.subTest(name=name):
+                path = root / name
+                original = path.read_bytes()
+                stale = bytes([original[0] ^ 1]) + original[1:]
+                path.write_bytes(stale)
+                if name == "windows-preview.md":
+                    self.run_check(installed_exe=root / "purrminal.exe")
+                self.run_check(name + " differs", portable_dir=root)
+                self.assertEqual(path.read_bytes(), stale)
+                path.write_bytes(original)
+
+    def test_portable_copy_requires_the_exact_directory_tree(self):
+        root = self.portable_copy()
+        (root / "patches/extra").mkdir()
+        self.run_check("unexpected portable entry", portable_dir=root)
+        (root / "patches/extra").rmdir()
+        (root / "LICENSE-MIT").unlink()
+        self.run_check("missing portable entry: LICENSE-MIT", portable_dir=root)
+        (root / "LICENSE-MIT").mkdir()
+        self.run_check("LICENSE-MIT is not a regular file", portable_dir=root)
+
+    def test_portable_copy_checks_the_zip_before_accessing_local_files(self):
+        absent = Path(self.tmp.name) / "missing"
+        self.run_check("ZIP SHA-256", archive_hash="0" * 64, portable_dir=absent)
+        self.files["windows-preview.md"] += b"changed"
+        self.run_check("windows-preview.md differs", portable_dir=absent)
+        self.files["windows-preview.md"] = self.source["windows-preview.md"]
+        self.run_check("ordinary portable directory", portable_dir=absent)
+        self.run_check("without parent traversal", portable_dir=absent / "..")
 
     def test_wrong_trusted_digest(self):
         self.run_check("ZIP SHA-256", archive_hash="0" * 64)

@@ -160,6 +160,11 @@ For an older ZIP, use its own pinned commit and independently trusted digest. Re
 再只读比较本地 EXE 的字节。相符才会显示 `Installed EXE matches`；缺失或不符会返回非零。
 这不核验安装目录中的其他文件，也不安装、替换或运行程序。
 
+要排查升级或回滚后残留的旧文件，请改用 `--portable-dir 'C:\Portable Apps\Purrminal'`，不要同时传 `--installed-exe`。
+请指定只含解压结果、核验期间无人改动的独立目录，路径不含 `..`、链接或重解析点。工具先核验 ZIP，
+再只读比对目录结构、大小写和各文件的原始字节（包括说明书、许可文本和构建记录）。缺项、多余文件或空目录、
+换行被改写等都会失败。看到 `Portable directory matches` 只表示本次文件比对通过，不代表实际运行或升级流程通过。
+
 ## 实机输入验收（只用本地分屏）
 
 1. 解压后，在**专用的临时 PowerShell 终端**中运行下列命令，从空的测试配置启动。测试期间不启用密码库，不使用 SSH、串口、Telnet 或真实账号。
