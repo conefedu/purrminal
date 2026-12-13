@@ -489,7 +489,7 @@ impl Importer {
         }
         self.appearance(root, &mut cfg);
         self.terminal(root, &mut cfg);
-        let profile_schemes = color_scheme::import(root, &mut cfg.appearance)?;
+        let profile_schemes = color_scheme::import(root, &mut cfg.appearance, &mut self)?;
         self.hotkeys(root, &mut cfg, Platform::current());
         self.ssh_global(root, &mut cfg);
         self.groups(root, &mut cfg);

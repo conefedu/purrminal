@@ -125,3 +125,82 @@ fn bare_reference_to_unknown_or_ambiguous_source_is_rejected_before_any_output()
         reject(&format!("{library}\nprofiles:\n  - {{type: local, terminalColorScheme: {{name: '{reference}'}}}}\n"), "profiles.terminalColorScheme row 1", why);
     }
 }
+
+#[test]
+fn tabby_base16_default_dark_keeps_its_builtin_identity_when_extensions_are_inactive() {
+    let builtin = find_scheme("Base16 Default Dark").unwrap();
+    let mut source = CustomColorScheme::from_scheme(builtin);
+    source.colors.extend(
+        ["#dc9656", "#a16946", "#282828", "#383838", "#b8b8b8", "#e8e8e8"].map(String::from),
+    );
+    for mode in ["", "paletteGenerate: false,", "paletteGenerate: null,"] {
+        let yaml = format!("terminal: {{{mode} colorScheme: {}}}", flow(&source));
+        let (cfg, _, warnings) = run(&yaml);
+        assert_eq!(cfg.color_scheme_for(None, true), *builtin);
+        assert!(cfg.appearance.custom_color_schemes.is_empty());
+        assert_eq!(warnings.matches("extended ANSI colors").count(), 1);
+    }
+}
+
+#[test]
+fn only_the_inactive_tail_is_omitted_across_palette_targets() {
+    let mut original = CustomColorScheme::from_scheme(find_scheme("Dracula").unwrap());
+    original.name = "Paper".into();
+    original.colors[15] = "#123456".into();
+    let mut extended = original.clone();
+    extended.colors.resize(256, "#abcdef".into());
+    let mut short = original.clone();
+    short.colors.push("#789".into());
+    let yaml = format!(
+        "terminal:\n  customColorSchemes: [{}]\n  lightColorScheme: {}\nprofiles:\n  - {{type: local, id: a, terminalColorScheme: {}}}\n",
+        flow(&extended), flow(&short), flow(&extended)
+    );
+    let (cfg, _, warnings) = run(&yaml);
+    assert_eq!(cfg.appearance.custom_color_schemes, [original]);
+    assert_eq!(cfg.color_scheme_for(None, false).name, "Paper");
+    assert_eq!(cfg.color_scheme_for(cfg.profile("a"), true).name, "Paper");
+    assert_eq!(warnings.matches("extended ANSI colors").count(), 1);
+}
+
+#[test]
+fn never_discard_active_uncertain_invalid_or_oversized_extensions() {
+    let mut p = CustomColorScheme::from_scheme(find_scheme("Dracula").unwrap());
+    p.colors.push("#aabbcc".into());
+    let check = |mode: &str, p: &CustomColorScheme| {
+        reject(
+            &format!("terminal: {{{mode} colorScheme: {}}}", flow(p)),
+            "terminal.colorScheme",
+            "exactly 16 ANSI RGB colors",
+        );
+    };
+    for mode in ["paletteGenerate: true,", "paletteGenerate: 'false',", "<<: {paletteGenerate: true},"] {
+        check(mode, &p);
+    }
+    for bad in ["PRIVATE_MARKER", "#é1", "#+a1234", "#12"] {
+        p.colors[16] = bad.into();
+        check("", &p);
+    }
+    p.colors.resize(257, "#000".into());
+    p.colors[16] = "#abc".into();
+    check("paletteGenerate: false,", &p);
+}
+
+#[test]
+fn ambiguous_yaml_keys_never_hide_generation_of_extended_colors() {
+    let mut p = CustomColorScheme::from_scheme(find_scheme("Dracula").unwrap());
+    p.colors.push("#abcdef".into());
+    let reason = "exactly 16 ANSI RGB colors";
+    reject(
+        &format!("terminal:\n  ? [paletteGenerate]\n  : true\n  colorScheme: {}\n", flow(&p)),
+        "terminal.colorScheme",
+        reason,
+    );
+    reject(
+        &format!(
+            "? [terminal]\n: {{paletteGenerate: true}}\nprofiles:\n  - {{type: local, id: a, terminalColorScheme: {}}}\n",
+            flow(&p)
+        ),
+        "profiles.terminalColorScheme row 1",
+        reason,
+    );
+}

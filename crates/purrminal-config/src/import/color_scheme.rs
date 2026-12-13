@@ -67,26 +67,54 @@ struct Palette {
     colors: [Rgb; 16],
 }
 
+// Tabby v1.0.238's xterm frontends use slots 16..=255 only when
+// paletteGenerate is on. Base16 Default Dark ships with 22 entries.
+fn extensions_inactive(root: &Value) -> bool {
+    // js-yaml can stringify a sequence key into "terminal" or "paletteGenerate".
+    fn plain_mapping(value: &Value) -> Option<&serde_yaml::Mapping> {
+        let Value::Mapping(map) = value else { return None };
+        map.keys().all(|k| matches!(k, Value::String(s) if s != "<<")).then_some(map)
+    }
+
+    let Some(root) = plain_mapping(root) else { return false };
+    match root.get("terminal") {
+        None | Some(Value::Null) => true,
+        Some(t) => plain_mapping(t).is_some_and(|t| {
+            matches!(t.get("paletteGenerate"), None | Some(Value::Null | Value::Bool(false)))
+        }),
+    }
+}
+
 impl Palette {
-    fn read(v: &Value) -> Option<Self> {
+    fn read(v: &Value) -> Option<(Self, bool)> {
+        let entries = v.get("colors")?.as_sequence()?;
+        let (ansi, extra) = entries.split_at_checked(16)?;
+        let extended = !extra.is_empty();
+        if entries.len() > 256 {
+            return None;
+        }
         let rgb = |v: &Value| {
             let text = v.as_str()?.trim();
-            if !text.is_ascii() {
+            // Rust radix parsers accept a leading '+'. Don't extend that legacy syntax.
+            if !text.is_ascii() || (extended && text.contains('+')) {
                 return None;
             }
             Rgb::parse(text)
         };
-        let entries: &[Value; 16] = v.get("colors")?.as_sequence()?.as_slice().try_into().ok()?;
+        for value in extra {
+            rgb(value)?;
+        }
         let mut colors = [Rgb::new(0, 0, 0); 16];
-        for (slot, value) in colors.iter_mut().zip(entries) {
+        for (slot, value) in colors.iter_mut().zip(ansi) {
             *slot = rgb(value)?;
         }
-        Some(Self {
+        let palette = Self {
             foreground: rgb(v.get("foreground")?)?,
             background: rgb(v.get("background")?)?,
             cursor: rgb(v.get("cursor")?)?,
             colors,
-        })
+        };
+        Some((palette, extended))
     }
 
     fn equals(self, s: &ColorScheme) -> bool {
@@ -175,6 +203,7 @@ impl Catalog {
 pub(super) fn import(
     root: &Value,
     appearance: &mut Appearance,
+    importer: &mut super::Importer,
 ) -> Result<BTreeMap<usize, String>, TabbySourceError> {
     let mut entries = Vec::new();
     if let Some(t) = root.get("terminal") {
@@ -209,6 +238,7 @@ pub(super) fn import(
     );
     let mut profiles = BTreeMap::new();
     let mut references = Vec::new();
+    let mut omitted_extensions = false;
     for (target, v) in entries {
         let map = v.as_mapping().ok_or_else(|| target.error("expected a palette object"))?;
         let name = match v.get("name") {
@@ -219,9 +249,14 @@ pub(super) fn import(
         if map.len() == 1 && v.get("name").is_some() {
             references.push((target, name));
         } else {
-            let palette = Palette::read(v).ok_or_else(|| target.error(
+            let invalid = || target.error(
                 "expected foreground, background, cursor and exactly 16 ANSI RGB colors",
-            ))?;
+            );
+            let (palette, extended) = Palette::read(v).ok_or_else(invalid)?;
+            if extended && !omitted_extensions && !extensions_inactive(root) {
+                return Err(invalid());
+            }
+            omitted_extensions |= extended;
             let name = catalog.define(name, palette, appearance);
             target.select(name, appearance, &mut profiles);
         }
@@ -230,6 +265,9 @@ pub(super) fn import(
     for (target, name) in references {
         let selected = catalog.reference(name).map_err(|reason| target.error(reason))?;
         target.select(selected, appearance, &mut profiles);
+    }
+    if omitted_extensions {
+        importer.warn("Only ANSI colors 0–15 were imported; extended ANSI colors are inactive with terminal.paletteGenerate off and were not imported");
     }
     Ok(profiles)
 }
