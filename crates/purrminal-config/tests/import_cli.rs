@@ -680,6 +680,33 @@ fn terminal_font_weights_never_wrap_or_truncate_during_import() {
 }
 
 #[test]
+fn unsupported_mouse_focus_warns_without_changing_the_imported_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let import = |field: &str, notice: bool| {
+        let yaml = format!("terminal:\n  paneResizeStep: 0.25\n  {field}\n");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{field}: {:?}", out.stderr);
+        let diagnostics = std::str::from_utf8(&out.stderr).unwrap();
+        assert_eq!(diagnostics.lines().count(), usize::from(notice), "{field}: {diagnostics}");
+        assert_eq!(diagnostics.contains("terminal.focusFollowsMouse was not imported"), notice);
+        assert_eq!(diagnostics.contains("before typing"), notice);
+        assert!(!diagnostics.contains("PRIVATE_VALUE"));
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+        out.stdout
+    };
+    let baseline = import("", false);
+    for (value, notice) in [("true", true), ("false", false), ("null", false), ("[PRIVATE_VALUE]", true)] {
+        assert_eq!(import(&format!("focusFollowsMouse: {value}"), notice), baseline);
+    }
+}
+
+#[test]
 fn unsupported_paste_flattening_warns_without_changing_the_confirmation_choice() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.yaml");

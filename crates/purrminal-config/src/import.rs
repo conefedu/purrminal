@@ -639,6 +639,11 @@ impl Importer {
             _ => {}
         }
         let o = &mut cfg.terminal;
+        if get(t, "focusFollowsMouse").is_some_and(|v| v.as_bool() != Some(false)) {
+            self.warn(
+                "terminal.focusFollowsMouse was not imported; moving the mouse does not switch pane focus. Check the active pane before typing.",
+            );
+        }
         if let Some(raw) = get(t, "paneResizeStep") {
             match number_value(raw).filter(|n| crate::valid_pane_resize_step(*n)) {
                 Some(step) => o.pane_resize_step = step,
