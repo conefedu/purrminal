@@ -80,20 +80,49 @@ def source(root, revision):
 
 def graph(root, meta):
     need(meta['version'] == 1 and Path(meta['workspace_root']) == root, 'wrong workspace')
-    packages = {p['id']: p for p in meta['packages']}
-    nodes = {n['id']: n for n in meta['resolve']['nodes']}
-    app = packages[meta['resolve']['root']]
+
+    def graph_id(value):
+        need(isinstance(value, str) and value, 'invalid Cargo graph ID')
+        return value
+
+    def index(rows):
+        by_id = {}
+        for row in rows:
+            by_id.setdefault(graph_id(row['id']), []).append(row)
+        return by_id
+
+    packages = index(meta['packages'])
+    nodes = index(meta['resolve']['nodes'])
+
+    def selected(package_id):
+        key = graph_id(package_id)
+        need(len(packages.get(key, ())) == len(nodes.get(key, ())) == 1,
+             'missing or duplicate selected Cargo graph record')
+        return packages[key][0], nodes[key][0]
+
+    def normal_unconditional(record):
+        return (isinstance(record, dict)
+                and 'kind' in record and record['kind'] is None
+                and 'target' in record and record['target'] is None)
+
+    app, node = selected(meta['resolve']['root'])
     need(app['name'] == 'purrminal' and app['source'] is None and
          Path(app['manifest_path']) == root / 'Cargo.toml', 'wrong application source')
-    node = nodes[app['id']]
     features = sorted({'default', *app['features']['default']})
     need(features == ['default', 'settings-ui'] and sorted(node['features']) == features,
          'unexpected application features')
-    gpui_id, = [e['pkg'] for e in node['deps'] if e['name'] == 'gpui']
-    gpui = packages[gpui_id]
+    edges = [e for e in node['deps'] if e['name'] == 'gpui']
+    need(len(edges) == 1, 'expected one GPUI dependency')
+    edge = edges[0]
+    gpui_id = edge['pkg']
+    gpui, _ = selected(gpui_id)
+    need(isinstance(node.get('dependencies'), list) and gpui_id in node['dependencies']
+         and isinstance(edge.get('dep_kinds'), list)
+         and any(normal_unconditional(k) for k in edge['dep_kinds']),
+         'missing unconditional normal GPUI dependency')
     need(gpui['name'] == 'gpui' and gpui['version'] == GPUI and gpui['source'] is None
          and Path(gpui['manifest_path']) == root / 'patches' / ('gpui-' + GPUI) / 'Cargo.toml'
-         and [p['id'] for p in packages.values() if p['name'] == 'gpui'] == [gpui_id],
+         and [p['id'] for p in meta['packages'] if p['name'] == 'gpui'] == [gpui_id],
          'not the ordinary vendored GPUI graph')
     return app, gpui, features
 

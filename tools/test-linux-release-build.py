@@ -125,6 +125,71 @@ class Producer(unittest.TestCase):
             finally:
                 path.write_bytes(original)
 
+    def test_selected_package_and_normal_gpui_edge_through_cli(self):
+        path = self.good / 'metadata.json'
+        original = path.read_bytes()
+        data = json.loads(original)
+        root = data['resolve']['root']
+        nodes = data['resolve']['nodes']
+        app, = [n for n in nodes if n['id'] == root]
+        edge, = [e for e in app['deps'] if e['name'] == 'gpui']
+        gpui = edge['pkg']
+        invalid = b'invalid Cargo graph ID'
+        graph = b'missing or duplicate selected Cargo graph record'
+        normal = b'missing unconditional normal GPUI dependency'
+
+        def probe(reason=None):
+            path.write_text(json.dumps(data))
+            result = self.run_cli()
+            if reason is None:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, clean.stdout)
+            else:
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b'')
+                self.assertEqual(result.stderr, b'Linux producer check failed: ' + reason + b'\n')
+
+        clean = self.run_cli()
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        try:
+            for rows in (data['packages'], nodes):
+                for package_id in (root, gpui):
+                    selected, = [row for row in rows if row['id'] == package_id]
+                    retained = rows[:]
+                    for altered in ([row for row in rows if row is not selected],
+                                    [selected, *rows],
+                                    [{**selected, 'features': ['private-contradiction']}, *rows]):
+                        rows[:] = altered
+                        probe(graph)
+                        rows[:] = retained
+                for bad_id in ([], {}, '', None):
+                    rows.append({'id': bad_id, 'name': 'other'})
+                    probe(invalid)
+                    rows.pop()
+            for record, key in ((data['resolve'], 'root'), (edge, 'pkg')):
+                previous = record[key]
+                record[key] = ['private']
+                probe(invalid)
+                record[key] = previous
+            kinds = edge['dep_kinds']
+            conditional = {'kind': None, 'target': 'cfg(windows)'}
+            dev = {'kind': 'dev', 'target': None}
+            for altered in ([], [{}], [{'kind': None}], [{'target': None}], [dev],
+                            [{'kind': 'build', 'target': None}], [{'kind': None, 'target': False}],
+                            [conditional], [conditional, dev]):
+                edge['dep_kinds'] = altered
+                probe(normal)
+            edge['dep_kinds'] = kinds
+            app['dependencies'].remove(gpui)
+            probe(normal)
+            app['dependencies'].append(gpui)
+            kinds.extend([dev, {'kind': 'build', 'target': 'cfg(unix)'}])
+            data['packages'].append({'name': 'unselected', 'id': 'filtered-out'})
+            nodes.reverse()
+            probe()
+        finally:
+            path.write_bytes(original)
+
     def test_version_captures_through_real_cli(self):
         # Keep verbose banners private: packaging details/OS strings can name a producer.
         cargo, rustc = (self.good / (tool + '-version.txt') for tool in ('cargo', 'rustc'))
