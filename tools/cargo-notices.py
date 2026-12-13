@@ -278,10 +278,11 @@ def crate_info(path, name, version, expected, blobs, supplement=None, supplement
             # in the package. Only plain public GitHub coordinates may enter the ZIP.
             if info['review'] and '.cargo_vcs_info.json' in files:
                 repo = upstream_repository(pkg.get('repository'))
-                vcs = json.loads(get('.cargo_vcs_info.json'))
-                rev = vcs.get('git', {}).get('sha1', '')
-                if repo and isinstance(rev, str) and HEX160.fullmatch(rev):
-                    info['upstream_review_hint'] = f'https://github.com/{repo}/tree/{rev}'
+                git = json.loads(get('.cargo_vcs_info.json')).get('git', {})
+                rev, dirty = git.get('sha1'), git.get('dirty', False)
+                if repo and isinstance(rev, str) and HEX160.fullmatch(rev) and isinstance(dirty, bool):
+                    field = 'upstream_review_dirty_base' if dirty else 'upstream_review_hint'
+                    info[field] = f'https://github.com/{repo}/tree/{rev}'
             if supplement is not None:
                 require((supplement['name'], supplement['version']) == (name, version),
                         f'different supplemental package identity: {ident}')
@@ -393,6 +394,8 @@ def review_rows(manifest):
             continue
         missing = pkg.get('supplement', {}).get('unverified_full_texts', [])
         extra = '; missing full texts: ' + ', '.join(missing) if missing else ''
+        if 'upstream_review_dirty_base' in pkg:
+            extra += '; dirty working tree: recorded revision for comparison only'
         yield f"{pkg['name']} {pkg['version']}: {', '.join(pkg['review'])}{extra}"
 
 

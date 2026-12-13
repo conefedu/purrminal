@@ -100,6 +100,24 @@ class Checks(unittest.TestCase):
                                  {'.cargo_vcs_info.json': b'{"git":{"sha1":"main"}}'})
         self.assertNotIn('upstream_review_hint', info)
 
+    def test_dirty_revision_is_only_a_comparison_base(self):
+        rev = 'b' * 40
+        link = f'https://github.com/example/lib/tree/{rev}'
+        for dirty in (True, False, None, 0, 1, 'false', 'true'):
+            with self.subTest(dirty=dirty):
+                vcs = json.dumps({'git': {'sha1': rev, 'dirty': dirty}}).encode()
+                info, blobs = self.summarize(b'license="MIT"\nrepository="https://github.com/example/lib"',
+                                             {'.cargo_vcs_info.json': vcs})
+                self.assertEqual(info.get('upstream_review_hint'), link if dirty is False else None)
+                self.assertEqual(info.get('upstream_review_dirty_base'), link if dirty is True else None)
+                self.assertEqual(info['review'], ['no-package-license-text-detected'])
+                self.assertNotIn('supplement', info)
+                self.assertFalse(blobs)
+                row = dict(info, name='example', version='1.2.3')
+                line, = inventory.review_rows({'packages': [row]})
+                self.assertEqual('comparison only' in line, dirty is True)
+                self.assertNotIn(link, line)
+
     def test_archive_headers_preserve_bytes_and_never_clear_review(self):
         head = b'// Copyright example\r\n// Licensed under fixture terms.\r\n'
         files = {'src/lib.rs': head + b'\r\nfn private() {}\r\n'}
