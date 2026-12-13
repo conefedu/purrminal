@@ -22,6 +22,14 @@ def need(ok, reason):
         raise ValueError(reason)
 
 
+def evidence_json(raw):
+    def unique_members(pairs):
+        obj = dict(pairs)
+        need(len(obj) == len(pairs), 'duplicate JSON member in Cargo evidence')
+        return obj
+    return json.loads(raw, object_pairs_hook=unique_members)
+
+
 def digest(p):
     with p.open('rb') as f:
         h = hashlib.sha256()
@@ -119,13 +127,13 @@ def toolchain_reports(bundle, tracked_rustc):
 
 
 def receipt(root, bundle, tree, revision):
-    meta = json.loads(regular(bundle / 'metadata.json', 64 << 20).read_bytes())
+    meta = evidence_json(regular(bundle / 'metadata.json', 64 << 20).read_bytes())
     app, gpui, features = graph(root, meta)
     target = bundle / 'target'
     need(Path(meta['target_directory']) == target, 'wrong Cargo target directory')
     exe = target / TRIPLE / 'release' / 'purrminal'
     installed = bundle / 'prefix' / 'bin' / 'purrminal'
-    tracker = json.loads(regular(bundle / 'prefix' / '.crates2.json', 1 << 20).read_bytes())['installs']
+    tracker = evidence_json(regular(bundle / 'prefix' / '.crates2.json', 1 << 20).read_bytes())['installs']
     # Cargo's source URL leaves characters such as '+' and '@' literal, unlike Path.as_uri().
     source_id, separator, _ = app['id'].partition('#')
     prefix = 'path+file://'
@@ -146,7 +154,7 @@ def receipt(root, bundle, tree, revision):
     with log.open('rb') as f:
         for line in f:
             need(not finished and len(line) <= 8 << 20, 'invalid or nonterminal build log')
-            msg = json.loads(line)
+            msg = evidence_json(line)
             if msg['reason'] == 'build-finished':
                 need(msg['success'] is True, 'Cargo reported failure')
                 finished = True

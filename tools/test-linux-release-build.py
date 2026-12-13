@@ -94,17 +94,45 @@ class Producer(unittest.TestCase):
             metadata.write_bytes(graph)
             tracker.write_bytes(install)
 
-    def test_version_captures_through_real_cli(self):
-        # Keep verbose banners private: packaging details/OS strings can name a producer.
+    def run_cli(self):
         cmd = [sys.executable, '-IB', str(Path(check.__file__).resolve()),
                '--source', str(self.src), '--commit', self.revision, '--evidence', str(self.good)]
-        run = lambda: subprocess.run(cmd, capture_output=True, check=False)
+        return subprocess.run(cmd, capture_output=True, check=False)
+
+    def test_duplicate_json_members_through_real_cli(self):
+        cases = [
+            ('metadata.json', b'"version":1', b'"version":0'),
+            ('prefix/.crates2.json', b'"profile":"release"', b'"profile":"debug"'),
+            ('build.jsonl', b'"success":true', br'"\u0073uccess":false'),
+            ('build.jsonl', b'"opt_level":"3"', b'"opt_level":"0"'),
+        ]
+        for filename, valid, other in cases:
+            path = self.good / filename
+            original = path.read_bytes()
+            records = original.splitlines() if filename == 'build.jsonl' else [original]
+            data = b''.join(json.dumps(json.loads(r), separators=(',', ':')).encode() + b'\n'
+                            for r in records)
+            self.assertIn(valid, data)
+            try:
+                for pair in ((valid, other), (other, valid), (valid, valid)):
+                    with self.subTest(filename=filename, pair=pair):
+                        path.write_bytes(data.replace(valid, b','.join(pair), 1))
+                        bad = self.run_cli()
+                        self.assertNotEqual(bad.returncode, 0)
+                        self.assertEqual(bad.stdout, b'')
+                        self.assertEqual(bad.stderr,
+                                         b'Linux producer check failed: duplicate JSON member in Cargo evidence\n')
+            finally:
+                path.write_bytes(original)
+
+    def test_version_captures_through_real_cli(self):
+        # Keep verbose banners private: packaging details/OS strings can name a producer.
         cargo, rustc = (self.good / (tool + '-version.txt') for tool in ('cargo', 'rustc'))
         c, r = cargo.read_bytes(), rustc.read_bytes()
         private = b'private: /not-for-sharing/producer'
         try:
             cargo.write_bytes(c + private + b'\n')
-            ok = run()
+            ok = self.run_cli()
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertNotIn(private, ok.stdout)
             parsed = json.loads(ok.stdout)
@@ -124,7 +152,7 @@ class Producer(unittest.TestCase):
                         role.unlink()
                     else:
                         role.write_bytes(changed)
-                    bad = run()
+                    bad = self.run_cli()
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertEqual(bad.stdout, b'')
                     self.assertNotIn(private, bad.stderr)
