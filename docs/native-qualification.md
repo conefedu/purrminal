@@ -9,8 +9,8 @@ GitHub 使用[推送差异来匹配路径](https://docs.github.com/en/actions/re
 
 | 试运行 | 标准运行器 | 要查的原生证据 |
 | --- | --- | --- |
-| [Linux](linux-native-pilot.md) | `ubuntu-24.04` x64 / 100 分钟 | 完整工作区、回环 OpenSSH、修补版 X11 的分屏拖动和独立窗口 |
-| [Windows](windows-preview.md) | `windows-2025` x64 / 120 分钟 | 完整工作区、ConPTY、便携 ZIP 的安装、升级、回滚和移除 |
+| [Linux](linux-native-pilot.md) | `ubuntu-24.04` x64 / 100 分钟 | 完整工作区、回环 OpenSSH、双补丁预览版的 X11 分屏拖动和独立窗口；默认功能安装版（dev）和双补丁预览版都要用鼠标和键盘分别切换窗格，核对 [X11 拼音候选是否自动取消（R24 示例）](linux-native-pilot.md#r24-installed-default-and-preview-pinyin) |
+| [Windows](windows-preview.md) | `windows-2025` x64 / 120 分钟 | 完整工作区、ConPTY、便携 ZIP 的安装、升级、回滚和移除；`Confirm all independent Windows gates passed on this SHA` 之后，还须核对[同一窗口及终端网格缩小、还原和应用正常退出（R22 示例）](windows-preview.md#r22-windows-native-window-geometry) |
 | [macOS](macos-preview.md) | `macos-15` ARM64 / 120 分钟 | 原生 PTY、工作区、单架构 .app ZIP 及其安装和回滚 |
 
 只在公开的 `conefedu/purrminal` 上使用这三个现有作业。[GitHub 的标准公共运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)不收取运行器费用；不要替换为大型运行器。各作业仍在本机核验，不上传包或发布版本。
