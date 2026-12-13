@@ -589,10 +589,10 @@ impl Importer {
     }
 
     fn terminal(&mut self, root: &Value, cfg: &mut Config) {
-        // Tabby stores this preference at the root even when the user hasn't
-        // customized anything in the terminal section.
-        if let Some(x) = b(root, "recoverTabs") {
-            cfg.terminal.recover_tabs = x;
+        // Tabby's ConfigProxy defaults a missing root key, but an explicit
+        // null is falsey for both restoring and saving tabs.
+        if let Some(v) = root.get("recoverTabs").filter(|v| v.is_bool() || v.is_null()) {
+            cfg.terminal.recover_tabs = v.as_bool().unwrap_or(false);
         }
         let Some(t) = get(root, "terminal") else { return };
         {

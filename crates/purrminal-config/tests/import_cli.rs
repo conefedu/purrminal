@@ -373,6 +373,11 @@ fn recovery_choice_is_root_scoped_and_does_not_require_terminal_options() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.yaml");
     for (yaml, expected) in [
+        ("recoverTabs: null\n", false),
+        ("recoverTabs: true\n", true),
+        ("version: 8\nrecoverTabs: ~\nterminal: { recoverTabs: true }\n", false),
+        ("version: 1\nrecoverTabs: null\nterminal: { recoverTabs: true }\n", true),
+        ("version: 1\nrecoverTabs: true\nterminal: { recoverTabs: null }\n", false),
         ("recoverTabs: false\n", false),
         ("recoverTabs: false\nterminal: null\n", false),
         ("recoverTabs: true\nterminal: { recoverTabs: false }\n", true),
