@@ -70,7 +70,8 @@ class PreviewChecks(unittest.TestCase):
         exe_hash = exe_hash or sha(self.files["purrminal.exe"])
         return (f"Repository: {repo}\r\nCommit: {commit}\r\nSource revision: {repo}/tree/{commit}\r\n"
                 f"Target: {target}\r\nEXE SHA-256: {exe_hash}\r\n"
-                + "\r\n".join(self.receipts if receipts is None else receipts) + "\r\n").encode("utf-8")
+                + "\r\n".join(self.receipts if receipts is None else receipts)
+                + "\r\nhost: x86_64-pc-windows-msvc\r\n").encode("utf-8")
 
     def run_check(self, error=None, archive_hash=None, duplicate=False, minimum="io", installed_exe=None,
                   portable_dir=None):
@@ -192,6 +193,15 @@ class PreviewChecks(unittest.TestCase):
             with self.subTest(key=key):
                 self.files["build-info.txt"] = self.metadata() + (extra + "\r\n").encode()
                 self.run_check(f"field: {key}")
+
+    def test_rust_host_must_match_the_native_windows_builder(self):
+        native = b"host: x86_64-pc-windows-msvc\r\n"
+        other = b"host: aarch64-pc-windows-msvc\r\n"
+        for claim in (b"", b"host: \r\n", other, native * 2, native + other,
+                      other + native, native + b" Host : i686-pc-windows-msvc\r\n"):
+            with self.subTest(claim=claim):
+                self.files["build-info.txt"] = self.metadata().replace(native, claim)
+                self.run_check("field: host")
 
     def test_required_fields_keep_canonical_spelling_and_allow_other_metadata(self):
         self.files["build-info.txt"] = self.metadata().replace(b"Target: ", b"target: ")

@@ -180,7 +180,7 @@ def verify(path, commit, sha256, minimum="io", *, installed_exe=None, portable_d
                 exe_hash = digest(image)
             for key, expected in (("Repository", REPOSITORY), ("Commit", commit),
                                   ("Source revision", f"{REPOSITORY}/tree/{commit}"),
-                                  ("Target", TARGET), ("EXE SHA-256", exe_hash)):
+                                  ("Target", TARGET), ("host", TARGET), ("EXE SHA-256", exe_hash)):
                 check_field(lines, key, expected)
             for name, source in SOURCE_FILES.items():
                 blob = git("cat-file", "blob", f"{commit}:{source}")

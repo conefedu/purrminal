@@ -28,7 +28,8 @@ def synthetic(commit, version):
     files[life.EXE] = image
     records = [f"Repository: {preview.REPOSITORY}", f"Commit: {commit}",
                f"Source revision: {preview.REPOSITORY}/tree/{commit}", f"Target: {preview.TARGET}",
-               "EXE SHA-256: " + hashlib.sha256(image).hexdigest(), *preview.FORMATS[-1][1]]
+               "EXE SHA-256: " + hashlib.sha256(image).hexdigest(), *preview.FORMATS[-1][1],
+               f"host: {preview.TARGET}"]
     files["build-info.txt"] = ("\r\n".join(records) + "\r\n").encode()
     return files
 
