@@ -160,6 +160,9 @@ pub struct Appearance {
     pub opacity: f32,
     pub vibrancy: bool,
     pub tabs_location: TabsLocation,
+    /// None preserves Purrminal's default: wrap switching, not reordering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_tabs: Option<bool>,
     pub cursor: CursorShape,
     pub cursor_blink: bool,
     pub hide_tab_index: bool,
@@ -217,6 +220,7 @@ impl Default for Appearance {
             opacity: 1.0,
             vibrancy: false,
             tabs_location: TabsLocation::Top,
+            cycle_tabs: None,
             cursor: CursorShape::Block,
             cursor_blink: true,
             hide_tab_index: false,

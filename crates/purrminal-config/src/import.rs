@@ -601,6 +601,11 @@ impl Importer {
         if let Some(x) = b(root, "appearance.vibrancy") {
             a.vibrancy = x;
         }
+        a.cycle_tabs = match get(root, "appearance").and_then(|v| v.get("cycleTabs")) {
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(Value::Null) => Some(false),
+            _ => None,
+        };
         match s(root, "appearance.tabsLocation").as_deref() {
             Some("top") | None => {}
             Some("bottom") => a.tabs_location = TabsLocation::Bottom,

@@ -377,6 +377,7 @@ impl Workspace {
             _remote_observe: remote_observe,
             _sftp_events: None,
         };
+        ws.tabs.cycle = ws.config.appearance.cycle_tabs;
         ws.apply_seed(seed, window, cx);
         ws.tabs.clear_last_tab();
         if std::env::var_os(workspace_welcome::HOME_ENV).is_some_and(|v| v == "1") {
@@ -429,6 +430,7 @@ impl Workspace {
             // An active drag's origin belongs to the old content geometry.
             self.divider_drag = None;
         }
+        self.tabs.cycle = config.appearance.cycle_tabs;
         self.config = config;
         self.config_generation = self.config_generation.wrapping_add(1);
         for (id, v) in &self.terminals {

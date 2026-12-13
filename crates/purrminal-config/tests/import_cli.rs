@@ -69,6 +69,40 @@ fn relative_import_creates_once_and_only_force_replaces_existing_file() {
 }
 
 #[test]
+fn tab_cycle_preferences_distinguish_explicit_values_from_absence() {
+    use purrminal_config::{Config, TabsLocation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (field, expected) in [
+        ("", None),
+        ("cycleTabs: true", Some(true)),
+        ("cycleTabs: false", Some(false)),
+        ("cycleTabs: null", Some(false)),
+        ("cycleTabs: 'false'", None),
+        ("cycleTabs: [true]", None),
+    ] {
+        let yaml = format!(
+            "appearance:\n  tabsLocation: left\n  {field}\nterminal: {{cycleTabs: false}}\n"
+        );
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{field}: {:?}", out.stderr);
+        assert!(out.stderr.is_empty(), "{field}: {:?}", out.stderr);
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert_eq!(text.contains("cycle_tabs = "), expected.is_some());
+        let config = Config::from_toml_str(text).unwrap();
+        assert_eq!(config.appearance.cycle_tabs, expected, "{field}");
+        assert_eq!(config.appearance.tabs_location, TabsLocation::Left);
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+}
+
+#[test]
 fn tabby_cursor_import_accepts_the_xterm_bar_spelling() {
     use purrminal_config::{Config, CursorShape};
 

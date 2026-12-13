@@ -244,6 +244,15 @@ Selection and window resizing bring the active tab into view, while New Tab,
 Open Profile and Settings stay visible on the right.
 Use `tools/check-tab-strip.sh [OUT_DIR]` for native Linux/X11 verification.
 
+Set `appearance.cycle_tabs = false` to stop Next/Previous at the first or last tab.
+With `true`, switching wraps and Move tab left/right wraps within the pinned or
+unpinned group. Dragging never wraps. If omitted, only switching wraps, even after import.
+The importer reads explicit Tabby `appearance.cycleTabs` booleans and treats null as off.
+设置 `appearance.cycle_tabs = false` 时，切换和移动标签页都会在边界停止。
+设为 `true` 时可循环切换，左右移动也会在固定或未固定的各自分组内循环。
+未设置时只有切换会循环，拖动不受影响。导入 Tabby 的 `appearance.cycleTabs`
+时保留显式布尔值，`null` 按关闭处理。
+
 The Open profile chooser shows group names beside profile IDs. Type to find
 saved profiles by name, group, or ID. To filter by the profile's actual type,
 start with `type:local`, `type:ssh`, `type:serial`, or `type:telnet`.

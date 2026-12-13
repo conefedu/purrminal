@@ -8,13 +8,13 @@ pub struct TabModel<T> {
     last: Option<usize>,
     /// Pinned tabs always occupy the first `pinned` slots.
     pinned: usize,
-    /// Tabby `appearance.cycleTabs`: wrap around at the ends.
-    pub cycle: bool,
+    /// Without an explicit preference, only switching wraps at the edges.
+    pub cycle: Option<bool>,
 }
 
 impl<T> Default for TabModel<T> {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, last: None, pinned: 0, cycle: true }
+        Self { tabs: Vec::new(), active: 0, last: None, pinned: 0, cycle: None }
     }
 }
 
@@ -111,7 +111,7 @@ impl<T> TabModel<T> {
         }
         if self.active + 1 < n {
             self.select(self.active + 1);
-        } else if self.cycle {
+        } else if self.cycle.unwrap_or(true) {
             self.select(0);
         }
     }
@@ -123,20 +123,26 @@ impl<T> TabModel<T> {
         }
         if self.active > 0 {
             self.select(self.active - 1);
-        } else if self.cycle {
+        } else if self.cycle.unwrap_or(true) {
             self.select(n - 1);
         }
     }
 
     pub fn move_active_left(&mut self) {
-        if self.active > 0 {
+        let zone = self.zone(self.active);
+        if self.active > zone.start {
             self.move_to(self.active, self.active - 1);
+        } else if self.cycle == Some(true) && zone.len() > 1 {
+            self.move_to(self.active, zone.end - 1);
         }
     }
 
     pub fn move_active_right(&mut self) {
-        if self.active + 1 < self.tabs.len() {
+        let zone = self.zone(self.active);
+        if self.active + 1 < zone.end {
             self.move_to(self.active, self.active + 1);
+        } else if self.cycle == Some(true) && zone.len() > 1 {
+            self.move_to(self.active, zone.start);
         }
     }
 
@@ -285,7 +291,7 @@ mod tests {
         assert_eq!(m.active_index(), Some(0));
         m.previous();
         assert_eq!(m.active_index(), Some(2));
-        m.cycle = false;
+        m.cycle = Some(false);
         m.next();
         assert_eq!(m.active_index(), Some(2));
         m.select(0);
@@ -300,7 +306,7 @@ mod tests {
         assert!(m.select(0));
         assert!(m.select(0));
         assert!(!m.select(9));
-        m.cycle = false;
+        m.cycle = Some(false);
         m.previous();
         assert!(m.toggle_last());
         assert_eq!(m.active(), Some(&3));
@@ -342,6 +348,50 @@ mod tests {
         assert!(!single.toggle_last());
         single.close_active();
         assert!(!single.toggle_last());
+    }
+
+    #[test]
+    fn keyboard_wrap_rotates_only_the_active_pin_group_and_keeps_tab_identity() {
+        let mut m = model(6);
+        for index in 0..3 {
+            m.set_pinned(index, true);
+        }
+        m.cycle = Some(true);
+        m.select(0);
+        m.move_active_left();
+        assert_eq!(order(&m), [1, 2, 0, 3, 4, 5]);
+        assert_eq!(m.active(), Some(&0));
+        assert!(m.toggle_last());
+        assert_eq!(m.active(), Some(&5));
+        m.move_active_right();
+        assert_eq!(order(&m), [1, 2, 0, 5, 3, 4]);
+        assert_eq!(m.active(), Some(&5));
+        m.move_active_left();
+        m.next();
+        assert_eq!(m.active(), Some(&1));
+        m.previous();
+        assert_eq!(m.active(), Some(&5));
+        assert_eq!(m.move_to(5, 0), Some(3));
+        assert_eq!(m.pinned_count(), 3);
+    }
+
+    #[test]
+    fn changing_cycle_preference_affects_the_next_switch_and_move() {
+        let mut m = model(3);
+        for (cycle, after_move, after_switch) in [
+            (None, 2, 2),
+            (Some(false), 2, 0),
+            (Some(true), 0, 2),
+            (None, 2, 2),
+        ] {
+            m.cycle = cycle;
+            m.select(2);
+            m.move_active_right();
+            assert_eq!(m.active_index(), Some(after_move));
+            m.select(0);
+            m.previous();
+            assert_eq!(m.active_index(), Some(after_switch));
+        }
     }
 
     #[test]
