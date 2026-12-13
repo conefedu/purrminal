@@ -428,6 +428,34 @@ impl<'a> ProfileOptionFields<'a> {
         self.layers.iter().flatten().find_map(|map| map.get(field))
     }
 
+    fn serial_remaps_backspace(&self) -> bool {
+        // Tabby builds a nested proxy from the merged defaults. Malformed
+        // containers can hide an explicit override, so only diagnose plain layers.
+        fn plain(value: &Value) -> Option<&serde_yaml::Mapping> {
+            let Value::Mapping(map) = value else { return None };
+            map.keys().all(|key| matches!(key, Value::String(s)
+                if s != "<<" && s != "__nonStructural")).then_some(map)
+        }
+
+        let mut remapped = false;
+        for options in self.layers.iter().rev().flatten() {
+            let Some(options) = plain(options) else { return false };
+            let Some(input) = options.get("input") else { continue };
+            let Some(input) = plain(input) else { return false };
+            match input.get("backspace") {
+                None => {}
+                Some(Value::Null) => remapped = false,
+                Some(Value::String(s)) => match s.as_str() {
+                    "ctrl-h" | "delete" => remapped = true,
+                    "backspace" | "ctrl-?" => remapped = false,
+                    _ => return false,
+                },
+                Some(_) => return false,
+            }
+        }
+        remapped
+    }
+
     fn warn(&self, importer: &mut Importer, field: &str, message: &str) {
         // Only static field names and source row indices, never option contents.
         importer.warn(format!(
@@ -1116,6 +1144,9 @@ impl Importer {
             src.warn(self, "port", "has no fixed device; choose a device before connecting");
         }
 
+        if src.serial_remaps_backspace() {
+            src.warn(self, "input.backspace", "remapping is not imported; plain Backspace sends 0x7F");
+        }
         for key in ["inputMode", "outputMode"] {
             if src.get(key).is_some_and(|v| !v.is_null()) {
                 review.stream_mode_skipped = true;

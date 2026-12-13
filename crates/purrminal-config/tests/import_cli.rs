@@ -264,6 +264,85 @@ profiles:
 }
 
 #[test]
+fn serial_backspace_only_warns_for_effective_remaps_without_changing_output() {
+    let yaml = r#"version: 8
+profileDefaults:
+  serial:
+    options: {port: fixture-only, baudrate: 9600, input: {backspace: ctrl-h}}
+groups:
+  - {id: lab, defaults: {serial: {options: {input: {backspace: delete}}}}}
+  - {id: reset, defaults: {serial: {options: {input: null}}}}
+  - {id: pass, defaults: {serial: {options: {input: {backspace: backspace}}}}}
+profiles:
+  - {type: serial, id: global}
+  - {type: serial, id: group, group: lab, options: {input: {}}}
+  - {type: serial, id: own, group: pass, options: {input: {backspace: delete}}}
+  - {type: serial, id: masked, group: lab, options: {input: {backspace: null}}}
+  - {type: serial, id: reset, group: reset}
+  - {type: serial, id: pass, group: pass}
+  - {type: serial, id: same, options: {input: {backspace: 'ctrl-?'}}}
+  - {type: serial, id: unknown, options: {input: {backspace: PRIVATE_FIXTURE}}}
+  - {type: telnet, id: other, options: {host: offline.invalid, input: {backspace: ctrl-h}}}
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let import = |data: &str| {
+        fs::write(&source, data).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(fs::read_to_string(&source).unwrap(), data);
+        result
+    };
+    let control = import(&yaml.replace("ctrl-h", "backspace").replace("delete", "backspace"));
+    let result = import(yaml);
+    assert!(control.stderr.is_empty());
+    assert_eq!(result.stdout, control.stdout);
+    let warnings = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(warnings.lines().count(), 3, "{warnings}");
+    for (row, warning) in (1..=3).zip(warnings.lines()) {
+        assert_eq!(warning, format!(
+            "warning: serial profile at source row {row}: options.input.backspace remapping is not imported; plain Backspace sends 0x7F"
+        ));
+    }
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn serial_backspace_does_not_diagnose_ambiguous_input_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for input in [
+        "null", "false", "0", "PRIVATE_FIXTURE", "[]", "[delete]",
+        "{backspace: {private: true}}", "{backspace: [ctrl-h]}",
+        "{backspace: PRIVATE_FIXTURE}", "{<<: {backspace: ctrl-h}}",
+    ] {
+        let yaml = format!(r#"version: 8
+profileDefaults:
+  serial:
+    options: {{port: fixture-only, baudrate: 9600, input: {input}}}
+groups:
+  - {{id: lab, defaults: {{serial: {{options: {{input: {{other: true}}}}}}}}}}
+profiles:
+  - {{type: serial, group: lab, options: {{input: {{backspace: ctrl-h}}}}}}
+  - {{type: serial, options: {{input: {{backspace: delete}}}}}}
+"#);
+        fs::write(&source, &yaml).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty(), "{input}: {:?}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+    }
+}
+
+#[test]
 fn telnet_inherited_endpoint_and_both_directions_are_converted_without_opening() {
     use purrminal_config::{Config, Newlines, ProfileKind, TelnetInputMode};
 
