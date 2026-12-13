@@ -211,7 +211,7 @@ class Checks(unittest.TestCase):
     def test_recipient_can_still_verify_an_older_registry_lock_preview(self):
         self.check_recipient(legacy=True)
 
-    def check_recipient(self, legacy):
+    def recipient_fixture(self, legacy):
         effective = ('2' if legacy else '1') * 64
         builder = pr.LEGACY_BUILDER_SHA if legacy else pr.BUILDER_SHA
         self.info += (f'Source Cargo.lock SHA-256: {"1"*64}\nPatched Cargo.lock SHA-256: {effective}\n'
@@ -234,6 +234,52 @@ class Checks(unittest.TestCase):
         for p, _ in pr.PATCHES:
             extra['preview/' + p] = (inv.ROOT / p).read_bytes()
         blobs = {inv.sha(v):v for v in self.notices.values()}
+        return digest, m, blobs, extra
+
+    def test_supplement_must_retain_pending_review(self):
+        digest, m, blobs, extra = self.recipient_fixture(legacy=False)
+        m['packages'][0]['review'] = []
+        text = b'fixture original notice'
+        key = inv.sha(text)
+        blobs[key] = text
+        missing = 'no-package-license-text-detected'
+        partial = 'upstream-full-texts-incomplete'
+        full = {'files': {'LICENSE': {'sha256': key, 'git_blob': inv.git_blob(text)}}}
+        supplement = {**full, 'unverified_full_texts': ['Apache-2.0']}
+        row = dict(name='example', version='1.2.3', source=inv.REGISTRY, files={}, license='MIT/Apache-2.0',
+                   archive_review=[missing], supplement=supplement, review=[partial])
+        for i, (change, code) in enumerate([
+            ({}, 2),
+            (dict(supplement=full, review=[]), 0),
+            (dict(review=[]), 1),
+            (dict(supplement=full), 1),
+            (dict(archive_review=['declared-file-unavailable', missing]), 1),
+            (dict(archive_review=['declared-file-unavailable', missing], review=['declared-file-unavailable'],
+                  supplement=full), 2),
+            (dict(archive_review=[missing, partial], supplement=full), 1),
+            (dict(archive_review=[missing, missing]), 1),
+            (dict(supplement={}), 1),
+            (dict(supplement={**full, 'unverified_full_texts': ['other']}), 1),
+        ]):
+            with self.subTest(change=change):
+                out = self.root / f'review-{i}.zip'
+                inv.write_zip(out, {**m, 'packages': m['packages'] + [{**row, **change}]}, blobs, evidence=extra)
+                result = subprocess.run([
+                    sys.executable, '-IB', pr.__file__, '--package', self.package, '--commit', self.pin,
+                    '--manifest-sha256', digest, '--verify', out, '--companion-sha256', inv.sha(out.read_bytes()),
+                    '--list-review', '--fail-on-review',
+                ], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code == 1:
+                    self.assertNotIn('Verified', result.stdout)
+                    self.assertIn('review', result.stderr)
+                elif code == 2:
+                    self.assertIn('declared-file-unavailable' if change else 'missing full texts: Apache-2.0',
+                                  result.stdout)
+
+    def check_recipient(self, legacy):
+        digest, m, blobs, extra = self.recipient_fixture(legacy)
+        gpui, = m['packages']
         if not legacy:
             header = b'// Copyright example\n'
             key = inv.sha(header)

@@ -229,7 +229,14 @@ def verify(package, commit, expected_sum, companion, expected_zip, list_review=F
                 if 'archive_headers' in pkg:
                     require(pkg['source'] == inv.REGISTRY, 'archive header requires a registry source')
                     hashes.update(inv.archive_headers(pkg).values())
-                hashes.update(row['sha256'] for row in pkg.get('supplement', {}).get('files', {}).values())
+                if 'supplement' in pkg:
+                    require(pkg['source'] == inv.REGISTRY and
+                            pkg['review'] == inv.supplement_review(pkg, pkg['name']),
+                            'inconsistent supplement review')
+                    hashes.update(row['sha256'] for row in pkg['supplement']['files'].values())
+                else:
+                    require('archive_review' not in pkg and 'upstream-full-texts-incomplete' not in pkg['review'],
+                            'missing supplement for review')
             expected = {'inventory.json', 'preview/SHA256SUMS', 'preview/build-info.txt'}
             for key in hashes:
                 require(isinstance(key, str) and inv.HEX256.fullmatch(key), 'invalid text digest')

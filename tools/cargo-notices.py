@@ -163,7 +163,6 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
     """Bind a curated copy to this exact crate, not to a similarly named project."""
     ident = f"{record['name']}-{record['version']}"
     rev, manifest = record['revision'], record['manifest']
-    require('no-package-license-text-detected' in info['review'], f'unexpected supplement: {ident}')
     require(record['crate_sha256'] == archive and upstream and record['repository'] == upstream
             and record['declaration'] == info['license'], f'supplement package mismatch: {ident}')
     require(HEX160.fullmatch(rev) and vcs.get('git', {}).get('sha1') == rev
@@ -194,7 +193,6 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
     require(any(re.match(r'(?:licen[cs]e|copying)', PurePosixPath(p).name, re.I) for p in docs),
             f'supplement has no license text: {ident}')
     info['archive_review'] = list(info['review'])
-    info['review'] = [r for r in info['review'] if r != 'no-package-license-text-detected']
     info['supplement'] = {'upstream': f'https://github.com/{upstream}/tree/{rev}',
                           'package_manifest': manifest, 'manifest_sha256': sha(git_manifest),
                           'files': docs}
@@ -203,15 +201,28 @@ def add_supplement(record, info, archive, upstream, vcs, manifest_orig, root, bl
             info['supplement'][k] = record[k]
     if 'repository_field' in record:
         info['supplement']['repository_field'] = record['repository_field']
-    # Additional primary texts may be useful even when some declared alternatives
-    # are not backed by a full text in the pinned repository. Do not waive review.
     if 'unverified_full_texts' in record:
-        missing = record['unverified_full_texts']
+        info['supplement']['unverified_full_texts'] = record['unverified_full_texts']
+    info['review'] = supplement_review(info, ident)
+
+
+def supplement_review(info, ident):
+    original = info.get('archive_review')
+    evidence = info['supplement']
+    missing_text = 'no-package-license-text-detected'
+    require(isinstance(original, list) and missing_text in original
+            and all(isinstance(reason, str) and reason for reason in original)
+            and len(set(original)) == len(original) and 'upstream-full-texts-incomplete' not in original
+            and isinstance(evidence, dict) and isinstance(evidence.get('files'), dict) and evidence['files'],
+            f'invalid supplement review: {ident}')
+    reasons = [r for r in original if r != missing_text]
+    if 'unverified_full_texts' in evidence:
+        missing = evidence['unverified_full_texts']
         ids = set(re.findall(r'[A-Za-z0-9.+-]+', info['license'] or '')) - {'OR', 'WITH', 'AND'}
         require(isinstance(missing, list) and missing and len(set(missing)) == len(missing)
                 and all(x in ids for x in missing), f'invalid partial-text review: {ident}')
-        info['supplement']['unverified_full_texts'] = missing
-        info['review'].append('upstream-full-texts-incomplete')
+        reasons.append('upstream-full-texts-incomplete')
+    return reasons
 
 
 def archive_headers(info):
