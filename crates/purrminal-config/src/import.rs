@@ -686,7 +686,12 @@ impl Importer {
         }
         o.bell = match s(t, "bell").as_deref() {
             Some("visual") => Bell::Visual,
-            Some("audible") => Bell::Audible,
+            Some("audible") => {
+                self.warn(
+                    "terminal.bell is set to audible in the source, but Purrminal does not play bell sounds. Choose Visual in Settings for an on-screen cue.",
+                );
+                Bell::Audible
+            }
             _ => o.bell,
         };
         o.right_click = match s(t, "rightClick").as_deref() {

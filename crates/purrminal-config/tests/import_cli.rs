@@ -126,6 +126,65 @@ fn tabby_cursor_blink_distinguishes_a_missing_preference_from_null() {
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
+const AUDIBLE_WARNING: &str = "warning: terminal.bell is set to audible in the source, but Purrminal does not play bell sounds. Choose Visual in Settings for an on-screen cue.";
+
+#[test]
+fn terminal_bell_keeps_the_imported_mode_and_warns_only_for_audible() {
+    use purrminal_config::{Bell, Config};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    for (field, expected) in [
+        ("", Bell::Off),
+        ("bell: off", Bell::Off),
+        ("bell: visual", Bell::Visual),
+        ("bell: audible", Bell::Audible),
+        ("bell: null", Bell::Off),
+        ("bell: true", Bell::Off),
+        ("bell: Audible", Bell::Off),
+        ("bell: [PRIVATE_VALUE]", Bell::Off),
+    ] {
+        let yaml = format!("terminal: {{{field}}}\n");
+        fs::write(&source, &yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+            .current_dir(temp.path())
+            .args(["source.yaml", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{field}: {:?}", out.stderr);
+        let config = Config::from_toml_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(config.terminal.bell, expected, "{field}");
+        let warning = if expected == Bell::Audible { AUDIBLE_WARNING } else { "" };
+        assert_eq!(std::str::from_utf8(&out.stderr).unwrap().trim_end(), warning, "{field}");
+        assert_eq!(fs::read(&source).unwrap(), yaml.as_bytes());
+    }
+}
+
+#[test]
+fn audible_bell_warning_describes_the_source_even_when_overwrite_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.yaml");
+    let destination = temp.path().join("settings.toml");
+    let yaml = b"terminal: {bell: audible}\n";
+    let original = b"version = 1\n[terminal]\nbell = \"visual\"\n";
+    fs::write(&source, yaml).unwrap();
+    fs::write(&destination, original).unwrap();
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_purrminal-config-import"))
+        .current_dir(temp.path())
+        .args(["source.yaml", "settings.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&refused.stderr).unwrap().lines().collect::<Vec<_>>(),
+        [AUDIBLE_WARNING, "settings.toml exists; pass --force to overwrite"],
+    );
+    assert_eq!(fs::read(&source).unwrap(), yaml);
+    assert_eq!(fs::read(&destination).unwrap(), original);
+}
+
 #[test]
 fn legacy_root_language_is_preserved_as_an_explicit_string() {
     let temp = tempfile::tempdir().unwrap();
