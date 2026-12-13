@@ -70,6 +70,7 @@ pub struct TabTransfer {
     schemes: Vec<(u64, Option<String>)>,
     profiles: Vec<(u64, Profile)>,
     broadcast: bool,
+    configured_font: f32,
 }
 
 #[derive(Default)]
@@ -613,16 +614,17 @@ impl Workspace {
         }
         let broadcast = self.ix.broadcast.remove(&tab.id);
         cx.notify();
-        Some(TabTransfer { tab, pinned, views, schemes, profiles, broadcast })
+        let configured_font = self.config.appearance.effective_font_size();
+        Some(TabTransfer { tab, pinned, views, schemes, profiles, broadcast, configured_font })
     }
 
     pub(super) fn adopt_tab(&mut self, t: TabTransfer, window: &mut Window, cx: &mut Context<Self>) {
-        let font = self.font_size;
+        let font = self.config.appearance.effective_font_size();
         for (id, view) in t.views {
             let copy_drag = self.copy_drag.clone();
             view.update(cx, |v, cx| {
                 v.rehome(copy_drag, self.ix.motion);
-                v.font_size = font;
+                if t.configured_font != font { v.font_size = font; }
                 cx.notify();
             });
             self.attach_terminal(id, &view, window, cx);

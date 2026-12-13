@@ -11,7 +11,7 @@ use alacritty_terminal::index::Direction as FindDirection;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-use purrminal_config::{Bell, Config, Profile, TabsLocation, effective_font_size, step_font_size};
+use purrminal_config::{Bell, Config, Profile, TabsLocation, step_font_size};
 use purrminal_keymap::{MatchResult, Matcher};
 
 use crate::actions::Action;
@@ -223,7 +223,6 @@ pub struct Workspace {
     side_tab_reveal: SideTabReveal,
     tab_strip_layout: Option<(Option<usize>, usize, Pixels)>,
     terminals: HashMap<u64, Entity<TerminalView>>,
-    font_size: f32,
     last_window_title: Option<String>,
     protocol_focus: Option<u64>,
     bell_context_since: Instant,
@@ -301,7 +300,6 @@ impl Workspace {
             gallery: None,
             gallery_subscription: None,
             matcher: Matcher::new(Self::keymap_for(&config)),
-            font_size: config.appearance.effective_font_size(),
             config,
             config_file,
             named_layout_catalog: Default::default(),
@@ -426,10 +424,7 @@ impl Workspace {
         }
         self.matcher.set_keymap(Self::keymap_for(&config));
         let configured_font = config.appearance.effective_font_size();
-        // Keep temporary keyboard zoom for an unrelated settings edit.
-        if configured_font != self.config.appearance.effective_font_size() {
-            self.set_font_size(configured_font, cx);
-        }
+        let reset_zoom = configured_font != self.config.appearance.effective_font_size();
         if self.config.appearance.tabs_location != config.appearance.tabs_location {
             // An active drag's origin belongs to the old content geometry.
             self.divider_drag = None;
@@ -440,6 +435,7 @@ impl Workspace {
             let scheme = self.schemes.get(id).cloned().flatten();
             let config = &self.config;
             v.update(cx, |v, cx| {
+                if reset_zoom { v.font_size = configured_font; }
                 v.apply_config(scheme.as_deref(), config);
                 cx.notify();
             });
@@ -498,8 +494,10 @@ impl Workspace {
     fn install_session(&mut self, id: u64, session: crate::session::Session, profile: &Profile, recent: Option<DirectRecent>, window: &mut Window, cx: &mut Context<Self>) {
         self.schemes.insert(id, profile.color_scheme.clone());
         self.remember_profile(id, profile);
+        let font_size = self.terminals.get(&id)
+            .map_or_else(|| self.config.appearance.effective_font_size(), |v| v.read(cx).font_size);
         let view = cx.new(|cx| TerminalView::new(
-            session, profile, &self.config, self.font_size, id, self.copy_drag.clone(), recent, cx,
+            session, profile, &self.config, font_size, id, self.copy_drag.clone(), recent, cx,
         ));
         self.attach_terminal(id, &view, window, cx);
         self.terminals.insert(id, view);
@@ -1131,15 +1129,21 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.font_size = effective_font_size(size);
-        for v in self.terminals.values() {
-            let s = self.font_size;
-            v.update(cx, |v, cx| {
-                v.font_size = s;
-                cx.notify();
-            });
-        }
+    fn zoom_terminals(&self, adjust: impl Fn(f32) -> f32, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.active() else { return };
+        if !self.terminals.contains_key(&tab.focused) { return; }
+        let all = self.ix.broadcast.contains(&tab.id);
+        tab.panes.for_each_focused(tab.focused, all, |id| {
+            if let Some(view) = self.terminals.get(&id) {
+                view.update(cx, |v, cx| {
+                    let size = adjust(v.font_size);
+                    if size != v.font_size {
+                        v.font_size = size;
+                        cx.notify();
+                    }
+                });
+            }
+        });
         cx.notify();
     }
 
@@ -1428,9 +1432,9 @@ impl Workspace {
                     t.update(cx, |t, cx| t.select_all(cx));
                 }
             }
-            Action::ZoomIn => self.set_font_size(step_font_size(self.font_size, 1), cx),
-            Action::ZoomOut => self.set_font_size(step_font_size(self.font_size, -1), cx),
-            Action::ResetZoom => self.set_font_size(self.config.appearance.effective_font_size(), cx),
+            Action::ZoomIn => self.zoom_terminals(|size| step_font_size(size, 1), cx),
+            Action::ZoomOut => self.zoom_terminals(|size| step_font_size(size, -1), cx),
+            Action::ResetZoom => self.zoom_terminals(|_| self.config.appearance.effective_font_size(), cx),
             Action::ScrollUp | Action::ScrollDown | Action::ScrollPageUp | Action::ScrollPageDown
             | Action::ScrollToTop | Action::ScrollToBottom => {
                 let s = match action {

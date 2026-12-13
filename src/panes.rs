@@ -77,6 +77,15 @@ impl PaneTree {
         }
     }
 
+    pub(crate) fn for_each_focused(&self, focused: u64, all: bool, mut visit: impl FnMut(u64)) {
+        if !self.contains(focused) { return; }
+        if all {
+            self.for_each_leaf(&mut visit);
+        } else {
+            visit(focused);
+        }
+    }
+
     pub fn contains(&self, id: u64) -> bool {
         match self {
             Self::Leaf(pane) => *pane == id,
@@ -341,6 +350,26 @@ fn divider_min_ratio(available: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_zoom_visits_only_the_active_focus_set() {
+        let mut tree = PaneTree::Leaf(10);
+        assert!(tree.split(10, Axis::Horizontal, 20));
+        assert!(tree.split(20, Axis::Vertical, 30));
+        let tree = tree.remove(20).unwrap();
+        let targets = |focus, all| {
+            let mut ids = Vec::new();
+            tree.for_each_focused(focus, all, |id| ids.push(id));
+            ids
+        };
+        assert_eq!(targets(10, false), [10]);
+        assert_eq!(targets(30, false), [30]);
+        assert_eq!(targets(30, true), [10, 30]);
+        for all in [false, true] {
+            assert!(targets(20, all).is_empty());
+            assert!(targets(99, all).is_empty());
+        }
+    }
 
     fn collected_cycle(tree: &PaneTree, from: u64, forward: bool) -> Option<u64> {
         let leaves = tree.leaves();
