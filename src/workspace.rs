@@ -1355,7 +1355,7 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         if action != Action::CommandPalette && self.ix.palette_open() {
-            self.close_palette(false, window, cx);
+            self.close_palette(window, cx);
         }
         if self.ix.menu_open() {
             self.close_menu(window, cx);

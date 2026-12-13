@@ -320,6 +320,14 @@ impl PaletteTheme {
         Some(Self::selected(config, name.clone()))
     }
 
+    // Only accepting a theme for the same slot supersedes its temporary preview.
+    fn take_restore(config: &Config, before: &mut Option<Self>, accepted: Option<&PaletteCommand>) -> Option<Self> {
+        before.take().filter(|saved| {
+            !matches!(accepted, Some(PaletteCommand::ApplyTheme(_)))
+                || saved.dark != config.appearance.terminal_palette_uses_dark_slot()
+        })
+    }
+
     fn apply(self, config: &mut Config) {
         let a = &mut config.appearance;
         if self.dark { a.color_scheme = self.name; } else { a.light_color_scheme = self.name; }
@@ -582,7 +590,7 @@ impl Workspace {
 
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ix.palette_open() {
-            self.close_palette(true, window, cx);
+            self.close_palette(window, cx);
             return;
         }
         let Some(tab) = self.tabs.active() else { return };
@@ -616,12 +624,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Start the exit transition. `restore_theme` undoes a live theme preview.
-    pub(super) fn close_palette(&mut self, restore_theme: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Dismiss without accepting the selected command, including from the toolbar.
+    pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_palette(None, window, cx);
+    }
+
+    fn finish_palette(&mut self, accepted: Option<&PaletteCommand>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.ix.palette.as_mut() else { return };
-        let restore = p.theme_before.take().filter(|saved| {
-            restore_theme || saved.dark != self.config.appearance.terminal_palette_uses_dark_slot()
-        });
+        let restore = PaletteTheme::take_restore(&self.config, &mut p.theme_before, accepted);
         p.presence.exit(Instant::now());
         if let Some(theme) = restore {
             self.set_color_scheme(theme, cx);
@@ -651,7 +661,7 @@ impl Workspace {
         if cmd.is_named_layout() && p.composition_accept_guard { return; }
         if (cmd.is_named_layout() || matches!(&cmd, PaletteCommand::Action(id) if id == "duplicate-tab"))
             && !self.tabs.active().is_some_and(|tab| tab.focused == p.pane) { return; }
-        self.close_palette(!matches!(cmd, PaletteCommand::ApplyTheme(_)), window, cx);
+        self.finish_palette(Some(&cmd), window, cx);
         self.run_palette_command(cmd, window, cx);
     }
 
@@ -723,7 +733,7 @@ impl Workspace {
                 Some(MatchResult::Action(id)) if Action::from_id(&id) == Some(Action::CommandPalette) => {
                     cx.stop_propagation();
                     self.overlay_transition_keys.insert(key.into());
-                    self.close_palette(true, window, cx);
+                    self.close_palette(window, cx);
                     return;
                 }
                 Some(MatchResult::Pending) if m.control || m.alt || m.platform => {
@@ -754,7 +764,7 @@ impl Workspace {
                     moved = true;
                 } else {
                     self.overlay_transition_keys.insert(key.into());
-                    self.close_palette(true, window, cx);
+                    self.close_palette(window, cx);
                     return;
                 }
             }
@@ -1019,7 +1029,7 @@ impl Workspace {
                 .flex().flex_col().items_center()
                 .pt(px(56.))
                 .bg(hsla_a(c.scrim, 0.55 * v))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_palette(true, window, cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                 .child(panel)
                 .into_any_element(),
         )
@@ -1707,6 +1717,33 @@ mod palette_theme_tests {
             let mut expected = original;
             if mode == Light { expected.appearance.light_color_scheme = "Dracula".into(); }
             else { expected.appearance.color_scheme = "Dracula".into(); }
+            assert_eq!(config, expected);
+        }
+    }
+
+    #[test]
+    fn dismissing_or_accepting_another_command_restores_the_preview_slot() {
+        let theme = PaletteCommand::ApplyTheme("Dracula".into());
+        let action = PaletteCommand::Action("settings".into());
+        for (accepted, mode, restore) in [
+            (None, Light, true),
+            (Some(&action), Light, true),
+            (Some(&theme), Light, false),
+            (Some(&theme), Dark, true),
+        ] {
+            let mut config = Config::default();
+            config.appearance.color_scheme_mode = Light;
+            config.appearance.light_color_scheme = "not-installed".into();
+            let mut expected = config.clone();
+            let mut before = None;
+            PaletteTheme::preview(&config, &mut before, Some(&theme)).unwrap().apply(&mut config);
+            config.appearance.color_scheme_mode = mode;
+            expected.appearance.color_scheme_mode = mode;
+            if !restore { expected.appearance.light_color_scheme = "Dracula".into(); }
+            if let Some(saved) = PaletteTheme::take_restore(&config, &mut before, accepted) {
+                saved.apply(&mut config);
+            }
+            assert!(before.is_none());
             assert_eq!(config, expected);
         }
     }
